@@ -64,6 +64,13 @@ def fixture():
     check("FIXTURE_TLS" in out, "the TLS callback ran")
     check("FIXTURE_DEP=7" in out, "the app-local import bound (not stubbed)")
     check("FIXTURE_LARGE_PAGES=1" in out, "a large-page request still gets memory")
+    # The title reads its TLS block as gs:[0x58] and assumes slot 0. The launcher
+    # repoints slot 0 per thread; these check that slot 0 points at that thread's
+    # own title block in the entry thread and in a CreateThread thread.
+    check("FIXTURE_TLS_MAIN=1" in out, "slot 0 points at the title block in the entry thread",
+          out[:400])
+    check("FIXTURE_TLS_THREAD=1" in out,
+          "slot 0 points at that thread's title block in a CreateThread thread", out[:400])
     check("FIXTURE_ENTRY" in out, "the entry point ran")
     check("0 stubbed" in out, "nothing in the fixture needed a stub", out[:300])
     return 0
