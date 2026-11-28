@@ -70,12 +70,6 @@ def fixture():
 
 
 # --- the title -------------------------------------------------------------
-# The only imports allowed to stay unbound: three console audio DLLs that ship
-# as headers and import libraries but never as code. CHAD is the DSP, XAPU the
-# audio processing unit, AcpHal the codec HAL -- all silicon, none emulated.
-AUDIO_ONLY = {"chad.dll", "xapu.dll", "AcpHal.dll"}
-
-
 def dep_dirs():
     """Every directory that can satisfy one of the title's imports: this build's
     shim components, the artifacts tree the title came from, and the GDK's
@@ -119,11 +113,12 @@ def title():
     # Our shims must resolve; the console-only DLLs must be named, not silent.
     check("stub xmem.dll!" not in out, "xmem.dll resolves through our shim")
     check("stub d3d12_xs.dll!" not in out, "d3d12_xs.dll resolves through our bridge")
-    check("stub chad.dll!" in out, "chad.dll (not shipped) is named as a stub")
     stubbed = {ln.split("stub ", 1)[1].split("!")[0]
                for ln in out.splitlines() if "stub " in ln and "!" in ln}
-    check(stubbed <= AUDIO_ONLY, "every non-audio import is bound",
-          str(sorted(stubbed - AUDIO_ONLY)))
+    # Nothing should be left anonymous. The audio modules used to be, because
+    # nothing implemented them; they now bind to named shims that refuse with a
+    # real HRESULT, which is a different thing from vanishing into a stub.
+    check(not stubbed, "every import binds or is named by a shim", str(sorted(stubbed)))
     # "It bound" is not the same as "it bound to ours": the vendor's own
     # d3d12_xs.dll sits in the artifacts tree next to the title, so a name-only
     # check would pass while the wrapper was never loaded at all.
@@ -138,6 +133,10 @@ def title():
     check("memory-adapter" in resolved.get("xmem.dll", ""),
           "xmem.dll resolved from our shim",
           resolved.get("xmem.dll", "no path reported"))
+    for mod in ("chad.dll", "xapu.dll", "acphal.dll"):
+        check("audio-shim" in resolved.get(mod, ""),
+              f"{mod} resolved from our audio shim",
+              resolved.get(mod, "no path reported"))
     return 0
 
 

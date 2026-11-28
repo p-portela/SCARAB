@@ -1,0 +1,9 @@
+LIBRARY chad
+EXPORTS
+    XDspConnect
+    XDspConnectWithMaximumStreamLimit
+    XDspDisconnect
+    XDspActivate
+    XDspDeactivate
+    XDspSubmitCommand
+    XDspSubmitCommandWithEnvelope
