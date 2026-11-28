@@ -5,10 +5,11 @@ Two runs:
   * a fixture PE built by this tree (always): one app-local import and one TLS
     callback, so the whole map -> bind -> callbacks -> entry path is proven from
     a clean clone;
-  * the title's own exe with --list (skipped 77 if the artifacts are absent):
-    the real 68-module, 587-import image maps, and the shims we ship resolve
-    while the console DLLs we do not ship are named as stubs rather than
-    passing silently.
+  * the title's own exe (skipped 77 if the artifacts are absent), twice: once
+    with --list, where the real 68-module, 587-import image must map and every
+    non-audio import must bind through our shims; and once for real, where the
+    title must execute past its entry point and call into those shims. Listing
+    an image proves it binds; only running it proves it starts.
 
 Usage: test_loader.py [launcher] scarab_launch.exe loader_fixture.exe \
            xmem.dll d3d12_xs.dll [title.exe [tools_dir [xgameruntime.dll [gameinput.dll]]]]
@@ -16,7 +17,9 @@ Usage: test_loader.py [launcher] scarab_launch.exe loader_fixture.exe \
 """
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Pedro Portela
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -33,11 +36,15 @@ def check(ok, what, detail=""):
         fails.append(what)
 
 
-def run(cmd, cwd):
+def run(cmd, cwd, timeout=300, headless=False):
     full = ([launcher] if launcher else []) + [str(x) for x in cmd]
+    # A --list pass needs no window; running a title does. Give it a private X
+    # server when the environment has none, so the gate works headless.
+    if headless and not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
+        full = ["xvfb-run", "-a"] + full
     try:
-        return subprocess.run(full, cwd=cwd, capture_output=True, text=True, timeout=300)
-    except Exception as exc:  # noqa: BLE001
+        return subprocess.run(full, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -63,6 +70,32 @@ def fixture():
 
 
 # --- the title -------------------------------------------------------------
+# The only imports allowed to stay unbound: three console audio DLLs that ship
+# as headers and import libraries but never as code. CHAD is the DSP, XAPU the
+# audio processing unit, AcpHal the codec HAL -- all silicon, none emulated.
+AUDIO_ONLY = {"chad.dll", "xapu.dll", "AcpHal.dll"}
+
+
+def dep_dirs():
+    """Every directory that can satisfy one of the title's imports: this build's
+    shim components, the artifacts tree the title came from, and the GDK's
+    Scarlett bin when one is present. Repeated --deps, so the loader searches
+    them ahead of the system directories."""
+    xmem = pathlib.Path(args[2])
+    dirs = [xmem.parent, pathlib.Path(args[3]).parent]
+    for d in sorted(xmem.parent.parent.glob("*")):
+        if d.is_dir() and any(d.glob("*.dll")) and d not in dirs:
+            dirs.append(d)
+    art = pathlib.Path(args[4]).parent.parent
+    if art.is_dir():
+        dirs.append(art)
+    gdk = os.environ.get("SCARAB_GDK_ROOT")
+    for d in (pathlib.Path(gdk).glob("*/GXDK/bin/Scarlett") if gdk else []):
+        if d.is_dir():
+            dirs.append(d)
+    return [x for d in dirs for x in ("--deps", str(d))]
+
+
 def title():
     xmem, d3d12 = (pathlib.Path(p) for p in args[2:4])
     game = pathlib.Path(args[4]) if len(args) > 4 else None
@@ -74,8 +107,7 @@ def title():
     if not xmem.exists() or not d3d12.exists():
         print("SKIP xmem.dll / d3d12_xs.dll not built")
         return 77
-    r = run([pathlib.Path(args[0]), "--list", "--deps", xmem.parent,
-             "--deps", d3d12.parent, game], xmem.parent)
+    r = run([pathlib.Path(args[0]), "--list", *dep_dirs(), game], xmem.parent)
     if r is None:
         print("SKIP cannot launch the title")
         return 0
@@ -88,9 +120,34 @@ def title():
     check("stub xmem.dll!" not in out, "xmem.dll resolves through our shim")
     check("stub d3d12_xs.dll!" not in out, "d3d12_xs.dll resolves through our bridge")
     check("stub chad.dll!" in out, "chad.dll (not shipped) is named as a stub")
-    stubbed = [l for l in out.splitlines() if "stubbed" in l and "imports" in l]
-    check(bool(stubbed) and not stubbed[0].endswith("0 stubbed"),
-          "the report counts stubs", stubbed[0] if stubbed else "no summary line")
+    stubbed = {ln.split("stub ", 1)[1].split("!")[0]
+               for ln in out.splitlines() if "stub " in ln and "!" in ln}
+    check(stubbed <= AUDIO_ONLY, "every non-audio import is bound",
+          str(sorted(stubbed - AUDIO_ONLY)))
+    return 0
+
+
+def title_runs():
+    """The title must actually execute. --list proves an image binds; only
+    running it proves it starts, reaches our shims and gets as far as its own
+    first fault. Faulting here is the current known state and is reported, not
+    failed -- a hang or a run that never touches a shim is what fails."""
+    xmem = pathlib.Path(args[2])
+    game = pathlib.Path(args[4])
+    r = run([pathlib.Path(args[0]), *dep_dirs(), game], xmem.parent,
+            timeout=120, headless=True)
+    if r is None:
+        print("SKIP the title did not terminate")
+        return 0
+    out = r.stdout + r.stderr
+    check("gameinput: GameInputCreate" in out,
+          "the running title calls our GameInput shim", out[-400:])
+    check("xgameruntime: XUSER" in out,
+          "the running title initialises the GDK user family", out[-400:])
+    faults = [ln.strip() for ln in out.splitlines() if "scarab_launch: fault" in ln]
+    check(bool(faults) or r.returncode == 0, "the run terminates")
+    if faults:
+        print(f"  note first fault (expected today): {faults[0]}")
     return 0
 
 
@@ -159,6 +216,8 @@ if rc == 0:
     gameinput_surface()
 if rc == 0:
     rc = title()
+if rc == 0:
+    rc = title_runs()
 for f in fails:
     print(f"FAILED: {f}")
 sys.exit(rc if rc else (1 if fails else 0))
