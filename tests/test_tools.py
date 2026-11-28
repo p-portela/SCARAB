@@ -511,6 +511,19 @@ def test_fssm_bindings_selftest_and_container_parse():
     assert names_ok == len(cs), "a name record failed to parse: %d/%d" % (names_ok, len(cs))
 
 
+# --------------------------------------------------------------- mesh_classify --
+def test_mesh_classify_selftest_and_wiring():
+    """The mesh/AS surface tool must report family presence and stay offline for
+    its self-test. Presence, not exact counts: the walker's counts are not fitted."""
+    sys.path.insert(0, TOOLS)
+    import mesh_classify
+    assert mesh_classify.selftest() == 0
+    import subprocess
+    r = subprocess.run([sys.executable, os.path.join(TOOLS, "mesh_classify.py"),
+                        "--selftest"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
 # ------------------------------------------------------------------- runner --
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
