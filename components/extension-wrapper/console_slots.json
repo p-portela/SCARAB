@@ -1,0 +1,497 @@
+{
+  "note": "Recovered console extension slot order. Order is ABI: the console appends these to the existing vtable. Generated from Microsoft's console d3d12 header by tools/dump_console_interfaces.py; regenerate with tools/gen_console_slots.py.",
+  "interfaces": [
+    {
+      "repo_struct": "ID3D12DeviceX",
+      "header_interface": "ID3D12Device",
+      "pc_base": "ID3D12Device4",
+      "slots": [
+        {
+          "slot": 0,
+          "name": "CreatePlacedResourceX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 1,
+          "name": "CreateComponentPlacedResourceX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 2,
+          "name": "CreatePlacedShaderResourceViewX",
+          "ret": "void"
+        },
+        {
+          "slot": 3,
+          "name": "CreatePlacedUnorderedAccessViewX",
+          "ret": "void"
+        },
+        {
+          "slot": 4,
+          "name": "CreateCommandQueueX",
+          "ret": "HRESULT",
+          "signature": "const void* pDesc, const void* pShaderQueueParams, REFIID riid, void** ppCommandQueue"
+        },
+        {
+          "slot": 5,
+          "name": "SetDriverHintX",
+          "ret": "UINT64"
+        },
+        {
+          "slot": 6,
+          "name": "SetHangCallbacksX",
+          "ret": "void"
+        },
+        {
+          "slot": 7,
+          "name": "ReportGpuHangX",
+          "ret": "void"
+        },
+        {
+          "slot": 8,
+          "name": "SetDebugFlagsX",
+          "ret": "void"
+        },
+        {
+          "slot": 9,
+          "name": "GetDebugFlagsX",
+          "ret": "D3D12XBOX_DEBUG_FLAGS"
+        },
+        {
+          "slot": 10,
+          "name": "SetDebugCallbackX",
+          "ret": "void"
+        },
+        {
+          "slot": 11,
+          "name": "CreateDerivedGraphicsPipelineStateX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 12,
+          "name": "SerializeGraphicsPipelineStateX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 13,
+          "name": "DeserializeGraphicsPipelineStateX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 14,
+          "name": "EnableManualGraphicsTLBInvalidationX",
+          "ret": "void"
+        },
+        {
+          "slot": 15,
+          "name": "GetDefaultMSAAParametersX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 16,
+          "name": "CreateGraphicsPipelineStateX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 17,
+          "name": "CreateSamplerX",
+          "ret": "void"
+        },
+        {
+          "slot": 18,
+          "name": "CreateComputePipelineStateX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 19,
+          "name": "CreateDerivedComputePipelineStateX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 20,
+          "name": "RegisterCustomFenceLocationX",
+          "ret": "UINT32"
+        },
+        {
+          "slot": 21,
+          "name": "UnregisterCustomFenceLocationX",
+          "ret": "void"
+        },
+        {
+          "slot": 22,
+          "name": "SerializeComputePipelineStateX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 23,
+          "name": "DeserializeComputePipelineStateX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 24,
+          "name": "GetGpuHardwareConfigurationX",
+          "ret": "void"
+        },
+        {
+          "slot": 25,
+          "name": "SetDebugErrorFilterX",
+          "ret": "HRESULT",
+          "signature": "UINT ErrorIdentifier, UINT FilterFlags"
+        },
+        {
+          "slot": 26,
+          "name": "CreatePlacedRawShaderResourceViewX",
+          "ret": "void"
+        },
+        {
+          "slot": 27,
+          "name": "CreatePlacedRawUnorderedAccessViewX",
+          "ret": "void"
+        },
+        {
+          "slot": 28,
+          "name": "SetGpuMemoryPriorityX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 29,
+          "name": "CreateCommandListX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 30,
+          "name": "RegisterPagePoolX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 31,
+          "name": "UnregisterPagePoolX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 32,
+          "name": "CreateCommittedResourceX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 33,
+          "name": "SetFrameIntervalX",
+          "ret": "HRESULT",
+          "signature": "UINT Interval, UINT Flags"
+        },
+        {
+          "slot": 34,
+          "name": "ScheduleFrameEventX",
+          "ret": "HRESULT",
+          "signature": "UINT Id, UINT Flags"
+        },
+        {
+          "slot": 35,
+          "name": "WaitFrameEventX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 36,
+          "name": "GetFrameStatisticsX",
+          "ret": "HRESULT",
+          "signature": "void* pStatistics"
+        },
+        {
+          "slot": 37,
+          "name": "CreateCounterSetX",
+          "ret": "HRESULT"
+        }
+      ]
+    },
+    {
+      "repo_struct": "ID3D12GraphicsCommandListX",
+      "header_interface": "ID3D12GraphicsCommandList",
+      "pc_base": "ID3D12GraphicsCommandList6",
+      "slots": [
+        {
+          "slot": 0,
+          "name": "CopyMemoryToMemoryX",
+          "ret": "void"
+        },
+        {
+          "slot": 1,
+          "name": "FillMemoryWith32BitValueX",
+          "ret": "void"
+        },
+        {
+          "slot": 2,
+          "name": "FillMemoryWith64BitValueX",
+          "ret": "void"
+        },
+        {
+          "slot": 3,
+          "name": "FillMemoryWith128BitValueX",
+          "ret": "void"
+        },
+        {
+          "slot": 4,
+          "name": "SetOcclusionQueryControlX",
+          "ret": "void"
+        },
+        {
+          "slot": 5,
+          "name": "SetPerfectOcclusionQueriesX",
+          "ret": "void"
+        },
+        {
+          "slot": 6,
+          "name": "SetHiStencilControlX",
+          "ret": "void"
+        },
+        {
+          "slot": 7,
+          "name": "FlushPipelineX",
+          "ret": "void"
+        },
+        {
+          "slot": 8,
+          "name": "OMSetDepthBoundsX",
+          "ret": "void"
+        },
+        {
+          "slot": 9,
+          "name": "Write32BitValueBottomOfPipeX",
+          "ret": "void"
+        },
+        {
+          "slot": 10,
+          "name": "Write64BitValueBottomOfPipeX",
+          "ret": "void"
+        },
+        {
+          "slot": 11,
+          "name": "Wait32BitValueX",
+          "ret": "void"
+        },
+        {
+          "slot": 12,
+          "name": "Wait64BitValueX",
+          "ret": "void"
+        },
+        {
+          "slot": 13,
+          "name": "SetPixelShaderDepthForceZOrderX",
+          "ret": "void"
+        },
+        {
+          "slot": 14,
+          "name": "ExecuteIndirectBundleX",
+          "ret": "void"
+        },
+        {
+          "slot": 15,
+          "name": "SetupOrderedAppendCounterX",
+          "ret": "void"
+        },
+        {
+          "slot": 16,
+          "name": "WriteGDSX",
+          "ret": "void"
+        },
+        {
+          "slot": 17,
+          "name": "ReadGDSX",
+          "ret": "void"
+        },
+        {
+          "slot": 18,
+          "name": "DispatchX",
+          "ret": "void"
+        },
+        {
+          "slot": 19,
+          "name": "SetHiStencilStateX",
+          "ret": "void"
+        },
+        {
+          "slot": 20,
+          "name": "RSSetMSAAParametersX",
+          "ret": "void"
+        },
+        {
+          "slot": 21,
+          "name": "DrawIndexedX",
+          "ret": "void"
+        },
+        {
+          "slot": 22,
+          "name": "NopX",
+          "ret": "void"
+        },
+        {
+          "slot": 23,
+          "name": "CopyTextureRegionX",
+          "ret": "void"
+        },
+        {
+          "slot": 24,
+          "name": "CopyResourceX",
+          "ret": "void"
+        },
+        {
+          "slot": 25,
+          "name": "Deprecated_SetPredicationBufferX",
+          "ret": "void"
+        },
+        {
+          "slot": 26,
+          "name": "Deprecated_AdvancePredicationX",
+          "ret": "void"
+        },
+        {
+          "slot": 27,
+          "name": "ExecuteCommandListsX",
+          "ret": "void"
+        },
+        {
+          "slot": 28,
+          "name": "Write32BitValueTopOfPipeX",
+          "ret": "void"
+        },
+        {
+          "slot": 29,
+          "name": "Write64BitValueTopOfPipeX",
+          "ret": "void"
+        },
+        {
+          "slot": 30,
+          "name": "Write32BitValueBottomOfShaderX",
+          "ret": "void"
+        },
+        {
+          "slot": 31,
+          "name": "GetExecutionCommandSizeX",
+          "ret": "UINT"
+        },
+        {
+          "slot": 32,
+          "name": "CloseBundleX",
+          "ret": "UINT"
+        },
+        {
+          "slot": 33,
+          "name": "KickoffX",
+          "ret": "void"
+        },
+        {
+          "slot": 34,
+          "name": "RSSetDepthBiasX",
+          "ret": "void",
+          "signature": "INT DepthBias, FLOAT DepthBiasClamp, FLOAT SlopeScaledDepthBias"
+        },
+        {
+          "slot": 35,
+          "name": "SetGraphicsShaderLimitsX",
+          "ret": "void"
+        },
+        {
+          "slot": 36,
+          "name": "SetComputeShaderLimitsX",
+          "ret": "void"
+        },
+        {
+          "slot": 37,
+          "name": "SetResourceCompressionStateX",
+          "ret": "void"
+        },
+        {
+          "slot": 38,
+          "name": "DispatchMeshX",
+          "ret": "void"
+        },
+        {
+          "slot": 39,
+          "name": "DriverHintX",
+          "ret": "UINT64"
+        },
+        {
+          "slot": 40,
+          "name": "StartCountersX",
+          "ret": "void"
+        },
+        {
+          "slot": 41,
+          "name": "SampleCountersX",
+          "ret": "void"
+        },
+        {
+          "slot": 42,
+          "name": "StopCountersX",
+          "ret": "void"
+        },
+        {
+          "slot": 43,
+          "name": "SetDeferredPrimitiveBatchBinningX",
+          "ret": "void"
+        },
+        {
+          "slot": 44,
+          "name": "DeferredPrimitiveBreakBatchX",
+          "ret": "void"
+        }
+      ]
+    },
+    {
+      "repo_struct": "ID3D12ConsDmaCommandList",
+      "header_interface": "ID3D12XboxDmaCommandList",
+      "pc_base": "ID3D12GraphicsCommandListX",
+      "slots": [
+        {
+          "slot": 0,
+          "name": "CopyMemoryToMemoryX",
+          "ret": "void"
+        },
+        {
+          "slot": 1,
+          "name": "FillMemoryWith32BitValueX",
+          "ret": "void"
+        },
+        {
+          "slot": 2,
+          "name": "Write64BitValueBottomOfPipeX",
+          "ret": "void"
+        },
+        {
+          "slot": 3,
+          "name": "Wait64BitValueX",
+          "ret": "void"
+        },
+        {
+          "slot": 4,
+          "name": "CopyLastErrorCodeToMemoryX",
+          "ret": "void"
+        },
+        {
+          "slot": 5,
+          "name": "LZDecompressMemoryX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 6,
+          "name": "LZCompressMemoryX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 7,
+          "name": "JPEGDecodeMemoryX",
+          "ret": "HRESULT"
+        },
+        {
+          "slot": 8,
+          "name": "EnqueueDwordsX",
+          "ret": "void"
+        },
+        {
+          "slot": 9,
+          "name": "KickoffX",
+          "ret": "void"
+        }
+      ]
+    }
+  ]
+}

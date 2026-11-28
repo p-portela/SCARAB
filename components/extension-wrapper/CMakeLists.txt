@@ -31,12 +31,30 @@ add_custom_command(
   VERBATIM
 )
 
+# The console extension slots are generated too, but from a COMMITTED table
+# rather than from a vendor header: the order was recovered from Microsoft's
+# console header and is recorded in console_slots.json, because that header is
+# not shippable. Generating from the table is what stops the order drifting
+# back to something invented -- the bug this file exists to prevent.
+set(_slots
+  "${_gen}/gen_id3d12devicex_decl.inc" "${_gen}/gen_id3d12devicex_impl.inc"
+  "${_gen}/gen_id3d12graphicscommandlistx_decl.inc" "${_gen}/gen_id3d12graphicscommandlistx_impl.inc"
+  "${_gen}/gen_id3d12consdmacommandlist_decl.inc" "${_gen}/gen_id3d12consdmacommandlist_impl.inc")
+add_custom_command(
+  OUTPUT ${_slots}
+  COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/gen_console_slots.py" --out "${_gen}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/tools/gen_console_slots.py"
+          "${CMAKE_CURRENT_SOURCE_DIR}/console_slots.json"
+  COMMENT "Generating console extension slot blocks from console_slots.json"
+  VERBATIM
+)
+
 # Listed as HEADER_FILE_ONLY sources: that is what makes CMake actually run the
 # custom command. Without listing them they are never built and a stale copy
 # somewhere on the include path gets used instead - exactly the silent drift this
 # generator exists to prevent.
 set_source_files_properties(
-  "${_gen}/gen_device.inc" "${_gen}/gen_clist.inc"
+  "${_gen}/gen_device.inc" "${_gen}/gen_clist.inc" ${_slots}
   PROPERTIES HEADER_FILE_ONLY TRUE)
 
 # Object library so the self-test can exercise the same code the DLL ships.
@@ -45,6 +63,7 @@ add_library(scarab_wrapper_impl OBJECT
   src/guid_defs.cpp
   "${_gen}/gen_device.inc"
   "${_gen}/gen_clist.inc"
+  ${_slots}
 )
 target_include_directories(scarab_wrapper_impl PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}"

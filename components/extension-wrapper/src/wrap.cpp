@@ -66,6 +66,14 @@ static void wlog(const char* fmt, ...) {
     LeaveCriticalSection(&g_cs);
 }
 
+// One refusal for every console extension slot this layer does not implement.
+// It names the slot index, which is the only fact the generated stubs cannot
+// infer: a title that dies here can be traced back to a specific ABI position.
+static HRESULT refuse_slot(int slot) {
+    wlog("console extension X-slot %d -> E_NOTIMPL (not implemented by this layer)", slot);
+    return E_NOTIMPL;
+}
+
 extern "C" void scarab_wrapper_set_qi_audit(int on) {
     InterlockedExchange(&g_qi_audit, on ? 1 : 0);
 }
@@ -206,11 +214,12 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList {
         if (m_pc) m_pc->OMSetStencilRef(Front);
     }
 
-    HRESULT STDMETHODCALLTYPE XSlot_CommandList(UINT Slot, const void* a1, const void* a2,
-                                                const void* a3, const void* a4) override {
-        wlog("XSlot_CommandList(%u) UNKNOWN CONSOLE METHOD args=[%p %p %p %p]", Slot, a1, a2, a3, a4);
-        return E_NOTIMPL;
-    }
+    // ---- every remaining console slot, in ABI order ------------------------
+    // Generated from console_slots.json. The five names this list shares with
+    // the DMA interface below are emitted once: a single override satisfies
+    // both declarations.
+#include "gen_id3d12graphicscommandlistx_impl.inc"
+#include "gen_id3d12consdmacommandlist_impl.inc"
 
     // ---- console extensions: DMA list --------------------------------------
     void STDMETHODCALLTYPE FillRawBuffer(ID3D12Resource* pResource, UINT64 Offset,
@@ -367,11 +376,10 @@ struct DeviceWrapper : public ID3D12DeviceX {
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE XSlot_Device(UINT Slot, const void* a1, const void* a2,
-                                           const void* a3, const void* a4) override {
-        wlog("XSlot_Device(%u) UNKNOWN CONSOLE METHOD args=[%p %p %p %p]", Slot, a1, a2, a3, a4);
-        return E_NOTIMPL;
-    }
+    // ---- every remaining console slot, in ABI order ------------------------
+    // Generated from console_slots.json: 33 device slots this layer does not
+    // implement, each refusing by index.
+#include "gen_id3d12devicex_impl.inc"
 };
 
 // --------------------------------------------------------------------------
@@ -476,10 +484,12 @@ extern "C" int scarab_wrapper_selftest(void) {
     if (d->CreateCommandQueueX(nullptr, nullptr, IID_ID3D12Device, &pv) != E_NOTIMPL) {
         wlog("FAIL CreateCommandQueueX should refuse"); fails++; }
 
-    // 5. unknown appended slots must be recorded, not crash
+    // 5. an unimplemented console slot must refuse by index, not crash.
+    // CreateCounterSetX is device slot 37 -- the last one, which is exactly the
+    // case the old invented order could not address at all.
     checks++;
-    if (d->XSlot_Device(7, (void*)1, (void*)2, (void*)3, (void*)4) != E_NOTIMPL) {
-        wlog("FAIL XSlot_Device"); fails++; }
+    if (d->CreateCounterSetX(nullptr, 0, 0, nullptr) != E_NOTIMPL) {
+        wlog("FAIL CreateCounterSetX (slot 37) should refuse"); fails++; }
 
     // 6. console list methods must not touch a null PC and must honour UMD rules
     checks++;
@@ -490,8 +500,9 @@ extern "C" int scarab_wrapper_selftest(void) {
     l2->FillMemoryWithPattern(nullptr, 0, 16, 0xdeadbeef);
     l2->FillRawBuffer(nullptr, 0, 6, 0);        // 6 is not DWORD aligned -> rejected
     l2->FillRawBuffer(nullptr, 0, 8, 0);        // aligned -> E_NOTIMPL path
-    if (l2->XSlot_CommandList(3, nullptr, nullptr, nullptr, nullptr) != E_NOTIMPL) {
-        wlog("FAIL XSlot_CommandList"); fails++; }
+    // slots are void-returning, so reaching the next line is the assertion:
+    // NopX is list slot 22 and must refuse quietly rather than jump anywhere.
+    l2->NopX();
     l2->Release();
 
     d->Release();
