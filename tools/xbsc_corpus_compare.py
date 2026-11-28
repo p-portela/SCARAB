@@ -135,6 +135,14 @@ def main():
 
     print("records compared: %d" % total)
     print()
+    n_count = buckets["count_differs"]
+    n_epgm = buckets["endpgm_position_differs"]
+    print("count_match_rate   : %.1f%%  (%d/%d)"
+          % (100.0 * (total - n_count) / max(total, 1), total - n_count, total))
+    print("endpgm_match_rate  : %.1f%%  (%d/%d)"
+          % (100.0 * (total - n_epgm - n_count) / max(total, 1),
+             total - n_epgm - n_count, total))
+    print()
     print("buckets:")
     for b, c in buckets.most_common():
         print("  %-34s %6d  %5.1f%%" % (b, c, 100.0 * c / max(total, 1)))

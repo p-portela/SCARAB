@@ -89,6 +89,19 @@ def src0_of(fam, word):
     return None
 
 
+def vop3_has_literal(words, i):
+    """VOP3/VOP3P carry a third dword when any 9-bit source field is the literal
+    sentinel 0xFF (source0/1/2 at word1 bits 0, 9, 18). This is the rule the
+    vendor applies (RdnaVectorOpDecoder + ReadRdnaLiteralOperands): the operand
+    becomes a LiteralConstant and one dword is appended. Missing it splits a
+    3-dword VOP3 into a 2-dword VOP3 plus a bogus instruction at the literal --
+    the dominant remaining boundary drift (tools/xbsc_boundaries.py)."""
+    if i + 1 >= len(words):
+        return False
+    w1 = words[i + 1]
+    return 0xFF in (w1 & 0x1FF, (w1 >> 9) & 0x1FF, (w1 >> 18) & 0x1FF)
+
+
 def instr_length(words, i):
     """Best-effort instruction length in dwords at words[i]. Returns (len, family)."""
     w = words[i]
@@ -98,6 +111,8 @@ def instr_length(words, i):
         # payload word into the instruction.
         nsa = (w >> 1) & 0x3
         return 2 + nsa, fam
+    if fam in ("VOP3", "VOP3P"):
+        return (3 if vop3_has_literal(words, i) else 2), fam
     if fam in TWO_WORD:
         return 2, fam
     if LITERAL_OPERANDS and fam in LITERAL_FAMS:

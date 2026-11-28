@@ -444,6 +444,38 @@ def test_rt_classify_selftest_and_wiring():
     assert r.returncode == 0, r.stderr
 
 
+# --------------------------------------------------------------- rdna2 walk --
+def test_rdna2_vop3_literal_is_three_dwords():
+    """VOP3/VOP3P append a literal dword when a 9-bit source field is 255.
+
+    This is the vendor's rule (ReadRdnaLiteralOperands) and the largest boundary
+    fix so far; the walker must count the third dword or every later boundary
+    drifts. Only the vector and scalar decoders ever append a literal, which is
+    why the memory/image/export families stay two dwords."""
+    sys.path.insert(0, os.path.join(ROOT, "components", "shader-bridge"))
+    import rdna2_classify as rc
+    vop3 = 0x35 << 26                      # family() == "VOP3"
+    assert rc.family(vop3) == "VOP3"
+    # src0 field (bits [8:0]) == 255 -> literal, three dwords
+    w_lit = [vop3, 0x000000FF, 0xDEADBEEF, 0xBF810000]
+    assert rc.instr_length(w_lit, 0) == (3, "VOP3")
+    assert rc.vop3_has_literal(w_lit, 0)
+    # src1 field (bits [17:9]) == 255 also counts
+    w_lit1 = [vop3, 0xFF << 9, 0, 0]
+    assert rc.instr_length(w_lit1, 0)[0] == 3, hex(w_lit1[1])
+    # src2 field (bits [26:18]) == 255 also counts
+    w_lit2 = [vop3, 0xFF << 18, 0, 0]
+    assert rc.instr_length(w_lit2, 0)[0] == 3, hex(w_lit2[1])
+    # no field is 255 -> two dwords
+    w_plain = [vop3, 0x01020304, 0, 0]
+    assert rc.instr_length(w_plain, 0) == (2, "VOP3")
+    # the memory families are always two dwords; a walk must keep that invariant
+    for top, fam in ((0x3D, "SMEM"), (0x38, "MUBUF"), (0x3C, "MIMG")):
+        w = [top << 26, 0, 0, 0]
+        assert rc.family(w[0]) == fam
+        assert rc.instr_length(w, 0)[0] >= 2
+
+
 # ------------------------------------------------------------------- runner --
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())

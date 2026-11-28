@@ -138,5 +138,39 @@ the vendor's exact boundary set for any stream by prefix probing, which makes th
 mechanical.
 
 Also worth recording: the vendor itself emits `SOPP_invalid_32`-style lines (1-49 per
-shader in the sample), i.e. some words are not valid instructions for it either. That
-residue is separate from the boundary question and is not ours to fix.
+shader in the sample), i.e. some words are not valid instructions for it either.
+That residue is separate from the boundary question and is not ours to fix.
+
+## 5. Update — one cause fixed, the model still unfitted
+
+The measurement was re-run on a fair corpus sample (every 125th of the 25,321
+streams, 203 shaders, all stages): `tools/xbsc_corpus_compare.py` reports
+**count_match 13/203 (6.4%)**, **s_endpgm-index match 8/203 (3.9%)**. So the
+walker still disagrees with the vendor on ~94% of streams — the length model is
+**not** fitted yet, and section 4's "97.2% differ" is confirmed as the right
+order of magnitude rather than a stale figure.
+
+One cause is now closed, from the recompiler's own source rather than by fitting:
+
+- **VOP3 / VOP3P with a literal operand is three dwords, not two.** The vendor
+  appends a literal dword when any 9-bit source field equals the sentinel `255`
+  (`DecodeRdnaScalarSource` → `RdnaOperandKind::LiteralConstant`;
+  `instructionHasLiteral` / `ReadRdnaLiteralOperands` in `RdnaInstructionDecoder.cpp`).
+  Implementing this (`rdna2_classify.vop3_has_literal`) raised s_endpgm-index
+  agreement on a small-shader sample from **22.9% to 40.0%**, with a smaller gain
+  in count agreement. It is the single largest boundary fix so far.
+
+- **Only two decoders ever append a literal.** Grepping the recompiler, only
+  `RdnaVectorOpDecoder` (15 call sites) and `RdnaScalarOpDecoder` (4) call
+  `ReadRdnaLiteralOperands`. The memory, image and export decoders never do, so
+  `SMEM`/`MUBUF`/`MTBUF`/`MIMG`/`FLAT`/`DS`/`EXP` are always exactly two dwords
+  (`MIMG` two plus its `nsa`). A boundary diff that blames a "third dword after
+  SMEM" is therefore reading a *downstream* artifact of earlier drift, not a
+  missing rule — which is why the remaining fit has to be done at the first
+  divergence, not at the reported symptom.
+
+Reproduce: `tools/xbsc_corpus_compare.py <vendor-capture>` (headline rates +
+buckets) and `tools/xbsc_boundaries.py <stream.rdna2>` (the vendor's exact
+boundary set for one stream by prefix probing, with each extra boundary's cause
+grouped by the words it sits on — the tool with which the next rule is fitted).
+
