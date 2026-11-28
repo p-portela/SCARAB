@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 static void print_guid(const char* what, const GUID* g) {
     if (!g) return;
@@ -52,10 +53,16 @@ extern "C" void UninitializeApiImpl(void) {}
 // exposes is a fake, it does not claim behavior that is not implemented.
 // shortcut: every slot refuses; the axes that matter (XAsync run/complete,
 // XSystem queries) are the first to implement.
+struct Method;   // recovered slot table entry; defined below
+
 struct GdkObject {
     void** vtable;
     const char* name;
     GUID iid;
+    const Method* methods;   // recovered slot table, or null when unknown
+    int n_methods;
+    bool is_async;           // this family's slots are the XAsync/XTaskQueue set
+    void* last_arg;          // first argument of the most recent call
 };
 
 static bool guid_eq(const GUID& a, const GUID& b) {
@@ -83,29 +90,167 @@ static HRESULT gdk_qi(GdkObject* self, const GUID* riid, void** out) {
 static ULONG gdk_addref(GdkObject*) { return 1; }
 static ULONG gdk_release(GdkObject*) { return 1; }
 
-static HRESULT gdk_refused(GdkObject* self) {
-    printf("xgameruntime: %s: refused\n", self->name);
+// -------------------------------------------------------------------------
+//  Family slot tables
+// -------------------------------------------------------------------------
+// A GDK family is a COM object whose vtable *positions* are the ABI: the
+// title's static libraries ask QueryApiImpl for a family and then call fixed
+// slot indices. Without the order a family can only be refused wholesale -- and
+// a wrong order is worse than a refusal, which is the bug the D3D12 extension
+// slots had.
+//
+// The layout below is taken from VIctory (GPL-3.0), whose HLE module records the
+// per-family slot order recovered from the public GDK static libraries.
+struct Method { int slot; const char* name; };
+
+static const Method kAsyncMethods[] = {
+    {3, "XAsyncGetStatus"},        {4, "XAsyncGetResultSize"},
+    {5, "XAsyncCancel"},           {6, "XAsyncRun"},
+    {7, "XAsyncBegin"},            {9, "XAsyncSchedule"},
+    {10, "XAsyncComplete"},        {11, "XAsyncGetResult"},
+    {12, "XTaskQueueCreate"},      {13, "XTaskQueueCreateComposite"},
+    {14, "XTaskQueueGetPort"},     {15, "XTaskQueueDuplicateHandle"},
+    {16, "XTaskQueueDispatch"},    {17, "XTaskQueueCloseHandle"},
+    {18, "XTaskQueueSubmitCallback"}, {19, "XTaskQueueSubmitDelayedCallback"},
+    {22, "XTaskQueueTerminate"},   {23, "XTaskQueueRegisterMonitor"},
+    {24, "XTaskQueueUnregisterMonitor"}, {25, "XTaskQueueGetCurrentProcessQueue"},
+    {26, "XTaskQueueSetCurrentProcessQueue"}, {29, "XTaskQueueIsCurrentThread"},
+};
+
+// Every family answers IUnknown and nothing else until its table exists. The
+// count is derived, never written down.
+template <size_t N>
+static constexpr int method_count(const Method (&)[N]) { return static_cast<int>(N); }
+
+static const char* method_name(const Method* table, int count, int slot) {
+    for (int i = 0; i < count; ++i)
+        if (table[i].slot == slot) return table[i].name;
+    return nullptr;
+}
+
+// -------------------------------------------------------------------------
+//  XAsync completion state
+// -------------------------------------------------------------------------
+// An XAsyncBlock is caller-owned memory: queue, context, callback, then four
+// pointer-sized words of private storage. Completion state lives in those
+// words, so this needs no side table and no allocation.
+struct AsyncState {
+    HRESULT status;
+    unsigned flags;        // kAsync*
+    void* result;
+    size_t result_size;
+    const void* identity;
+};
+enum : unsigned { kAsyncStarted = 1u, kAsyncComplete = 2u, kAsyncCancelled = 4u };
+// Layout-compatible with the GDK's XAsyncBlock; the launcher shims cannot
+// include the vendor header, so the shape is stated here and checked below.
+struct XAsyncBlockLite {
+    void* queue;
+    void* context;
+    void (*callback)(XAsyncBlockLite*);
+    unsigned char internal[sizeof(void*) * 4];
+};
+
+static AsyncState* async_state(XAsyncBlockLite* b) {
+    static_assert(sizeof(AsyncState) <= sizeof(b->internal),
+                  "XAsyncBlock::internal is where completion state lives");
+    return reinterpret_cast<AsyncState*>(b->internal);
+}
+
+static HRESULT async_get_status(XAsyncBlockLite* b) {
+    if (!b) return E_INVALIDARG;
+    AsyncState* s = async_state(b);
+    if (!(s->flags & kAsyncStarted)) return E_PENDING;   // nothing in flight
+    return s->status;
+}
+
+static HRESULT async_get_result_size(XAsyncBlockLite* b, size_t* size) {
+    if (!b || !size) return E_INVALIDARG;
+    AsyncState* s = async_state(b);
+    if (!(s->flags & kAsyncComplete)) return E_PENDING;
+    *size = s->result_size;
+    return S_OK;
+}
+
+static HRESULT async_cancel(XAsyncBlockLite* b) {
+    if (!b) return E_INVALIDARG;
+    AsyncState* s = async_state(b);
+    s->flags |= kAsyncCancelled;
+    s->status = E_ABORT;
+    return S_OK;
+}
+
+// mingw's headers do not define this one; the GDK's value is 0x8000000E.
+static const HRESULT kEIllegalMethodCall = static_cast<HRESULT>(0x8000000EL);
+
+static HRESULT async_get_result(XAsyncBlockLite* b, const void* identity, size_t buffer_size,
+                                void* buffer, size_t* buffer_used) {
+    if (!b) return E_INVALIDARG;
+    AsyncState* s = async_state(b);
+    if (!(s->flags & kAsyncComplete)) return E_PENDING;
+    if (s->flags & kAsyncCancelled) return E_ABORT;
+    if (identity && s->identity && identity != s->identity) return kEIllegalMethodCall;
+    if (buffer_used) *buffer_used = s->result_size;
+    if (s->result_size == 0) return S_OK;
+    if (!buffer) return E_POINTER;
+    if (buffer_size < s->result_size) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    memcpy(buffer, s->result, s->result_size);
+    return S_OK;
+}
+
+// Dispatch for one family slot: name it, then either serve it or refuse it.
+static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void* a3,
+                            void* a4, void* a5) {
+    const char* name = self->methods ? method_name(self->methods, self->n_methods, slot) : nullptr;
+    if (self->is_async) {
+        auto* block = reinterpret_cast<XAsyncBlockLite*>(a1);
+        switch (slot) {
+        case 3:  return async_get_status(block);
+        case 4:  return async_get_result_size(block, reinterpret_cast<size_t*>(a2));
+        case 5:  return async_cancel(block);
+        case 11: return async_get_result(block, a2, reinterpret_cast<size_t>(a3), a4,
+                                         reinterpret_cast<size_t*>(a5));
+        default: break;
+        }
+    }
+    printf("xgameruntime: %s::%s (slot offset 0x%02x) -> E_NOTIMPL\n",
+           self->name ? self->name : "?", name ? name : "unmapped", slot * 8);
     fflush(stdout);
     return E_NOTIMPL;
 }
 
+// One thunk per slot, so a call can name the slot it landed on. Five arguments
+// are captured because the widest slot this layer serves takes five; a slot
+// with fewer simply never reads the extras.
+#define GDK_SLOT(n) \
+    static HRESULT gdk_slot##n(GdkObject* self, void* a1, void* a2, void* a3, void* a4, \
+                               void* a5) { \
+        return gdk_dispatch(self, n, a1, a2, a3, a4, a5); \
+    }
+GDK_SLOT(3) GDK_SLOT(4) GDK_SLOT(5) GDK_SLOT(6) GDK_SLOT(7) GDK_SLOT(8)
+GDK_SLOT(9) GDK_SLOT(10) GDK_SLOT(11) GDK_SLOT(12) GDK_SLOT(13) GDK_SLOT(14)
+GDK_SLOT(15) GDK_SLOT(16) GDK_SLOT(17) GDK_SLOT(18) GDK_SLOT(19) GDK_SLOT(20)
+GDK_SLOT(21) GDK_SLOT(22) GDK_SLOT(23) GDK_SLOT(24) GDK_SLOT(25) GDK_SLOT(26)
+GDK_SLOT(27) GDK_SLOT(28) GDK_SLOT(29) GDK_SLOT(30) GDK_SLOT(31) GDK_SLOT(32)
+GDK_SLOT(33) GDK_SLOT(34) GDK_SLOT(35) GDK_SLOT(36) GDK_SLOT(37) GDK_SLOT(38)
+GDK_SLOT(39) GDK_SLOT(40)
+#undef GDK_SLOT
+
 static const void* GDK_VTBL[] = {
-    (const void*)&gdk_qi,
-    (const void*)&gdk_addref,
-    (const void*)&gdk_release,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused, (const void*)&gdk_refused,
-    (const void*)&gdk_refused, (const void*)&gdk_refused,
+    (const void*)&gdk_qi,  (const void*)&gdk_addref, (const void*)&gdk_release,
+    (const void*)&gdk_slot3,  (const void*)&gdk_slot4,  (const void*)&gdk_slot5,
+    (const void*)&gdk_slot6,  (const void*)&gdk_slot7,  (const void*)&gdk_slot8,
+    (const void*)&gdk_slot9,  (const void*)&gdk_slot10, (const void*)&gdk_slot11,
+    (const void*)&gdk_slot12, (const void*)&gdk_slot13, (const void*)&gdk_slot14,
+    (const void*)&gdk_slot15, (const void*)&gdk_slot16, (const void*)&gdk_slot17,
+    (const void*)&gdk_slot18, (const void*)&gdk_slot19, (const void*)&gdk_slot20,
+    (const void*)&gdk_slot21, (const void*)&gdk_slot22, (const void*)&gdk_slot23,
+    (const void*)&gdk_slot24, (const void*)&gdk_slot25, (const void*)&gdk_slot26,
+    (const void*)&gdk_slot27, (const void*)&gdk_slot28, (const void*)&gdk_slot29,
+    (const void*)&gdk_slot30, (const void*)&gdk_slot31, (const void*)&gdk_slot32,
+    (const void*)&gdk_slot33, (const void*)&gdk_slot34, (const void*)&gdk_slot35,
+    (const void*)&gdk_slot36, (const void*)&gdk_slot37, (const void*)&gdk_slot38,
+    (const void*)&gdk_slot39, (const void*)&gdk_slot40,
 };
 // Derived, never written down: an earlier revision's commit message claimed 40
 // slots while the table held 41. Sizing it here keeps the number honest.
@@ -143,6 +288,18 @@ static void init_families() {
         f.object.vtable = const_cast<void**>(GDK_VTBL);
         f.object.name = f.name;
         f.object.iid = f.iid;
+        f.object.methods = nullptr;
+        f.object.n_methods = 0;
+        f.object.is_async = false;
+        f.object.last_arg = nullptr;
+        // Only the family whose slot order is recovered gets a named table.
+        // A family without one still answers IUnknown and refuses by slot,
+        // which is honest; inventing an order would not be.
+        if (std::strcmp(f.name, "XASYNC") == 0) {
+            f.object.methods = kAsyncMethods;
+            f.object.n_methods = method_count(kAsyncMethods);
+            f.object.is_async = true;
+        }
     }
 }
 
