@@ -74,6 +74,14 @@ timestamp 0, 1 section ⇒ code-integrity catalog. Relevant to any signature-byp
 - ⇒ **Encrypted (or at minimum compressed beyond recovery without keys). Not a source of system DLLs
   in its current state.** This is the single biggest acquisition blocker.
 
+  *T07 cross-check:* the GDK installation ships a redistributable system image,
+  `xbox/redist/GameOS.Xvd`, 372,441,088 bytes — a different image, same format family. It was tested
+  the same way and gives the **same verdict**: `msft-xvd` header at `0x200`; entropy 6.42 b/B over
+  the first 512 bytes (220 distinct values) rising to 7.68–8.00 b/B from 64 KiB onward; no
+  module/filename string (`d3d12_xs`, `d3d12_x`, `ntdll`, `kernelbase`, `umd12`, `xhit`) anywhere in
+  372 MB; and 0 valid PE images among 5,742 `MZ` byte-pairs. Encrypted, not readable — so the L1
+  system DLLs used elsewhere in this repo come from the GDK's symbol/PDB set, not from this image.
+
 ## 5. Implication
 
 As first extracted, the package was one runtime-DLL chunk plus metadata: no title

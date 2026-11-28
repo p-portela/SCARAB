@@ -10,6 +10,7 @@
 
 #include "memory_adapter.h"
 #include "xmem.h"
+#include "uma_tiering.h"
 
 static int fails = 0;
 static void check(bool ok, const char* what) {
@@ -18,9 +19,281 @@ static void check(bool ok, const char* what) {
     if (!ok) fails++;
 }
 
+// --- a mocked ID3D12Device residency vtable, so the manager's "real" grade is
+// exercised without a GPU. The callbacks just count and record.
+struct MockDevice {
+    int make_resident_calls;
+    int evict_calls;
+    int set_priority_calls;
+    uint32_t last_priority;
+    void* last_pageable;
+};
+static int mock_make_resident(void* ctx, void* pageable, uint32_t count) {
+    MockDevice* d = (MockDevice*)ctx;
+    d->make_resident_calls += (int)count;
+    d->last_pageable = pageable;
+    return 0;
+}
+static int mock_evict(void* ctx, void* pageable, uint32_t count) {
+    MockDevice* d = (MockDevice*)ctx;
+    d->evict_calls += (int)count;
+    d->last_pageable = pageable;
+    return 0;
+}
+static int mock_set_priority(void* ctx, void* pageable, uint32_t prio) {
+    MockDevice* d = (MockDevice*)ctx;
+    d->set_priority_calls++;
+    d->last_priority = prio;
+    d->last_pageable = pageable;
+    return 0;
+}
+
 int main() {
     printf("memory-adapter self-test\n");
     fflush(stdout);
+
+    // --- T04 budget: install a mocked IDXGIAdapter3 budget up front so the
+    // shim's band model is deterministic and never reaches for a real adapter
+    // on this host. 12 GiB VRAM (a 12 GB card, the design's favourable case)
+    // and 32 GiB system RAM. Seeds used=0 so the model counts only our own
+    // allocations.
+    const uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+    const uint64_t kLocal = 12 * kGiB;
+    const uint64_t kNonLocal = 32 * kGiB;
+    scarab_uma_set_budget_source(kLocal, kNonLocal, 0, 0, 1);
+    check(scarab_uma_budget_grade() == XTL_GRADE_REAL,
+          "installed budget source is grade=real");
+
+    // --- band model: headroom arithmetic, accounting, peak ---
+    {
+        XtlBandModel m;
+        scarab_band_model_from_budget(&m, kLocal, kNonLocal);
+        // 15% headroom reserved for the OS/compositor sharing the adapter.
+        check(m.optimal_limit == kLocal - kLocal * 15 / 100 && m.optimal_limit == 10952166605ull,
+              "optimal_limit = LOCAL budget minus 15% headroom");
+        check(m.standard_limit == kNonLocal - kNonLocal * 15 / 100 &&
+              m.standard_limit == 29205777613ull,
+              "standard_limit = NON_LOCAL budget minus 15% headroom");
+        check(scarab_band_model_account(&m, XTL_BAND_OPTIMAL, 1000, 1) == 0 &&
+              m.optimal_used == 1000 && m.peak == 1000,
+              "account adds to a band and raises peak");
+        scarab_band_model_account(&m, XTL_BAND_STANDARD, 500, 1);
+        check(m.peak == 1500, "peak tracks the band total");
+        scarab_band_model_account(&m, XTL_BAND_OPTIMAL, 999999, 0);
+        check(m.optimal_used == 0, "release clamps at zero, never underflows");
+        check(scarab_band_model_account(&m, 7, 1, 1) == -1 &&
+              scarab_band_model_account(NULL, 0, 1, 1) == -1,
+              "unknown band / null model refused");
+    }
+
+    // --- M1: the placement policy table. One function, every XMem flag
+    // combination: band bits x {cpu, graphics} x {coherent}. Asserted as
+    // invariants rather than a wall of literals.
+    {
+        static const uint64_t kBandFlags[] = { 0, 0x80, 0x180, 0x280, 0x380 };
+        static const uint64_t kKindFlags[] = { 0x1, 0x3 };  // XMEM_CPU, XMEM_GRAPHICS
+        int combos = 0, bad = 0;
+        for (int bi = 0; bi < 5; bi++) {
+            for (int ki = 0; ki < 2; ki++) {
+                for (int coh = 0; coh < 2; coh++) {
+                    XtlAllocIntent in;
+                    memset(&in, 0, sizeof(in));
+                    in.xmem_flags = kBandFlags[bi] | kKindFlags[ki];
+                    in.size = 0x10000;
+                    in.graphics = (kKindFlags[ki] == 0x3) ? 1u : 0u;
+                    in.coherent = (uint32_t)coh;
+                    XtlPlacement p;
+                    combos++;
+                    if (scarab_placement_for_intent(&in, &p) != 0) { bad++; continue; }
+                    const bool band_present = (in.xmem_flags & 0x80) != 0;
+                    const bool preferred = (in.xmem_flags & 0x100) != 0;
+                    const bool optimal_band = (in.xmem_flags & 0x200) != 0;
+                    const bool required = band_present && !preferred;
+                    const bool graphics = in.graphics != 0;
+
+                    if (graphics && coh) {
+                        // onion / incoherent: CUSTOM + WRITE_COMBINE, recorded
+                        if (p.heap_type != XTL_HEAP_TYPE_CUSTOM ||
+                            p.cpu_page_property != XTL_CPU_PAGE_WRITE_COMBINE ||
+                            p.grade != XTL_GRADE_RECORDED) bad++;
+                    } else if (band_present && optimal_band && required) {
+                        if (p.heap_type != XTL_HEAP_TYPE_DEFAULT || p.memory_pool != XTL_MEMORY_POOL_L1 ||
+                            p.pinned != 1 || p.demotable != 0 || p.band != XTL_BAND_OPTIMAL ||
+                            p.grade != XTL_GRADE_REAL) bad++;
+                    } else if (band_present && optimal_band && preferred) {
+                        if (p.heap_type != XTL_HEAP_TYPE_DEFAULT || p.pinned != 0 ||
+                            p.demotable != 1 || p.band != XTL_BAND_OPTIMAL) bad++;
+                    } else if (band_present) {
+                        if (p.heap_type != XTL_HEAP_TYPE_CUSTOM || p.memory_pool != XTL_MEMORY_POOL_L0 ||
+                            p.band != XTL_BAND_STANDARD || p.demotable != 1) bad++;
+                    } else if (graphics) {
+                        if (p.heap_type != XTL_HEAP_TYPE_DEFAULT || p.band != XTL_BAND_OPTIMAL) bad++;
+                    } else {
+                        if (p.heap_type != XTL_HEAP_COMMITTED || p.band != XTL_BAND_STANDARD) bad++;
+                    }
+                }
+            }
+        }
+        printf("    policy table: %d combinations exercised\n", combos);
+        check(combos == 20 && bad == 0, "placement policy: all XMem flag combinations consistent");
+
+        // Canonical rows, pinned literally.
+        XtlAllocIntent req; memset(&req, 0, sizeof(req));
+        req.xmem_flags = 0x280; req.graphics = 1; req.size = 4 * kGiB;
+        XtlPlacement pr;
+        check(scarab_placement_for_intent(&req, &pr) == 0 &&
+              pr.heap_type == XTL_HEAP_TYPE_DEFAULT && pr.memory_pool == XTL_MEMORY_POOL_L1 &&
+              pr.pinned == 1 && pr.demotable == 0 && pr.band == XTL_BAND_OPTIMAL &&
+              pr.grade == XTL_GRADE_REAL,
+              "GPU-optimal REQUIRED -> DEFAULT heap (VRAM), pinned");
+
+        XtlAllocIntent pref; memset(&pref, 0, sizeof(pref));
+        pref.xmem_flags = 0x380; pref.graphics = 1;
+        check(scarab_placement_for_intent(&pref, &pr) == 0 &&
+              pr.heap_type == XTL_HEAP_TYPE_DEFAULT && pr.pinned == 0 && pr.demotable == 1,
+              "GPU-optimal PREFERRED -> VRAM while it fits, demotable");
+
+        XtlAllocIntent std; memset(&std, 0, sizeof(std));
+        std.xmem_flags = 0x80; std.graphics = 1;
+        check(scarab_placement_for_intent(&std, &pr) == 0 &&
+              pr.heap_type == XTL_HEAP_TYPE_CUSTOM && pr.memory_pool == XTL_MEMORY_POOL_L0 &&
+              pr.cpu_page_property == XTL_CPU_PAGE_WRITE_BACK && pr.band == XTL_BAND_STANDARD,
+              "STANDARD -> CUSTOM heap + MEMORY_POOL_L0 (system RAM)");
+
+        XtlAllocIntent onion; memset(&onion, 0, sizeof(onion));
+        onion.xmem_flags = 0x3; onion.graphics = 1; onion.coherent = 1;
+        check(scarab_placement_for_intent(&onion, &pr) == 0 &&
+              pr.heap_type == XTL_HEAP_TYPE_CUSTOM &&
+              pr.cpu_page_property == XTL_CPU_PAGE_WRITE_COMBINE &&
+              pr.grade == XTL_GRADE_RECORDED,
+              "graphics + coherent (onion) -> CUSTOM + WRITE_COMBINE (recorded)");
+
+        XtlAllocIntent tool; memset(&tool, 0, sizeof(tool));
+        tool.xmem_flags = 0x10;
+        check(scarab_placement_for_intent(&tool, &pr) == 0 &&
+              pr.heap_type == XTL_HEAP_COMMITTED && pr.grade == XTL_GRADE_REFUSED,
+              "XMEM_TOOL -> no PC partition: refused");
+    }
+
+    // --- M2: residency manager with a mocked device (grade=real) ---
+    {
+        MockDevice dev; memset(&dev, 0, sizeof(dev));
+        XtlResidencyDevice vd;
+        vd.ctx = &dev;
+        vd.make_resident = mock_make_resident;
+        vd.evict = mock_evict;
+        vd.set_priority = mock_set_priority;
+
+        XtlResidencyManager rm;
+        scarab_residency_init(&rm, &vd);
+        scarab_residency_set_budget(&rm, 8 * kGiB, kNonLocal);  // optimal_limit = 6.8 GiB
+
+        XtlAllocIntent pinned; memset(&pinned, 0, sizeof(pinned));
+        pinned.xmem_flags = 0x280; pinned.graphics = 1; pinned.size = 4 * kGiB;
+        XtlAllocIntent preferred; memset(&preferred, 0, sizeof(preferred));
+        preferred.xmem_flags = 0x380; preferred.graphics = 1; preferred.size = 8 * kGiB;
+        XtlAllocIntent standard; memset(&standard, 0, sizeof(standard));
+        standard.xmem_flags = 0x80; standard.graphics = 1; standard.size = 2 * kGiB;
+
+        uint64_t id_pinned = scarab_residency_add(&rm, (void*)0x1000, &pinned);
+        uint64_t id_pref = scarab_residency_add(&rm, (void*)0x2000, &preferred);
+        uint64_t id_std = scarab_residency_add(&rm, (void*)0x3000, &standard);
+        check(id_pinned && id_pref && id_std && id_pinned != id_pref && id_pref != id_std,
+              "residency ids are distinct and non-zero");
+        check(rm.model.optimal_used == 12 * kGiB && rm.model.standard_used == 2 * kGiB,
+              "band usage charged on add");
+        check(rm.entries[0].priority == XTL_RESIDENCY_PRIORITY_MAXIMUM &&
+              rm.entries[1].priority == XTL_RESIDENCY_PRIORITY_HIGH &&
+              rm.entries[2].priority == XTL_RESIDENCY_PRIORITY_NORMAL,
+              "priority: required/optimal -> MAXIMUM, preferred -> HIGH, standard -> NORMAL");
+
+        int decisions = scarab_residency_enforce_budget(&rm);
+        check(decisions >= 2, "budget loop made at least a MakeResident and an Evict");
+        check(dev.make_resident_calls == 1 && dev.set_priority_calls == 1,
+              "required set MakeResident'd through the device (grade=real)");
+        check(dev.evict_calls == 1, "one demotable entry evicted through the device");
+        check(rm.model.optimal_used == 4 * kGiB && rm.model.standard_used == 10 * kGiB,
+              "eviction demoted the preferred 8 GiB from VRAM to system RAM");
+        check(rm.model.optimal_used <= rm.model.optimal_limit,
+              "optimal band is within its limit after eviction");
+        check(rm.evictions == 1, "one eviction recorded");
+
+        // A standard-band overflow has nowhere to go: refused, not faked.
+        scarab_residency_set_budget(&rm, 8 * kGiB, 4 * kGiB);  // standard_limit = 3.4 GiB
+        uint64_t refusals_before = rm.refusals;
+        scarab_residency_enforce_budget(&rm);
+        check(rm.refusals > refusals_before, "standard-band overflow refused under budget pressure");
+
+        // Trim (M6): evict lowest-priority demotable entries first.
+        XtlResidencyManager rt;
+        scarab_residency_init(&rt, nullptr);  // recorded-only (no device)
+        scarab_residency_set_budget(&rt, 64 * kGiB, 64 * kGiB);
+        XtlAllocIntent s1; memset(&s1, 0, sizeof(s1));
+        s1.xmem_flags = 0x80; s1.graphics = 1; s1.size = 1 * kGiB;  // NORMAL
+        XtlAllocIntent cpu1; memset(&cpu1, 0, sizeof(cpu1));
+        cpu1.xmem_flags = 0x1; cpu1.size = 1 * kGiB;                // LOW (committed)
+        scarab_residency_add(&rt, (void*)0x4000, &s1);
+        uint64_t id_s1 = rt.entries[0].id;
+        scarab_residency_add(&rt, (void*)0x5000, &cpu1);
+        uint64_t id_cpu = rt.entries[1].id;
+        int trimmed = scarab_residency_trim(&rt, 1 * kGiB);
+        check(trimmed >= 1 && rt.evictions == 1 && rt.recorded > 0,
+              "trim evicts (recorded, no device) at least one demotable entry");
+        check(rt.count == 2 && rt.entries[1].id == id_cpu && rt.entries[1].demotable == 0 &&
+              rt.entries[0].id == id_s1 && rt.entries[0].demotable == 1,
+              "trim evicted the lowest-priority (LOW) entry first");
+    }
+
+    // --- a headless manager books decisions as recorded ---
+    {
+        XtlResidencyManager rm;
+        scarab_residency_init(&rm, nullptr);
+        scarab_residency_set_budget(&rm, 1 * kGiB, 8 * kGiB);  // optimal_limit ~ 0.85 GiB
+        XtlAllocIntent pinned; memset(&pinned, 0, sizeof(pinned));
+        pinned.xmem_flags = 0x280; pinned.graphics = 1; pinned.size = 512 * 1024 * 1024;
+        scarab_residency_add(&rm, nullptr, &pinned);
+        scarab_residency_enforce_budget(&rm);
+        check(rm.recorded >= 1 && rm.decisions >= 1,
+              "no device: residency decisions booked as recorded, not real");
+    }
+
+    // --- M6: transfer / prefetch grades ---
+    {
+        XtlTransferResult tr;
+        check(scarab_uma_transfer_memory(0, 2 * kGiB, &tr) == 0 &&
+              tr.is_transition == 0 && tr.grade == XTL_GRADE_RECORDED &&
+              tr.bytes == 2 * kGiB,
+              "XMemTransferMemory -> documented no-op (recorded), success");
+        check(scarab_uma_prefetch_memory(nullptr, 0) == XTL_GRADE_REFUSED,
+              "PrefetchMemoryX -> refused (no user-mode CPDMA on PC)");
+        check(XMemTransferMemory(XMemTransferToolsToTitle, 0x1000) != 0,
+              "the shim's XMemTransferMemory still returns success");
+    }
+
+    // --- M4/M5: synthetic physical band boundary, stable and derived ---
+    {
+        XMEM_PHYSICAL_MEMORY_LAYOUT lay1, lay2;
+        memset(&lay1, 0, sizeof(lay1));
+        memset(&lay2, 0, sizeof(lay2));
+        check(XMemGetPhysicalMemoryLayout(&lay1) != 0 && lay1.LowestPageNumber == 1,
+              "physical layout reports page 0 as 'none', pages start at 1");
+        check(lay1.LowestPageNumberGpuOptimalBandwidth > 1,
+              "physical layout reports a synthetic GPU-optimal band boundary");
+        XMemGetPhysicalMemoryLayout(&lay2);
+        check(lay1.LowestPageNumberGpuOptimalBandwidth == lay2.LowestPageNumberGpuOptimalBandwidth,
+              "the synthetic boundary is stable for the process lifetime");
+    }
+
+    // --- the IDXGIAdapter3 probe is exercised but never assumed to succeed ---
+    {
+        uint64_t lb = 0, nb = 0, lu = 0, nu = 0;
+        int rc = scarab_uma_query_dxgi(&lb, &nb, &lu, &nu);
+        printf("    dxgi probe: rc=%d local_budget=%llu nonlocal_budget=%llu\n",
+               rc, (unsigned long long)lb, (unsigned long long)nb);
+        fflush(stdout);
+        check(rc == 0 || rc == -1, "dxgi budget probe returns without crashing");
+    }
+
 
     // --- flag translation: honest report ---
     XtlFlagTranslation t;
@@ -59,15 +332,41 @@ int main() {
         XMemFree(q, 0x00000000u);
     }
 
-    // working set statistics: the real struct, with the usage we can account for.
-    // Limits are deliberately left zero until the budget policy exists (T04), so
-    // that is asserted too -- a nonzero limit here would be an invented number.
+    // working set statistics: the real struct, with the usage we can account for
+    // and the limits synthesised from the installed budget policy (T04). The
+    // limits are policy (VRAM budget minus headroom), not a console constant.
     XMEM_WORKING_SET_STATISTICS stats;
     memset(&stats, 0, sizeof(stats));
     check(XMemGetWorkingSetStatistics(XMEM_WORKING_SET_ALL, &stats) != 0,
           "XMemGetWorkingSetStatistics succeeds");
     check(stats.GameUsedPeak > 0, "peak title usage accounted");
-    check(stats.GameLimit == 0, "limits stay zero until the budget policy exists");
+    const uint64_t opt_lim = kLocal - kLocal * 15 / 100;
+    const uint64_t std_lim = kNonLocal - kNonLocal * 15 / 100;
+    check(stats.GameLimit == opt_lim + std_lim,
+          "GameLimit = VRAM + system-RAM budgets minus headroom");
+    check(stats.GpuOptimalBandwidthLimit == opt_lim,
+          "GpuOptimalBandwidthLimit = LOCAL (VRAM) budget minus headroom");
+    check(stats.GameUsedPeak >= stats.GameUsed, "GameUsedPeak >= GameUsed");
+
+    // M5: internally-consistent accounting across the two bands, under a
+    // band-flagged allocation.
+    {
+        const size_t SZ = 1ull << 20;  // 1 MiB
+        void* g = XMemVirtualAlloc(NULL, SZ, MEM_RESERVE | MEM_COMMIT,
+                                   XMEM_GPU_OPTIMAL_BANDWIDTH_REQUIRED | XMEM_GRAPHICS,
+                                   PAGE_READWRITE);
+        check(g != NULL, "band-flagged committed allocation succeeds");
+        XMEM_WORKING_SET_STATISTICS s2;
+        memset(&s2, 0, sizeof(s2));
+        check(XMemGetWorkingSetStatistics(XMEM_WORKING_SET_ALL, &s2) != 0,
+              "working-set statistics under a band allocation");
+        check(s2.GpuOptimalBandwidthUsed >= SZ, "optimal band charged via the band flag");
+        check(s2.GameUsed >= s2.GpuOptimalBandwidthUsed, "GameUsed covers the optimal band");
+        check(s2.GpuPageTableSize > 0, "GPU page-table size synthesised from optimal usage");
+        check(s2.GameLimit == opt_lim + std_lim, "limits consistent under live usage");
+        if (g)
+            XMemFree(g, make_xalloc_attributes(0, 0, XALLOC_MEMTYPE_GRAPHICS_CACHEABLE, 0, 0, 0));
+    }
 
     // physical pages: 64 KiB units over one lazy section, aliasable
     ULONG_PTR n = 2;

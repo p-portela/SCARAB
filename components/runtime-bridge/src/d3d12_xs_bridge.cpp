@@ -412,9 +412,41 @@ extern "C" HRESULT WINAPI D3D10CreateBlob(SIZE_T NumBytes, void** ppBuffer) {
 // ===========================================================================
 //  ORDINAL 1/18  --  trivial console memory / cache primitives
 // ===========================================================================
-extern "C" void WINAPI D3D12ZeroMemoryX(void* pData, SIZE_T Size) {
-    // console fast-zero helper; plain zeroing is semantically equivalent
-    if (pData && Size) memset(pData, 0, Size);
+// Declared console types for D3D12ZeroMemoryX, transcribed because this bridge
+// is header-free by design. The previously exported shape was (void*, SIZE_T),
+// which is the wrong ABI: the declared call is a range-counted batch.
+enum D3D12CONS_ZERO_MEMORY_FLAGS {
+    D3D12CONS_ZERO_MEMORY_FLAG_NONE = 0,
+    D3D12CONS_ZERO_MEMORY_FLAG_CPU_MEMSET_ONLY = 1,
+};
+struct D3D12CONS_ZERO_MEMORY_RANGE {
+    void* pBaseAddress;
+    SIZE_T SizeBytes;
+};
+struct D3D12CONS_ZERO_MEMORY_BUFFERS {
+    unsigned long long ExecutableMemoryBuffer;   // D3D12_GPU_VIRTUAL_ADDRESS
+    UINT ExecutableMemoryBufferSizeBytes;
+    unsigned long long UncachedMemoryBuffer;     // D3D12_GPU_VIRTUAL_ADDRESS
+    UINT UncachedMemoryBufferSizeBytes;
+};
+
+extern "C" HRESULT WINAPI D3D12ZeroMemoryX(UINT RangeCount,
+                                          const D3D12CONS_ZERO_MEMORY_RANGE* pRanges,
+                                          const D3D12CONS_ZERO_MEMORY_BUFFERS* pTitleProvidedMemory,
+                                          D3D12CONS_ZERO_MEMORY_FLAGS Flags) {
+    // The caller's ranges are zeroed on the CPU, which is semantically what the
+    // console helper does for them. The title-provided GPU scratch buffers have
+    // no PC analogue, so they are recorded and not used.
+    blog("D3D12ZeroMemoryX(ranges=%u, flags=0x%x)", RangeCount, (unsigned)Flags);
+    (void)pTitleProvidedMemory;
+    (void)Flags;
+    if (pRanges) {
+        for (UINT i = 0; i < RangeCount; ++i) {
+            if (pRanges[i].pBaseAddress && pRanges[i].SizeBytes)
+                memset(pRanges[i].pBaseAddress, 0, pRanges[i].SizeBytes);
+        }
+    }
+    return S_OK;
 }
 
 extern "C" void WINAPI D3DFlushEntireCpuCache() {
@@ -429,22 +461,30 @@ extern "C" void WINAPI D3DFlushEntireCpuCache() {
 static volatile LONG g_debug_flags = 0;
 static volatile LONG g_mem_profiling = 0;
 
-extern "C" HRESULT WINAPI D3D12ConsGetProcessDebugFlags(UINT* pFlags) {
-    if (!pFlags) return E_POINTER;
-    *pFlags = (UINT)InterlockedCompareExchange(&g_debug_flags, 0, 0);
-    blog("D3D12ConsGetProcessDebugFlags -> 0x%x", *pFlags);
-    return S_OK;
+// Both of the next two had the wrong ABI. The console header declares the getter
+// as returning D3D12XBOX_PROCESS_DEBUG_FLAGS *by value* with no arguments, and
+// the profiling toggle as (UINT64*, UINT64, UINT64*) -- not a single BOOL.
+// The enum is four bytes, so `unsigned long` carries it exactly.
+extern "C" unsigned long WINAPI D3D12ConsGetProcessDebugFlags(void) {
+    unsigned long f = (unsigned long)InterlockedCompareExchange(&g_debug_flags, 0, 0);
+    blog("D3D12ConsGetProcessDebugFlags -> 0x%lx", f);
+    return f;
 }
 
-extern "C" HRESULT WINAPI D3D12ConsSetProcessDebugFlags(UINT Flags) {
-    blog("D3D12ConsSetProcessDebugFlags(0x%x) -> recorded, not honoured by PC runtime", Flags);
+extern "C" HRESULT WINAPI D3D12ConsSetProcessDebugFlags(unsigned long Flags) {
+    blog("D3D12ConsSetProcessDebugFlags(0x%lx) -> recorded, not honoured by PC runtime", Flags);
     InterlockedExchange(&g_debug_flags, (LONG)Flags);
     return S_OK;
 }
 
-extern "C" HRESULT WINAPI D3D12ConsEnableMemoryProfiling(WINBOOL Enable) {
-    blog("D3D12ConsEnableMemoryProfiling(%d) -> recorded (no PC equivalent)", Enable);
-    InterlockedExchange(&g_mem_profiling, Enable ? 1 : 0);
+extern "C" HRESULT WINAPI D3D12ConsEnableMemoryProfiling(UINT64* pIndex, UINT64 Count,
+                                                         UINT64* pBuffer) {
+    // Recorded only: the PC driver exposes no equivalent profiling ring.
+    blog("D3D12ConsEnableMemoryProfiling(count=%llu) -> recorded (no PC equivalent)",
+         (unsigned long long)Count);
+    (void)pIndex;
+    (void)pBuffer;
+    InterlockedExchange(&g_mem_profiling, 1);
     return S_OK;
 }
 

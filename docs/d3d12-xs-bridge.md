@@ -122,6 +122,46 @@ deliberate — it removes the risk that a guessed signature corrupts the stack, 
 it is strictly better than not exporting the symbol at all (which would fail
 `GetProcAddress` at load).
 
+**Resolved against the console headers (T07).** The console headers are now on
+disk, so the arity is no longer a guess. The console runtime's own export names
+(from its export directory) and the prototypes Microsoft's headers declare:
+
+| ordinal | console export name | declaration | typed prototype |
+|---|---|---|---|
+| 4 | `D3D12ConfigureVirtualMemoryX` | `xbox/include/gen9/d3d12_xs.h:13174` | `HRESULT WINAPI D3D12ConfigureVirtualMemoryX(D3D12XBOX_VIRTUAL_MEMORY_CONFIGURATION* pVMConfiguration)` |
+| 12 | `D3D12UploadCustomMicrocodeX` | `xbox/include/gen8/d3d12_x.h:16222` | `HRESULT D3DAPI D3D12UploadCustomMicrocodeX(UINT32 MicrocodeVersion, SIZE_T CeMicrocodeSizeBytes, const void* pCeMicrocode, SIZE_T PfpMicrocodeSizeBytes, const void* pPfpMicrocode, SIZE_T MeMicrocodeSizeBytes, const void* pMeMicrocode)` |
+| 19 | `DXGIXGetFrameStatistics` | `xbox/include/gen8/d3d11_x.h:49190` | `HRESULT D3DAPI DXGIXGetFrameStatistics(UINT NumberFramesRequested, DXGIX_FRAME_STATISTICS* pStats)` |
+| 20 | `DXGIXPresentArray` | `xbox/include/gen8/d3d11_x.h:49144` | `HRESULT D3DAPI DXGIXPresentArray(UINT SyncInterval, UINT PresentImmediateThreshold, UINT Flags, UINT NumSwapChains, IDXGISwapChain1* const* ppSwapChain, const DXGIX_PRESENTARRAY_PARAMETERS* pPresentParameters)` |
+| 21 | `DXGIXSetFrameNotification` | `xbox/include/gen8/d3d11_x.h:49236` | `HRESULT D3DAPI DXGIXSetFrameNotification(DXGIX_FRAME_NOTIFICATION NotificationType, HANDLE hEvent)` |
+| 22 | `DXGIXSetVLineNotification` | `xbox/include/gen8/d3d11_x.h:49215` | `HRESULT D3DAPI DXGIXSetVLineNotification(DXGIX_VLINECOUNTER VLineCounter, UINT32 VLineNumber, HANDLE hEvent)` |
+| 1 | `D3D12ZeroMemoryX` | `xbox/include/gen9/d3d12_xs.h:13201` | `HRESULT D3D12ZeroMemoryX(UINT RangeCount, const D3D12XBOX_ZERO_MEMORY_RANGE* pRanges, const D3D12XBOX_ZERO_MEMORY_BUFFERS* pTitleProvidedMemory, D3D12XBOX_ZERO_MEMORY_FLAGS Flags)` |
+| 14 | `D3D12XboxEnableMemoryProfiling` | `xbox/include/gen9/d3d12_xs.h:31047` | `HRESULT WINAPI D3D12XboxEnableMemoryProfiling(UINT64* pIndex, UINT64 Count, UINT64* pBuffer)` |
+| 15 | `D3D12XboxGetProcessDebugFlags` | `xbox/include/gen9/d3d12_xs.h:31048` | `D3D12XBOX_PROCESS_DEBUG_FLAGS WINAPI D3D12XboxGetProcessDebugFlags(void)` |
+| 16 | `D3D12XboxSetProcessDebugFlags` | `xbox/include/gen9/d3d12_xs.h:31046` | `HRESULT WINAPI D3D12XboxSetProcessDebugFlags(D3D12XBOX_PROCESS_DEBUG_FLAGS Flags)` |
+| 17 | `D3D12XboxUnloadDriverModule` | `xbox/include/gen9/d3d12_xs.h:29810` | `void D3DAPI D3D12XboxUnloadDriverModule(void)` |
+| 13 | `D3D12XboxCreateDevice` | `xbox/include/gen9/d3d12_xs.h:29804` | `HRESULT D3DAPI D3D12XboxCreateDevice(IGraphicsUnknown* pAdapter, const D3D12XBOX_CREATE_DEVICE_PARAMETERS* pParameters, REFIID riid, void** ppDevice)` |
+
+Three of these are not merely "the safe zero-arg stub is lossy" — they are ABI
+errors against the declared contract and must be corrected, not just typed:
+`D3D12ZeroMemoryX` (declared 4-arg struct/flags form, bridge is `void(void*, SIZE_T)`),
+`D3D12XboxGetProcessDebugFlags` (declared to **return by value**, bridge writes
+through a `UINT*` it was never passed), and `D3D12XboxEnableMemoryProfiling`
+(declared `(UINT64*, UINT64, UINT64*)`, bridge is `(WINBOOL)`). The remaining
+rows are safe to type directly.
+
+Two exports keep their stub because **no declaration exists in any GDK header**:
+`InternalDriverCallX` (116 — the private runtime↔UMD channel, no PC counterpart)
+and `PixGetPixieEntryPoints` (2 — PIX instrumentation). Per the handoff rule,
+neither is guessed. (The bridge source change is owned by the
+`components/runtime-bridge` workstream; the corrected prototypes are recorded
+here and in `artifacts/handoff/t07-notes.md`.)
+
+Header provenance: `D3D12UploadCustomMicrocodeX` and the four `DXGIX*` free
+functions are declared in the **gen8** Xbox One headers, not in the gen9
+Scarlett header — gen9 carries only their (deprecated) types. Export names,
+arities and types are identical across the two families, so the gen8
+declarations are authoritative for the gen9 exports.
+
 ## 5. Verification — what is proven vs assumed
 
 Proven, by tool output:
@@ -150,7 +190,13 @@ identification (§3); `d3d12_xs.dll`'s UMD entry-point string list matching
   device was actually created. The standard-path reasoning is sound (identical
   IIDs) and the call path is exercised; real-hardware behaviour is not.
 - The true signatures of the unknown-arity exports. The stubs are *safe* (see the
-  ABI note) but they may not be *correct*; correcting them needs the title exe.
+  ABI note) but they may not be *correct*. **Updated by T07:** the console headers
+  are now on disk and every console-only export has been checked against them — the
+  arity is no longer unknown (table in §4). What remains outstanding is applying the
+  three ABI corrections to the bridge source (`D3D12ZeroMemoryX`,
+  `D3D12XboxGetProcessDebugFlags`, `D3D12XboxEnableMemoryProfiling`) and running the
+  corrected exports against a real caller; only the *title exe* can confirm the
+  arguments actually passed, and it is absent by design.
 - Memory-model behaviour. The console has unified memory and no VRAM residency
   concept; PC D3D12 has heaps and residency. A title that assumes allocator
   behaviour the PC runtime does not provide will misbehave in ways this bridge
@@ -269,6 +315,9 @@ and cannot drift from the PC ABI at compile time.
    block's real order — needs the QI/slot log from a running title.
 3. Point `D3D12UploadCustomMicrocodeX` at the real FSSM→RDNA2→DXIL chain once
    the upstream shader recompiler decoder sweep is clean.
-4. Recover the true signatures of the unknown-arity exports from the title exe —
-   blocked on the exe, which is absent from the rip by design.
+4. Recover the true signatures of the unknown-arity exports — **resolved** from the
+   console headers (T07: §4 table). The remaining step is to land the three ABI
+   corrections in `components/runtime-bridge/src/d3d12_xs_bridge.cpp` and re-run the
+   gate; confirming the arguments a real title passes still needs the exe, which is
+   absent from the rip by design.
 5. Execute the bridge on a Windows host with a title that exercises it.

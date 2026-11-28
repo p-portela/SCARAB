@@ -99,33 +99,33 @@ static const ULONG x_mp_heap_allocation_types[] = {
 };
 
 // ---------------------------------------------------------------------------
-// The working-set statistics counters. Limits are not invented here; T04 owns
-// the budget policy and replaces them.
+// The working-set statistics counters, now band-aware (T04).
+//
+// The band limits themselves are policy, owned by uma_tiering.cpp: they come
+// from the DXGI budget API where an adapter answers, and from a recorded
+// synthetic model otherwise. Here we only charge our own allocations to a band.
 // ---------------------------------------------------------------------------
 
-static std::mutex g_stats_lock;
-static uint64_t g_game_used = 0;
-static uint64_t g_game_used_peak = 0;
-static uint64_t g_graphics_used = 0;
+#include "uma_tiering.h"
 
-static void stats_alloc(uint64_t bytes, bool graphics) {
-    std::lock_guard<std::mutex> g(g_stats_lock);
-    g_game_used += bytes;
-    if (g_game_used > g_game_used_peak) g_game_used_peak = g_game_used;
-    if (graphics) g_graphics_used += bytes;
+// Which band an allocation is charged to. An explicit XMem band flag wins; a
+// graphics allocation with no hint is charged to the optimal band (the same
+// policy default uma_tiering.cpp labels "recorded"); everything else is
+// standard.
+static int band_of(uint64_t xmem_flags, bool graphics) {
+    if (xmem_flags & XMEM_STANDARD_BANDWIDTH_REQUIRED) {   // 0x80: a band flag is present
+        return (xmem_flags & XMEM_GPU_OPTIMAL_BANDWIDTH_REQUIRED) == XMEM_GPU_OPTIMAL_BANDWIDTH_REQUIRED
+                   ? XTL_BAND_OPTIMAL : XTL_BAND_STANDARD;
+    }
+    return graphics ? XTL_BAND_OPTIMAL : XTL_BAND_STANDARD;
 }
 
-static void stats_free(uint64_t bytes, bool graphics) {
-    std::lock_guard<std::mutex> g(g_stats_lock);
-    if (g_game_used >= bytes) g_game_used -= bytes;
-    if (graphics && g_graphics_used >= bytes) g_graphics_used -= bytes;
+static void stats_alloc(uint64_t bytes, uint64_t xmem_flags, bool graphics) {
+    scarab_uma_account(band_of(xmem_flags, graphics), bytes, 1);
 }
 
-static void stats_snapshot(uint64_t* used_out, uint64_t* peak_out, uint64_t* graphics_used_out) {
-    std::lock_guard<std::mutex> g(g_stats_lock);
-    *used_out = g_game_used;
-    *peak_out = g_game_used_peak;
-    *graphics_used_out = g_graphics_used;
+static void stats_free(uint64_t bytes, uint64_t xmem_flags, bool graphics) {
+    scarab_uma_account(band_of(xmem_flags, graphics), bytes, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -619,7 +619,13 @@ static void* va_alloc_internal(PVOID base, SIZE_T size, DWORD allocation_type,
 
 void* WINAPI XMemVirtualAlloc(PVOID base, SIZE_T size, DWORD allocation_type,
                              uint64_t xmem_flags, DWORD protect) {
-    return va_alloc_internal(base, size, allocation_type, xmem_flags, protect, 0);
+    void* p = va_alloc_internal(base, size, allocation_type, xmem_flags, protect, 0);
+    if (!p) return nullptr;
+    // Charge committed regions to their band (T04). A RESERVE-only region is a
+    // placeholder, not backed memory, so it is not working-set.
+    if ((allocation_type & MEM_COMMIT) != 0)
+        stats_alloc(size, xmem_flags, (xmem_flags & XMEM_GRAPHICS) == XMEM_GRAPHICS);
+    return p;
 }
 
 // ---------------------------------------------------------------------------
@@ -662,7 +668,7 @@ void* WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
             std::lock_guard<std::mutex> g(g_title_track_lock);
             g_title_track[(uintptr_t)p] = size;
         }
-        stats_alloc(size, false);
+        stats_alloc(size, 0, false);
         if (g_heap_alloc_hook) g_heap_alloc_hook(title_heap(), 0, size, p);
         return p;
     }
@@ -702,7 +708,7 @@ void* WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
 
         void* p = va_alloc_internal(nullptr, size, type, flags, protect, 0);
         if (!p) return nullptr;
-        stats_alloc(size, graphics);
+        stats_alloc(size, flags, graphics);
         return p;
     }
 
@@ -718,7 +724,7 @@ void* WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
     heap::Heap& h = heap_table::get(a.s.MemoryType, large);
     void* p = h.alloc(size, a.s.Alignment);
     if (!p) return nullptr;
-    stats_alloc(size, graphics);
+    stats_alloc(size, 0, graphics);
     return p;
 }
 
@@ -736,7 +742,7 @@ void WINAPI XMemFreeDefault(void* address, ULONGLONG attributes) {
         auto it = g_title_track.find((uintptr_t)address);
         uint64_t size = 0;
         if (it != g_title_track.end()) { size = it->second; g_title_track.erase(it); }
-        stats_free(size, false);
+        stats_free(size, 0, false);
         if (g_heap_free_hook) g_heap_free_hook(title_heap(), 0, address);
         HeapFree(title_heap(), 0, address);
         return;
@@ -746,7 +752,7 @@ void WINAPI XMemFreeDefault(void* address, ULONGLONG attributes) {
     (void)heap_table::FindHeap(a.s.MemoryType, address, &found);
     if (found) {
         uint64_t size = found->free(address);
-        stats_free(size, graphics);
+        stats_free(size, 0, graphics);
         return;
     }
 
@@ -754,7 +760,7 @@ void WINAPI XMemFreeDefault(void* address, ULONGLONG attributes) {
     size_t size = 0;
     uint64_t flags = 0;
     if (va_find(address, &size, &flags)) {
-        stats_free(size, graphics);
+        stats_free(size, flags, graphics);
         va_erase(address);
     }
     (void)physical;
@@ -810,25 +816,53 @@ BOOL WINAPI XMemVirtualQuery(HANDLE process, PVOID address, PXMEM_BASIC_INFORMAT
 // Working-set statistics
 // ---------------------------------------------------------------------------
 
+// The console's page tables are real hardware structures the PC keeps out of
+// user mode, so their sizes are synthesised from a documented policy: one
+// 64-bit page-table entry per 64 KiB console page of the band's working set,
+// capped at the field's width. Stated, not discovered.
+static uint32_t synthetic_page_table(uint64_t bytes) {
+    uint64_t entries = (bytes + (XMEM_HEAP_PAGE_SIZE - 1)) / XMEM_HEAP_PAGE_SIZE;
+    uint64_t table = entries * 8ull;
+    return table > 0xffffffffull ? 0xffffffffu : (uint32_t)table;
+}
+
 BOOL WINAPI XMemGetWorkingSetStatistics(DWORD working_set_flags, PXMEM_WORKING_SET_STATISTICS statistics) {
     (void)working_set_flags;
     if (!statistics) return FALSE;
     memset(statistics, 0, sizeof(*statistics));
 
-    uint64_t used, peak, graphics_used;
-    stats_snapshot(&used, &peak, &graphics_used);
+    XtlBandModel model = scarab_uma_global_model();
 
     uint64_t physical_pages = 0;
     physical_get_stats(&physical_pages);
 
-    statistics->GameUsed = (SIZE_T)used;
-    statistics->GameUsedPeak = (SIZE_T)peak;
+    const uint64_t optimal_used = model.optimal_used;
+    const uint64_t total_used = model.optimal_used + model.standard_used;
+
+    // GameUsed is the title's whole working set; the two bands are its split.
+    statistics->GameUsed = (SIZE_T)total_used;
+    statistics->GameUsedPeak = (SIZE_T)model.peak;
     statistics->GameAllocatedPhysicalPageCount = (UINT32)physical_pages;
-    statistics->GpuOptimalBandwidthUsed = (SIZE_T)graphics_used;
-    // Limits are intentionally left at zero: the budget policy is T04's
-    // deliverable and is not invented here. See docs/ROADMAP + 03.
-    statistics->GameLimit = 0;
-    statistics->GpuOptimalBandwidthLimit = 0;
+    statistics->GpuOptimalBandwidthUsed = (SIZE_T)optimal_used;
+
+    // Limits are policy, not hardware (see uma_tiering.cpp and
+    // artifacts/handoff/03-memory-strategy-uma-to-pc.md M5). GpuOptimalBandwidth
+    // Limit is the VRAM/LOCAL budget minus headroom; GameLimit is that plus the
+    // system-RAM/NON_LOCAL overflow budget. Where an IDXGIAdapter3 answers, the
+    // budgets are its QueryVideoMemoryInfo values; otherwise they come from a
+    // recorded synthetic model. Never a console constant passed off as the PC
+    // budget.
+    statistics->GpuOptimalBandwidthLimit = (SIZE_T)model.optimal_limit;
+    statistics->GameLimit = (SIZE_T)(model.optimal_limit + model.standard_limit);
+
+    // Page-table sizes: synthetic (see above). The PC keeps them out of user
+    // mode, so we report our policy's estimate rather than a fake hardware one.
+    statistics->GpuPageTableSize = synthetic_page_table(optimal_used);
+    statistics->CpuPageTableSize = synthetic_page_table(total_used);
+
+    // Tools / kernel pool / stack / DirectStorage are not tracked on this path
+    // (the fields stay zero); XMemIsToolsMemAvailable() reports the tools
+    // partition's absence honestly.
     return TRUE;
 }
 
@@ -890,12 +924,16 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(PVOID* addresses, ULONG_PTR number_of_pa
 
 BOOL WINAPI XMemGetPhysicalMemoryLayout(PXMEM_PHYSICAL_MEMORY_LAYOUT layout) {
     if (!layout) return FALSE;
-    // The PC host has no bandwidth bands; there is one unified-ish section, so
-    // the synthetic boundaries are the lowest numbered pages the title may
-    // receive. The values are stable for the process lifetime (per the console
-    // contract) and honestly reported as synthetic.
-    layout->LowestPageNumber = FIRST_PAGE_NUM;
-    layout->LowestPageNumberGpuOptimalBandwidth = FIRST_PAGE_NUM;
+    // M4/M5: the PC has no bandwidth bands. We expose the band model's boundary
+    // in page numbers over the shim's one section: pages at or above
+    // LowestPageNumberGpuOptimalBandwidth are charged the GPU-optimal band,
+    // pages below it the standard band. Synthetic and stable for the process
+    // lifetime, as the console contract requires -- reported as synthetic, never
+    // as a hardware fact.
+    uint64_t lowest = 0, lowest_optimal = 0;
+    scarab_uma_physical_layout(XMEM_HEAP_PAGE_SIZE, PHYSICAL_SIZE, &lowest, &lowest_optimal);
+    layout->LowestPageNumber = lowest;
+    layout->LowestPageNumberGpuOptimalBandwidth = lowest_optimal;
     return TRUE;
 }
 
@@ -986,11 +1024,19 @@ BOOL WINAPI XMemGetWin32HeapName(HANDLE heap, PSTR buffer, SIZE_T size_of_buffer
 // ---------------------------------------------------------------------------
 
 BOOL WINAPI XMemTransferMemory(XMEM_TRANSFER_TYPE transfer_type, SIZE_T transfer_size) {
-    (void)transfer_type; (void)transfer_size;
-    // No tools partition exists on the PC host; transfers are documented
-    // no-ops returning success, honestly. See the design doc M6.
+    // M6: the PC has no Title/System/Tools partition model, so a partition
+    // transfer cannot be honoured. It is a documented no-op returning success:
+    // the title's memory already lives in one address space. Logged as a
+    // "recorded" residency-transition decision (see uma_tiering.cpp).
+    XtlTransferResult result;
+    scarab_uma_transfer_memory((uint32_t)transfer_type, (uint64_t)transfer_size, &result);
     return TRUE;
 }
+
+// PrefetchMemoryX (ID3D12GraphicsCommandList6, console CPDMA into the graphics
+// L2) has no user-mode PC equivalent. The graphics wrapper drops it and logs
+// the refusal; scarab_uma_prefetch_memory() records that policy. There is no
+// XMem* prefetch entry point to shim, so nothing is exported here.
 
 BOOL WINAPI XMemIsToolsMemAvailable(void) { return FALSE; }
 

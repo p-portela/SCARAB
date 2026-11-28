@@ -8,14 +8,15 @@ Image base for all package DLLs: `0x180000000`.
 
 ## 1. console-specific surface — what must be translated
 
-Only four items in the package are console-specific. The whole runtime shim surface is **7 functions
-and 1 unresolved ordinal**:
+Only four items in the package are console-specific. The whole runtime shim surface was
+**7 functions and 1 unresolved ordinal**; the ordinal is now resolved (§6), so it is
+**7 functions**:
 
 | module | imports required | count | translation |
 |---|---|---|---|
 | `xmem.dll` | `XMemAlloc`, `XMemFree`, `XMemGetWorkingSetStatistics`, `XMemVirtualQuery` | 4 | shim over `VirtualAlloc`/`HeapAlloc` + `GetProcessMemoryInfo` |
 | `d3d12_xs.dll` | `D3D12CreateRootSignatureDeserializer`, `D3D12SerializeVersionedRootSignature` | 2 | alias/forward to PC `d3d12.dll` (same export names) |
-| `XAudio2_9.dll` | `ord#1` (unnamed ordinal, from `Bink2Scarlett.dll`) | 1 | **unresolved** — needs XAudio2.9 export table |
+| `XAudio2_9.dll` | `ord#1` (unnamed ordinal, from `Bink2Scarlett.dll`) | 1 | **resolved: `XAudio2Create`** — no shim needed, the host's stock `XAudio2_9.dll` satisfies it (§6) |
 | `consoleBvhBuilder.dll` | — (this *is* an console component) | — | **drop on PC**; use native D3D12 DXR on `ID3D12GraphicsCommandList4` |
 
 Consumers of the console-only modules:
@@ -103,3 +104,25 @@ are now resolved from the GDK installation rather than from a leak.
   `xdxr`, `hix_xs`, `gamecoreclient`; and `GXDK/toolKit/symbols/Scarlett/`: `xbsc_xs.pdb`,
   `dxcompiler_xs.pdb`, `dxc.pdb`, `xdxrofflinebvh.pdb`). Whether the installer bundle's hashed `.cab`
   files contained the console payload is therefore moot for this tree.
+- ~~the true signatures of the unknown-arity exports~~ — **resolved from the console headers.**
+  Every console-only free function exported by `d3d12_xs.dll` was checked against Microsoft's own
+  headers: 13 are declared (with exact prototypes) and 2 are not. Three of the declared ones were
+  being stubbed with the *wrong* ABI, not merely an untyped one — `D3D12ZeroMemoryX` (declared
+  4-arg range/flags form, bridge is `void(void*, SIZE_T)`), `D3D12XboxGetProcessDebugFlags`
+  (declared to **return by value**, bridge writes through a `UINT*`) and
+  `D3D12XboxEnableMemoryProfiling` (declared `(UINT64*, UINT64, UINT64*)`, bridge is `(WINBOOL)`).
+  The two with **no declaration anywhere** — `InternalDriverCallX` (116) and `PixGetPixieEntryPoints`
+  (2) — keep their safe stub, explicitly. Full table in `docs/d3d12-xs-bridge.md` §4; the source
+  fix is owned by the runtime-bridge workstream.
+- **L1 (OS translation layer) seam inventoried.** The console system DLLs the kit ships with PDBs
+  are classified by role, PC-equivalence and shim need: forward-by-name (`ntdll`, `kernelbase`,
+  `kernel32legacy`, `combase`, `audioses`, `mfreadwrite`, `mfh264dec`, `mfhevcdec`), API-forward
+  (`GameInput` → PC GameInput; `d3d12_xs`/`d3d12_x` → the D3D12 pair), genuine translation
+  (`xdxr` → DXR), and no-PC-counterpart stubs (`hix_xs` GPU-hang investigator,
+  `XFrontPanelDisplay`, `GCXAudioExt` XMA codec, `xbtp` developer transport). Scoped, not
+  implemented — see `artifacts/handoff/t07-notes.md` §3.
+- **`GameOS.Xvd` (kit copy) is encrypted — verdict unchanged.** 372,441,088 bytes, `msft-xvd`
+  header at `0x200`, payload at 7.68–8.00 bits/byte from 64 KiB on, no module/filename string
+  anywhere, and 0 valid PE images among 5,742 `MZ` byte-pairs. Same verdict as the package copy's
+  system image: not a source of system DLLs. The L1 DLLs come from `GXDK/gameKit/symbols/`, not
+  from this image. Evidence: `artifacts/handoff/t07-notes.md` §4.
