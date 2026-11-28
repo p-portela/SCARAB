@@ -14,24 +14,44 @@
 // Flag translation
 // ---------------------------------------------------------------------------
 //
-// The one PC resource flag with a provable console counterpart (indirect
-// buffers, from the UMD's validation strings) cannot be mapped yet: the
-// console side's numeric value is unknown, so the "known" set is empty.
-// Rather than invent a bit, every flag is reported unhandled; the caller
-// gets the loss, visible.
+// The console flag values are now facts (the console header declares them; see
+// memory_adapter.h). What is still true is that none of them has a provable PC
+// counterpart: they are either compression controls the PC runtime does not
+// expose (DCC, HTILE, expclear, planes, SMEM) or placement hints
+// (index/indirect/predication/stream-output buffers). So `pc_flags` remains 0
+// and everything set is reported in `unhandled` -- but the compression subset is
+// now identified precisely instead of being guessed at conservatively.
+
+// Bits that mean "this resource's compression behaviour is console-specific and
+// must not be silently reinterpreted on PC".
+static const uint32_t kConsoleCompressionFlags =
+    SCARAB_CONS_RES_DENY_COLOR_COMPRESSION_DATA |
+    SCARAB_CONS_RES_DENY_STENCIL_COMPRESSION_DATA |
+    SCARAB_CONS_RES_DENY_DEPTH_COMPRESSION_EXPCLEAR |
+    SCARAB_CONS_RES_DENY_DEPTH_COMPRESSION_PLANES |
+    SCARAB_CONS_RES_DENY_STENCIL_COMPRESSION_SMEM |
+    SCARAB_CONS_RES_DENY_DEPTH_STENCIL_HTILE |
+    SCARAB_CONS_RES_ALLOW_DCC |
+    SCARAB_CONS_RES_FORCE_DCC_TEXTURE_COMPATIBILITY |
+    SCARAB_CONS_RES_FORCE_FMASK_TEXTURE_COMPATIBILITY |
+    SCARAB_CONS_RES_FORCE_TEXTURE_COMPATIBILITY;
 
 int scarab_translate_resource_flags(uint32_t console_flags, XtlFlagTranslation* out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
-    out->pc_flags = 0;             // no provable mapping yet
-    out->unhandled = console_flags; // report everything we cannot map
-    out->compression_required = console_flags != 0 ? 1u : 0u; // conservatively: unquantified
+    out->pc_flags = 0;              // no provable mapping (see above)
+    out->unhandled = console_flags; // report every bit we cannot map
+    out->compression_required = (console_flags & kConsoleCompressionFlags) ? 1u : 0u;
     return 0;
 }
 
 int scarab_translate_heap_flags(uint32_t console_heap_flags, XtlFlagTranslation* out) {
     if (!out) return -1;
     memset(out, 0, sizeof(*out));
+    // The only console heap flag (0x2, ALLOW_INDIRECT_BUFFERS) is undefined on PC,
+    // so passing it through would be a different meaning, not a no-op. Strip it
+    // and report it.
+    (void)SCARAB_CONS_HEAP_ALLOW_INDIRECT_BUFFERS;
     out->pc_flags = 0;
     out->unhandled = console_heap_flags;
     out->compression_required = 0u; // heap flags carry no compression semantics here

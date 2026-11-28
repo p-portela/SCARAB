@@ -15,25 +15,37 @@
 extern "C" {
 #endif
 
-// Recovered console resource flags. Values unknown; names are evidence-backed.
-typedef enum XtlconsoleResourceFlag {
-    SCARAB_CONS_RES_ALLOW_DCC                          = 0,
-    SCARAB_CONS_RES_FORCE_DCC_TEXTURE_COMPATIBILITY    = 0,
-    SCARAB_CONS_RES_FORCE_FMASK_TEXTURE_COMPATIBILITY  = 0,
-    SCARAB_CONS_RES_DENY_COLOR_COMPRESSION_DATA        = 0,
-    SCARAB_CONS_RES_DENY_DEPTH_COMPRESSION_DATA        = 0,
-    SCARAB_CONS_RES_DENY_DEPTH_COMPRESSION_EXPCLEAR    = 0,
-    SCARAB_CONS_RES_DENY_DEPTH_COMPRESSION_PLANES      = 0,
-    SCARAB_CONS_RES_DENY_DEPTH_STENCIL_HTILE           = 0,
-    SCARAB_CONS_RES_DENY_STENCIL_COMPRESSION_DATA      = 0,
-    SCARAB_CONS_RES_ALLOW_INDIRECT_BUFFER              = 0,
-    SCARAB_CONS_RES_ALLOW_AUTOMATIC_GAMEDVR_TONE_MAP   = 0,
-} XtlconsoleResourceFlag;
+// Console resource flags. The values are the console header's own
+// (d3d12_xs.h, D3D12XBOX_RESOURCE_FLAG_*), read from the GDK, so they are facts
+// rather than guesses. Note two genuine aliases: DCC and HTILE compatibility
+// share 0x100, and colour and depth compression-denial share 0x100000.
+typedef enum XtlConsoleResourceFlag {
+    SCARAB_CONS_RES_FORCE_DCC_TEXTURE_COMPATIBILITY   = 0x00000100u,
+    SCARAB_CONS_RES_FORCE_HTILE_TEXTURE_COMPATIBILITY = 0x00000100u, // alias of DCC
+    SCARAB_CONS_RES_FORCE_FMASK_TEXTURE_COMPATIBILITY = 0x00000200u,
+    SCARAB_CONS_RES_PREFER_INDEX_BUFFER               = 0x00010000u,
+    SCARAB_CONS_RES_ALLOW_INDIRECT_BUFFER             = 0x00020000u,
+    SCARAB_CONS_RES_PREFER_INDIRECT_BUFFER            = 0x00020000u, // alias
+    SCARAB_CONS_RES_PREFER_PREDICATION_BUFFER         = 0x00040000u,
+    SCARAB_CONS_RES_PREFER_STREAM_OUTPUT              = 0x00080000u,
+    SCARAB_CONS_RES_DENY_COLOR_COMPRESSION_DATA       = 0x00100000u,
+    SCARAB_CONS_RES_DENY_DEPTH_COMPRESSION_DATA       = 0x00100000u, // alias of colour
+    SCARAB_CONS_RES_DENY_STENCIL_COMPRESSION_DATA     = 0x00200000u,
+    SCARAB_CONS_RES_ALLOW_DCC                         = 0x00400000u,
+    SCARAB_CONS_RES_FORCE_TEXTURE_COMPATIBILITY       = 0x00800000u,
+    SCARAB_CONS_RES_DENY_DEPTH_COMPRESSION_EXPCLEAR   = 0x01000000u,
+    SCARAB_CONS_RES_DENY_DEPTH_COMPRESSION_PLANES     = 0x02000000u,
+    SCARAB_CONS_RES_DENY_STENCIL_COMPRESSION_SMEM     = 0x04000000u,
+    SCARAB_CONS_RES_ALLOW_AUTOMATIC_GAMEDVR_TONE_MAP  = 0x40000000u,
+    SCARAB_CONS_RES_DENY_DEPTH_STENCIL_HTILE          = 0x80000000u,
+} XtlConsoleResourceFlag;
 
-// Recovered console heap flags.
-typedef enum XtlconsoleHeapFlag {
-    SCARAB_CONS_HEAP_ALLOW_INDIRECT_BUFFERS = 0,
-} XtlconsoleHeapFlag;
+// Console heap flags. 0x2 is console-only: on PC that bit is not defined at all,
+// so it MUST NOT be passed through to D3D12CreateHeap -- "unmapped" and
+// "different meaning on PC" are the same hazard here.
+typedef enum XtlConsoleHeapFlag {
+    SCARAB_CONS_HEAP_ALLOW_INDIRECT_BUFFERS = 0x00000002u,
+} XtlConsoleHeapFlag;
 
 typedef struct XtlFlagTranslation {
     uint32_t pc_flags;        // flags safe to pass to the PC runtime (bitmask of our numbering)

@@ -248,3 +248,54 @@ mode`.
 - `XGComputeTileShape` and friends are documented shape-only, not ported.
 - The `XGCreateTextureComputer` descriptor itself is only partially read; the
   factory is not ported.
+
+## Confirmed against the vendor header (`xg_xs.h`)
+
+The GDK ships the XG API as a header (`xbox/include/gen9/xg_xs.h`), so the surface
+below is now checkable against declarations instead of only against the DLL's
+behaviour under the oracle. What it confirms, and what it corrects:
+
+**Confirmed — the swizzle-mode numbering.** `XG_SWIZZLE_MODE` is declared
+`LINEAR 0x00, 256B_S 0x01, 256B_D 0x02, 256B_R 0x03, 4KB_Z 0x04, 4KB_S 0x05,
+4KB_D 0x06, 4KB_R 0x07, 64KB_Z 0x08, 64KB_S 0x09, 64KB_D 0x0a, 64KB_R 0x0b,
+VAR_Z 0x0c, …`. So the port's headline answers are right: `4KB_S = 5` for a plain
+2D surface, and the depth/stencil path's `0x18`.
+`XGComputeOptimalDepthStencilSwizzleMode` is declared `VOID`, which matches the
+port having no failure path on that entry point.
+
+**Corrected — argument sets.** Two of the three ports are *not* arity-faithful:
+they were recovered as decompiled parameter lists, not as the published API. The
+real declarations are:
+
+    HRESULT __cdecl XGSuggestSwizzleMode(
+        const XG_RESOURCE_DESC* pResourceDesc,
+        XG_SUGGEST_SWIZZLE_MODE_FLAGS Flags,   // NONE / OPTIMIZE_FOR_PERFORMANCE / _MEMORY_FOOTPRINT
+        XG_TEXTURE_LAYOUT* pTextureLayout);    // mode returned in XG_SWIZZLE_MODE *or* XG_TEXTURE_LAYOUT encoding
+
+    XG_SWIZZLE_MODE __cdecl XGComputeOptimalSwizzleMode(   // deprecated; use XGSuggestSwizzleMode
+        XG_RESOURCE_DIMENSION ResourceDimension, XG_FORMAT Format,
+        UINT32 Width, UINT32 Height, UINT32 DepthOrArraySize, UINT32 SampleCount,
+        UINT BindFlags, UINT MiscFlags = 0);
+
+    VOID __cdecl XGComputeOptimalDepthStencilSwizzleMode(
+        XG_FORMAT Format, UINT32 Width, UINT32 Height,
+        UINT32 DepthOrArraySize, UINT32 SampleCount, BOOL Compressed, …);
+
+    HRESULT __cdecl XGComputeTileShape(
+        XG_RESOURCE_DIMENSION Dimension, XG_FORMAT Format,
+        UINT32 BytesPerElement, UINT32 SampleCount,
+        XG_TILE_SHAPE* pTileShapeInTexels, XG_TILE_SHAPE_ELEMENTS* pTileShapeInElements);
+
+`XGComputeTileShape`'s six parameters **do** line up with the port, so its
+`(Dimension, Format, BytesPerElement, SampleCount, texels, elements)` reading is
+confirmed. The other two are re-parameterisations: the port exposes the value words
+the decompiled decision tree actually reads (`layout`, `flags`, `w`, `h`,
+`small_mult`) instead of the declared API, which is why its argument names differ.
+Renaming the port's arguments to the declared ones is safe; **inventing the
+mapping** from the declared arguments onto the decision tree is not, and is
+deliberately not attempted.
+
+**Not derivable from the header.** The header carries signatures and the mode enum,
+not the selection *policy*. Every branch in the port remains evidence from the DLL
+— and is exercised by the `G9_xg_oracle` gate against the real `xg_xs.dll` — never
+from documentation.
