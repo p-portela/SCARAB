@@ -476,6 +476,19 @@ def test_rdna2_vop3_literal_is_three_dwords():
         assert rc.instr_length(w, 0)[0] >= 2
 
 
+# --------------------------------------------------------------- decoder_gap --
+def test_decoder_gap_selftest_and_skip_convention():
+    """The decoder-gap harness must bucket reasons and SKIP (77) when the decoder
+    binary is absent, rather than reporting a fake zero."""
+    sys.path.insert(0, TOOLS)
+    import decoder_gap
+    assert decoder_gap.selftest() == 0
+    assert decoder_gap.normalize_reason(
+        "VOP3 source modifiers are not implemented at program counter 8") == \
+        "VOP3 source modifiers are not implemented"
+    assert decoder_gap.main([]) == 77, "no decoder -> SKIP, not a false pass"
+
+
 # ------------------------------------------------------------------- runner --
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
