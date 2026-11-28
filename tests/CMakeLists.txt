@@ -175,3 +175,24 @@ set_tests_properties(G10_launcher PROPERTIES
   SKIP_RETURN_CODE 77
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:loader_fixture>")
 
+# ---------------------------------------------------------------------------
+# G11: present-adapter. The console DXGI presentation surface translated onto
+# PC DXGI: the mode/present/upscale/swap-chain translation tables and the
+# notification/statistics path, driven by a mocked swapchain so no GPU is
+# needed. Honest by design -- a lossy translation is reported and an
+# unsupported one is refused, never silently accepted.
+# ---------------------------------------------------------------------------
+add_subdirectory("${CMAKE_SOURCE_DIR}/components/present-adapter"
+                 "${CMAKE_BINARY_DIR}/components/present-adapter")
+
+add_executable(present_adapter_selftest "${_t}/present_adapter_selftest.cpp")
+target_include_directories(present_adapter_selftest PRIVATE
+  "${CMAKE_SOURCE_DIR}/components/present-adapter/include")
+target_link_libraries(present_adapter_selftest PRIVATE scarab_present_adapter kernel32 user32)
+scarab_configure_exe(present_adapter_selftest)
+
+add_test(NAME G11_present_adapter
+  COMMAND ${_launch} "$<TARGET_FILE:present_adapter_selftest>")
+set_tests_properties(G11_present_adapter PROPERTIES
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:present_adapter_selftest>")
+
