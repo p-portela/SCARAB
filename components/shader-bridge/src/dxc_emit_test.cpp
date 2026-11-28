@@ -167,14 +167,17 @@ int main(int argc, char** argv) {
     // Runs before any vendor artifact is touched: it needs nothing.
     const bool cso_ok = cooked_pso_selftest();
 
-    // Prefer a host-native DXC when one is nominated, and fall back to the
-    // passed Windows DLL otherwise. This is the shape the roadmap asks for: the
-    // shader path should stop reaching for the PE-under-a-Windows-loader once a
-    // native compiler is present. On a host where the test binary is itself a PE
-    // run through a Windows loader, a native ELF/shared library cannot be
-    // attached to it -- the loader will refuse it and we fall back, which is
-    // exactly what "where it does not have to" means (see docs/shader-pso-aco.md).
+    // Prefer a host-native DXC when one is nominated by SCARAB_DXC_ROOT, and fall
+    // back to the passed Windows DLL otherwise. This is the shape the roadmap
+    // asks for: the shader path should stop reaching for the PE-under-a-Windows-
+    // loader once a native compiler is present (ROADMAP section 6, item 4), and it
+    // must NOT stop working where it still has to -- a nominated library that
+    // cannot be loaded (wrong arch, or a host where the test binary is itself a PE
+    // and the loader refuses an ELF/shared object) has to fall back to the passed
+    // DLL, not turn the gate into a SKIP.
     char nativebuf[1024];
+    const char* requested = dll;      // what the caller passed (may be the PE)
+    const char* native_cand = nullptr;
     if (const char* root = getenv("SCARAB_DXC_ROOT")) {
         static const char* kCands[] = {
             "libdxcompiler.so", "dxcompiler.so",
@@ -183,22 +186,35 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < _countof(kCands); i++) {
             snprintf(nativebuf, sizeof(nativebuf), "%s/%s", root, kCands[i]);
             FILE* probe = fopen(nativebuf, "rb");
-            if (probe) { fclose(probe); dll = nativebuf;
-                         printf("ok   SCARAB_DXC_ROOT nominated %s\n", dll); break; }
+            if (probe) { fclose(probe); native_cand = nativebuf; break; }
         }
+        if (!native_cand)
+            printf("note SCARAB_DXC_ROOT=%s has no dxcompiler (looked for "
+                   "libdxcompiler.so | dxcompiler.so | bin/dxcompiler.dll)\n", root);
     }
 
-    HMODULE h = LoadLibraryA(dll);
+    HMODULE h = native_cand ? LoadLibraryA(native_cand) : nullptr;
+    const char* loaded = native_cand;
+    if (h) {
+        printf("ok   native DXC (Wine-free path): %s\n", native_cand);
+    } else {
+        if (native_cand) {
+            printf("note native DXC %s did not load (err=%lu) - falling back to %s\n",
+                   native_cand, GetLastError(), requested);
+        }
+        loaded = requested;
+        h = LoadLibraryA(requested);
+    }
     if (!h) {
         // 77 = SKIP (CTest SKIP_RETURN_CODE): the compiler is a vendor artifact,
         // so its absence must not fail the suite on a machine without it. The
         // synthetic self-test above still had to pass, so a container regression
         // fails here even with no compiler present.
         printf("SKIP cannot load %s (err=%lu) - vendor artifact not linked\n",
-               dll, GetLastError());
+               loaded, GetLastError());
         return cso_ok ? 77 : 1;
     }
-    printf("ok   loaded %s%s\n", dll, console ? " (console mode)" : "");
+    printf("ok   loaded %s%s\n", loaded, console ? " (console mode)" : "");
 
     auto create = (PFN_DxcCreateInstance)GetProcAddress(h, "DxcCreateInstance");
     if (!create) { printf("FAIL no DxcCreateInstance\n"); return 3; }

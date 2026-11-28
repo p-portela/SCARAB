@@ -207,3 +207,23 @@ Note what does **not** change: `xbsc_xs.dll`, the vendor's console shader compil
 disassembler, is a Windows DLL with no Linux equivalent. Using it as a decoder oracle
 will need Wine or a Windows host — but that is an *analysis* tool run occasionally, not
 a dependency of the pipeline.
+
+### Status
+
+1. **Fetch/unpack a Linux DXC — not done, on purpose.** No compiler is downloaded as
+   part of the build (this repo fetches no artifacts). Point `SCARAB_DXC_ROOT` at an
+   unpacked DXC to use one.
+2. **`SCARAB_DXC_ROOT` in the platform module — partial.** The emitter test reads the
+   environment variable and looks for `libdxcompiler.so` / `dxcompiler.so` /
+   `bin/dxcompiler.dll` under it; it is not yet a CMake cache variable.
+3. **Native target that `dlopen`s the compiler — done in shape.** The test tries the
+   nominated native library first and uses it when it loads.
+4. **G6 prefers the native path, falls back to Wine only when it is absent — done.**
+   With `SCARAB_DXC_ROOT` set and a loadable native compiler, no Wine is involved in the
+   shader compile. When the variable is unset, points at a directory with no compiler,
+   or names a library that will not load, the test falls back to the passed Windows DLL
+   and the gate keeps working (it does **not** turn into a SKIP). Both fallback paths are
+   exercised — an empty root, and a nominated file that fails to load.
+
+So the gate stops needing Wine the moment a native DXC is present, and stays honest
+where it still does.
