@@ -368,6 +368,67 @@ def test_measured_device_slots_tool_is_wired_into_the_repo():
     assert r.returncode == 0, r.stderr
 
 
+# ------------------------------------------------------------------ sigdiff --
+def _shader_containers():
+    import glob
+    d = os.path.join(ROOT, "artifacts", "early_xmas", "shader-containers")
+    return sorted(glob.glob(os.path.join(d, "*.dxbc")))
+
+
+def test_sigdiff_selftest_and_offline_behaviour():
+    """The interface oracle's own diff logic, with no artifacts needed.
+
+    It is the tool every later shader claim rests on, so its three answers --
+    identical, added element, changed mask -- are pinned here."""
+    sys.path.insert(0, TOOLS)
+    import sigdiff
+    assert sigdiff.selftest() == 0
+    ra = sigdiff.parse_container(sigdiff._synth([("SV_VertexID", 0, 6, 1, 0, 1)]))
+    assert ra["sigs"]["ISG1"]["elements"][0]["system_value"] == "VERTEX_ID"
+
+
+def test_sigdiff_parses_the_real_console_containers():
+    """Every supplied console container must parse, and its signatures must read
+    as real D3D semantics -- that is the evidence the field map is right, not a
+    guess. SKIPs when the artifacts tree is not linked."""
+    cs = _shader_containers()
+    if not cs:
+        print("SKIP (artifacts not linked)")
+        return
+    sys.path.insert(0, TOOLS)
+    import sigdiff
+    seen_semantics, seen_sysvals = set(), set()
+    for f in cs:
+        c = sigdiff.parse_container(f)
+        assert c["sigs"], "%s has no signature chunk" % f
+        for sig in c["sigs"].values():
+            for e in sig["elements"]:
+                seen_semantics.add(e["semantic"])
+                seen_sysvals.add(e["system_value"])
+    assert {"SV_VertexID", "SV_Position"} <= seen_semantics, seen_semantics
+    assert "TARGET" in seen_sysvals and "POSITION" in seen_sysvals, seen_sysvals
+
+
+def test_sigdiff_detects_a_interface_difference():
+    """Two real containers with different interfaces must not compare equal, and
+    a container must equal itself. This is what makes a future 'the interface
+    matches' statement falsifiable."""
+    cs = _shader_containers()
+    if len(cs) < 2:
+        print("SKIP (artifacts not linked)")
+        return
+    sys.path.insert(0, TOOLS)
+    import sigdiff
+    same = sigdiff.diff_containers(sigdiff.parse_container(cs[0]),
+                                   sigdiff.parse_container(cs[0]))
+    assert same["interface_match"], "a container must match itself"
+    differ = [sigdiff.diff_containers(sigdiff.parse_container(cs[0]),
+                                      sigdiff.parse_container(g))
+              for g in cs[1:]]
+    assert any(not d["interface_match"] for d in differ), \
+        "the sample set has no interface differences to detect"
+
+
 # ------------------------------------------------------------------- runner --
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
