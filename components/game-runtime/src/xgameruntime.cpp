@@ -173,8 +173,29 @@ extern "C" void XErrorReport(HRESULT hr, const char* message) {
 
 extern "C" HRESULT XGameRuntimeInitialize(void) { return S_OK; }
 
-// shortcut: the GDK signatures are not verified here; x64 passes arguments in
-// registers, so refusing is safe and touches nothing. Upgrade: the exact
-// XAsyncBlock contract, when a title needs these to succeed.
-extern "C" HRESULT XGameUiShowPlayerProfileCardAsync(void) { return E_NOTIMPL; }
-extern "C" HRESULT XGameUiShowTextEntryAsync(void) { return E_NOTIMPL; }
+// Declared in the GDK's XGameUI.h; the signatures below match the declared
+// arity and widths. The enum parameter is held as uint32_t because that header
+// is a GDK header and cannot be shipped here -- the declared enum is
+// `enum class XGameUiTextEntryInputScope : uint32_t`, so the ABI matches. Both
+// refuse: there is no platform UI for this layer to show.
+//   XGameUiShowPlayerProfileCardAsync(XAsyncBlock*, XUserHandle, uint64_t)
+//   XGameUiShowTextEntryAsync(XAsyncBlock*, const char*, const char*,
+//                             const char*, uint32_t inputScope, uint32_t maxLen)
+// Upgrade: back the async block and complete it, when a title waits on it.
+extern "C" HRESULT XGameUiShowPlayerProfileCardAsync(void* async, void* requesting_user,
+                                                     uint64_t target_player) {
+    (void)async; (void)requesting_user; (void)target_player;
+    printf("xgameruntime: XGameUiShowPlayerProfileCardAsync (no platform UI)\n");
+    fflush(stdout);
+    return E_NOTIMPL;
+}
+
+extern "C" HRESULT XGameUiShowTextEntryAsync(void* async, const char* title_text,
+                                             const char* description_text, const char* default_text,
+                                             uint32_t input_scope, uint32_t max_text_length) {
+    (void)async; (void)title_text; (void)description_text; (void)default_text;
+    (void)input_scope; (void)max_text_length;
+    printf("xgameruntime: XGameUiShowTextEntryAsync (no platform UI)\n");
+    fflush(stdout);
+    return E_NOTIMPL;
+}
