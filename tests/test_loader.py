@@ -67,11 +67,13 @@ def title():
     xmem, d3d12 = (pathlib.Path(p) for p in args[2:4])
     game = pathlib.Path(args[4]) if len(args) > 4 else None
     if game is None or not game.exists():
+        # 77, not 0: an absent title means this check did not run, and a pass
+        # would report coverage that never happened.
         print("SKIP the title exe is not present (artifacts)")
-        return 0
+        return 77
     if not xmem.exists() or not d3d12.exists():
         print("SKIP xmem.dll / d3d12_xs.dll not built")
-        return 0
+        return 77
     r = run([pathlib.Path(args[0]), "--list", "--deps", xmem.parent,
              "--deps", d3d12.parent, game], xmem.parent)
     if r is None:

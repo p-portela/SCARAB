@@ -22,11 +22,18 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/scarab-platform.cmake)
 # scripts/link-artifacts.{sh,ps1} link them in from an artifacts directory.
 # ---------------------------------------------------------------------------
 set(SCARAB_ARTIFACTS "$ENV{SCARAB_ARTIFACTS}" CACHE PATH
-    "Directory holding the vendor/ and corpora/ trees (default: ~/Documents/scarab-artifacts)")
+    "Directory holding the vendor/ and corpora/ trees (default: <repo>/artifacts)")
 if(NOT SCARAB_ARTIFACTS)
-  set(SCARAB_ARTIFACTS "$ENV{USERPROFILE}/Documents/scarab-artifacts")
-  if(NOT EXISTS "${SCARAB_ARTIFACTS}")
-    set(SCARAB_ARTIFACTS "$ENV{HOME}/Documents/scarab-artifacts")
+  # Prefer the tree this checkout actually links from (vendor -> artifacts/vendor),
+  # so a repository that keeps its corpora alongside the code finds them without
+  # any environment setup. The older out-of-tree location stays as a fallback.
+  if(EXISTS "${CMAKE_SOURCE_DIR}/artifacts/vendor")
+    set(SCARAB_ARTIFACTS "${CMAKE_SOURCE_DIR}/artifacts")
+  else()
+    set(SCARAB_ARTIFACTS "$ENV{USERPROFILE}/Documents/scarab-artifacts")
+    if(NOT EXISTS "${SCARAB_ARTIFACTS}")
+      set(SCARAB_ARTIFACTS "$ENV{HOME}/Documents/scarab-artifacts")
+    endif()
   endif()
 endif()
 set(SCARAB_VENDOR "${CMAKE_SOURCE_DIR}/vendor" CACHE PATH
