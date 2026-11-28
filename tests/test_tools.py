@@ -429,6 +429,21 @@ def test_sigdiff_detects_a_interface_difference():
         "the sample set has no interface differences to detect"
 
 
+# ----------------------------------------------------------------- rt_classify --
+def test_rt_classify_selftest_and_wiring():
+    """The RT surface measurement must run offline and never lie about a hit.
+
+    A hit is only real when the sampler field is 0; the selftest pins that a
+    coincidental opcode match with a non-zero sampler is not counted."""
+    sys.path.insert(0, TOOLS)
+    import rt_classify
+    assert rt_classify.selftest() == 0
+    import subprocess
+    r = subprocess.run([sys.executable, os.path.join(TOOLS, "rt_classify.py"),
+                        "--selftest"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
 # ------------------------------------------------------------------- runner --
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
