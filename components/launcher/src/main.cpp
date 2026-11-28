@@ -441,7 +441,8 @@ FARPROC override_for(const std::string& module, const std::string& name) {
     return nullptr;
 }
 
-int bind(const Image& img, ULONG_PTR base, const std::vector<std::wstring>& deps) {
+int bind(const Image& img, ULONG_PTR base, const std::vector<std::wstring>& deps,
+         bool report = false) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
     for (const std::wstring& d : deps) {
         // AddDllDirectory refuses a relative path; the caller's is relative to
@@ -457,11 +458,33 @@ int bind(const Image& img, ULONG_PTR base, const std::vector<std::wstring>& deps
     std::vector<HMODULE> modules;
     for (const std::string& name : img.modules) {
         std::wstring wide(name.begin(), name.end());
-        HMODULE hm = LoadLibraryExW(wide.c_str(), nullptr,
-                                    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
+        // Resolve from the --deps directories by explicit path first. Searching
+        // by name and letting AddDllDirectory decide the order is not enough:
+        // the vendor ships its own d3d12_xs.dll next to the GDK tools, and it
+        // outranked our bridge in the user-directory search, so the title was
+        // binding to the console runtime instead of the wrapper. Naming the file
+        // makes the precedence explicit and the same on every machine.
+        HMODULE hm = nullptr;
+        for (const std::wstring& d : deps) {
+            std::wstring full = d + L"\\" + wide;
+            if (GetFileAttributesW(full.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            hm = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if (hm) break;
+        }
+        if (!hm)
+            hm = LoadLibraryExW(wide.c_str(), nullptr,
+                                LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
         if (!hm)
             printf("scarab_launch: module %s: not loadable (error %lu), its imports become stubs\n",
                    name.c_str(), GetLastError());
+        else if (report) {
+            // Which file a name resolved to is not incidental: a console DLL we
+            // ship must not be satisfied by the vendor copy lying beside the
+            // title, and a plain "it bound" check cannot tell the two apart.
+            wchar_t path[MAX_PATH] = {};
+            if (GetModuleFileNameW(hm, path, MAX_PATH))
+                printf("scarab_launch: module %s from %ls\n", name.c_str(), path);
+        }
         modules.push_back(hm);
     }
 
@@ -648,7 +671,7 @@ int main() {
 
     g_base = reinterpret_cast<ULONG_PTR>(module);
     g_size = img.image_size;
-    bind(img, reinterpret_cast<ULONG_PTR>(module), deps);
+    bind(img, reinterpret_cast<ULONG_PTR>(module), deps, list);
 
     if (list) {
         puts("scarab_launch: --list, not running the entry point");

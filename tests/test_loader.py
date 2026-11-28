@@ -124,6 +124,20 @@ def title():
                for ln in out.splitlines() if "stub " in ln and "!" in ln}
     check(stubbed <= AUDIO_ONLY, "every non-audio import is bound",
           str(sorted(stubbed - AUDIO_ONLY)))
+    # "It bound" is not the same as "it bound to ours": the vendor's own
+    # d3d12_xs.dll sits in the artifacts tree next to the title, so a name-only
+    # check would pass while the wrapper was never loaded at all.
+    resolved = {}
+    for ln in out.splitlines():
+        if "module " in ln and " from " in ln:
+            mod, path = ln.split("module ", 1)[1].split(" from ", 1)
+            resolved[mod.strip().lower()] = path.strip()
+    check("runtime-bridge" in resolved.get("d3d12_xs.dll", ""),
+          "d3d12_xs.dll resolved from our bridge, not the vendor copy",
+          resolved.get("d3d12_xs.dll", "no path reported"))
+    check("memory-adapter" in resolved.get("xmem.dll", ""),
+          "xmem.dll resolved from our shim",
+          resolved.get("xmem.dll", "no path reported"))
     return 0
 
 
