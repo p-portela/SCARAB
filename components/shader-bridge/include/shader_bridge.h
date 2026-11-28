@@ -84,6 +84,14 @@ int scarab_shader_synthesise_bindings(const void* root_signature, size_t root_si
 // what is refused, and the named reason. Never NULL.
 const char* scarab_shader_chain_status(void);
 
+// Extract the shader-local binding manifest from an FSSM payload into `out` as a
+// short text line: the shader name, the code span, and the byte length of the
+// binding record that follows the code region. The *layout inside* that record is
+// not decoded (it is an open item, docs/shader-abi-notes.md); this only captures
+// the verified boundaries. Returns 0 on success, non-zero on refusal.
+int scarab_shader_binding_manifest(const void* fssm, size_t fssm_size,
+                                   char* out, size_t out_capacity);
+
 #ifdef __cplusplus
 }
 #endif

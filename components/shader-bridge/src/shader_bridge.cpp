@@ -26,6 +26,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -216,4 +217,56 @@ extern "C" const char* scarab_shader_chain_status(void) {
     return "shader chain: FSSM unwrap=done; RDNA2->DXIL=blocked (gfx1013 decoder "
            "rejects RDNA2 VOP3 source modifiers, docs/isa/decoder-gap.md); "
            "binding synthesis=not built";
+}
+
+// The verified tail structure after the code region:
+//   code_end            s_code_end (0xBF9F0000) padding words
+//   +padding            the binding region (variable length, layout not decoded)
+//   +4                  u32 0xFFFFFFFF marker
+//   +8                  u32 0, u16 0, u16 nameLength
+//   +                   name bytes
+// Verified against every FSSM payload in hand and against docs/fssm-analysis.md;
+// tools/fssm_bindings.py is the same extraction in Python.
+extern "C" int scarab_shader_binding_manifest(const void* fssm, std::size_t fssm_size,
+                                              char* out, std::size_t out_capacity) {
+    if (out && out_capacity) out[0] = '\0';
+    if (!out || out_capacity < 16) return 1;
+
+    const std::uint8_t* p = (const std::uint8_t*)fssm;
+    if (!fssm || fssm_size < 0xF8 || rd_u32(p) != kFssmMagic) return 2;
+    const std::uint64_t code_off = rd_u64(p + 0xC0);
+    const std::uint64_t code_end = rd_u64(p + 0xE8);
+    if (code_end > fssm_size || code_end < code_off + kCodeSubHeaderBytes) return 3;
+
+    const std::uint8_t* tail = p + code_end;
+    const std::size_t tail_len = (std::size_t)(fssm_size - code_end);
+
+    std::size_t pad = 0;
+    while (pad * 4 + 4 <= tail_len && rd_u32(tail + pad * 4) == kCodeEnd) ++pad;
+
+    const std::uint8_t* body = tail + pad * 4;
+    const std::size_t body_len = tail_len - pad * 4;
+
+    // find the dword-aligned 0xFFFFFFFF marker
+    std::size_t marker = (std::size_t)-1;
+    for (std::size_t i = 0; i + 4 <= body_len; i += 4) {
+        if (rd_u32(body + i) == 0xFFFFFFFFu) { marker = i; break; }
+    }
+    if (marker == (std::size_t)-1) return 4;
+    if (marker + 12 > body_len) return 5;
+
+    const std::uint16_t name_len = (std::uint16_t)(body[marker + 10] |
+                                                   ((std::uint16_t)body[marker + 11] << 8));
+    if (marker + 12 + name_len > body_len) return 6;
+
+    char name[128];
+    const std::size_t copy = name_len < sizeof(name) - 1 ? name_len : sizeof(name) - 1;
+    std::memcpy(name, body + marker + 12, copy);
+    name[copy] = '\0';
+
+    std::snprintf(out, out_capacity,
+                  "version=0x%x code_words=%zu binding_bytes=%zu name=%s",
+                  rd_u32(p + 4), (std::size_t)((code_end - (code_off + kCodeSubHeaderBytes)) / 4),
+                  marker, name);
+    return 0;
 }

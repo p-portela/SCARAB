@@ -489,6 +489,28 @@ def test_decoder_gap_selftest_and_skip_convention():
     assert decoder_gap.main([]) == 77, "no decoder -> SKIP, not a false pass"
 
 
+# ------------------------------------------------------------ fssm_bindings --
+def test_fssm_bindings_selftest_and_container_parse():
+    """The shader-local binding manifest extraction must assert only verified
+    boundaries: the trailing pad, the binding region, and the name record. It must
+    refuse a payload with no name marker."""
+    sys.path.insert(0, TOOLS)
+    import fssm_bindings
+    assert fssm_bindings.selftest() == 0
+    cs = _shader_containers()
+    if not cs:
+        print("SKIP (artifacts not linked)")
+        return
+    names_ok = 0
+    for f in cs:
+        r = fssm_bindings.dump(f)
+        assert r["bindingBytes"] % 4 == 0, r
+        assert r["fssmVersion"] == 0x101, r
+        if r["name"].endswith("_Wrapped"):
+            names_ok += 1
+    assert names_ok == len(cs), "a name record failed to parse: %d/%d" % (names_ok, len(cs))
+
+
 # ------------------------------------------------------------------- runner --
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())

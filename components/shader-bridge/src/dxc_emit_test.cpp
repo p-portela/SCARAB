@@ -144,7 +144,7 @@ static void put_u64(unsigned char* p, size_t off, unsigned long long v) {
 }
 
 static bool shader_seam_selftest() {
-    unsigned char fssm[0x120];            // header table (fields up to 0xf8) + code at 0x100
+    unsigned char fssm[0x180];            // header table (fields up to 0xf8) + code + tail
     memset(fssm, 0, sizeof(fssm));
     memcpy(fssm, "FSSM", 4);
     put_u32(fssm, 4, 0x101);              // version
@@ -156,6 +156,20 @@ static bool shader_seam_selftest() {
     // code region: s_endpgm then s_code_end padding
     put_u32(fssm, code_off + 0x10, 0xBF810000);
     put_u32(fssm, code_off + 0x14, 0xBF9F0000);
+    // tail after code_end: pad word, an 8-byte binding region, then the name record
+    const unsigned code_end = code_off + code_size;
+    const char* nm = "PS_SeamTest_abcdef00_Wrapped";
+    unsigned off = code_end;
+    put_u32(fssm, off, 0xBF9F0000); off += 4;     // trailing s_code_end padding
+    put_u32(fssm, off, 1);          off += 4;     // binding region (2 dwords, undecoded)
+    put_u32(fssm, off, 0);          off += 4;
+    put_u32(fssm, off, 0xFFFFFFFFu); off += 4;    // name marker
+    put_u32(fssm, off, 0);          off += 4;     // u32 0
+    off += 2;                                     // u16 0
+    fssm[off] = (unsigned char)(strlen(nm) & 0xff);
+    fssm[off + 1] = (unsigned char)((strlen(nm) >> 8) & 0xff);
+    off += 2;
+    memcpy(fssm + off, nm, strlen(nm));
 
     const void* span = nullptr;
     size_t span_size = 0;
@@ -165,6 +179,12 @@ static bool shader_seam_selftest() {
               span_size == 8 && st.fssm_version == 0x101 &&
               st.instruction_count == 2 && st.decoded == 0 &&
               st.undecoded == st.instruction_count;
+
+    // binding manifest: name + binding byte length recovered
+    char man[256] = {0};
+    int mr = scarab_shader_binding_manifest(fssm, sizeof(fssm), man, sizeof(man));
+    ok = ok && mr == 0 && strstr(man, "PS_SeamTest_abcdef00_Wrapped") != nullptr &&
+         strstr(man, "binding_bytes=8") != nullptr;
 
     // translate must refuse with a non-empty, named diagnostic
     char diag[256] = {0};
@@ -176,7 +196,7 @@ static bool shader_seam_selftest() {
          strstr(diag, "RDNA2") != nullptr;
 
     // a non-FSSM blob is rejected, not mis-parsed
-    unsigned char notfssm[0x40];
+    unsigned char notfssm[0x100];
     memset(notfssm, 0, sizeof(notfssm));
     memcpy(notfssm, "DXBC", 4);
     int r2 = scarab_shader_unwrap(notfssm, sizeof(notfssm), nullptr, nullptr, nullptr);
@@ -186,9 +206,10 @@ static bool shader_seam_selftest() {
     const char* status = scarab_shader_chain_status();
     ok = ok && status && strstr(status, "gfx1013") != nullptr;
 
-    printf("%s shader seam self-test (unwrap=done, translate=refused) \n", ok ? "ok  " : "FAIL");
-    if (!ok) printf("      unwrap r=%d span=%p size=%zu instr=%u tr=%d diag=%s\n",
-                    r, span, span_size, st.instruction_count, tr, diag);
+    printf("%s shader seam self-test (unwrap + manifest done, translate refused)\n",
+           ok ? "ok  " : "FAIL");
+    if (!ok) printf("      unwrap r=%d size=%zu instr=%u manifest r=%d: %s tr=%d\n",
+                    r, span_size, st.instruction_count, mr, man, tr);
     return ok;
 }
 
