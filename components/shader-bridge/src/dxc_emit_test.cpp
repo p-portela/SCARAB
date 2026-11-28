@@ -35,6 +35,7 @@
 #include "dxc_iids.h"  // clang-mingw ignores __declspec(uuid), so __uuidof is unusable
 
 #include "cooked_pso.h"
+#include "shader_bridge.h"
 
 typedef HRESULT(WINAPI* PFN_DxcCreateInstance)(REFCLSID, REFIID, LPVOID*);
 
@@ -130,6 +131,67 @@ static bool cooked_pso_selftest() {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// Synthetic self-test for the shader seam (include/shader_bridge.h). Builds a
+// minimal FSSM container by hand -- header, section table, 16-byte code
+// sub-header, one s_endpgm and s_code_end padding -- and checks the unwrap
+// recovers the code span, that translate refuses (named), and that a non-FSSM
+// blob is rejected. No vendor binary, no GPU: the seam touches bytes only.
+// ---------------------------------------------------------------------------
+static void put_u64(unsigned char* p, size_t off, unsigned long long v) {
+    put_u32(p, off, (unsigned)(v & 0xffffffffu));
+    put_u32(p, off + 4, (unsigned)(v >> 32));
+}
+
+static bool shader_seam_selftest() {
+    unsigned char fssm[0x120];            // header table (fields up to 0xf8) + code at 0x100
+    memset(fssm, 0, sizeof(fssm));
+    memcpy(fssm, "FSSM", 4);
+    put_u32(fssm, 4, 0x101);              // version
+    const unsigned code_off = 0x100;
+    const unsigned code_size = 16 + 8;    // sub-header (16) + 2 code words
+    put_u64(fssm, 0xc0, code_off);
+    put_u64(fssm, 0xc8, code_size);
+    put_u64(fssm, 0xe8, code_off + code_size);
+    // code region: s_endpgm then s_code_end padding
+    put_u32(fssm, code_off + 0x10, 0xBF810000);
+    put_u32(fssm, code_off + 0x14, 0xBF9F0000);
+
+    const void* span = nullptr;
+    size_t span_size = 0;
+    XtlShaderTranslateStats st;
+    int r = scarab_shader_unwrap(fssm, sizeof(fssm), &span, &span_size, &st);
+    bool ok = (r == 0) && span == (const void*)(fssm + code_off + 0x10) &&
+              span_size == 8 && st.fssm_version == 0x101 &&
+              st.instruction_count == 2 && st.decoded == 0 &&
+              st.undecoded == st.instruction_count;
+
+    // translate must refuse with a non-empty, named diagnostic
+    char diag[256] = {0};
+    void* blob = (void*)0x1;
+    size_t blob_size = 99;
+    int tr = scarab_shader_translate(fssm, sizeof(fssm), SCARAB_SHADER_STAGE_PS, nullptr, 0,
+                                     &blob, &blob_size, diag, sizeof(diag));
+    ok = ok && tr != 0 && blob == nullptr && blob_size == 0 && diag[0] != '\0' &&
+         strstr(diag, "RDNA2") != nullptr;
+
+    // a non-FSSM blob is rejected, not mis-parsed
+    unsigned char notfssm[0x40];
+    memset(notfssm, 0, sizeof(notfssm));
+    memcpy(notfssm, "DXBC", 4);
+    int r2 = scarab_shader_unwrap(notfssm, sizeof(notfssm), nullptr, nullptr, nullptr);
+    ok = ok && r2 != 0;
+
+    // the status line is always available and names the blocker
+    const char* status = scarab_shader_chain_status();
+    ok = ok && status && strstr(status, "gfx1013") != nullptr;
+
+    printf("%s shader seam self-test (unwrap=done, translate=refused) \n", ok ? "ok  " : "FAIL");
+    if (!ok) printf("      unwrap r=%d span=%p size=%zu instr=%u tr=%d diag=%s\n",
+                    r, span, span_size, st.instruction_count, tr, diag);
+    return ok;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const char* dll = "dxcompiler.dll";
@@ -166,6 +228,7 @@ int main(int argc, char** argv) {
 
     // Runs before any vendor artifact is touched: it needs nothing.
     const bool cso_ok = cooked_pso_selftest();
+    const bool seam_ok = shader_seam_selftest();
 
     // Prefer a host-native DXC when one is nominated by SCARAB_DXC_ROOT, and fall
     // back to the passed Windows DLL otherwise. This is the shape the roadmap
@@ -212,7 +275,7 @@ int main(int argc, char** argv) {
         // fails here even with no compiler present.
         printf("SKIP cannot load %s (err=%lu) - vendor artifact not linked\n",
                loaded, GetLastError());
-        return cso_ok ? 77 : 1;
+        return (cso_ok && seam_ok) ? 77 : 1;
     }
     printf("ok   loaded %s%s\n", loaded, console ? " (console mode)" : "");
 
@@ -336,7 +399,7 @@ int main(int argc, char** argv) {
     src->Release(); utils->Release();
     // Pass if we got a real DXIL container, or if the console compiler produced a
     // cooked one on purpose. The synthetic container self-test must always pass.
-    const bool pass = cso_ok && okFourcc &&
+    const bool pass = cso_ok && seam_ok && okFourcc &&
                       (consoleContainer || (nested && bitcode));
     printf(pass ? "== RESULT: PASS (real DXIL produced locally) ==\n"
                : "== RESULT: FAIL ==\n");

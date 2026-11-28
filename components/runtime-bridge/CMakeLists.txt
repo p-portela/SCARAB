@@ -14,9 +14,13 @@
 add_library(d3d12_xs SHARED
   src/d3d12_xs_bridge.cpp
   src/iid_table.cpp
+  # The shader seam: D3D12UploadCustomMicrocodeX lives here, and it consults the
+  # seam so its refusal names the real blocker instead of a generic line.
+  "${CMAKE_SOURCE_DIR}/components/shader-bridge/src/shader_bridge.cpp"
 )
 
-target_include_directories(d3d12_xs PRIVATE src)
+target_include_directories(d3d12_xs PRIVATE src
+  "${CMAKE_SOURCE_DIR}/components/shader-bridge/include")
 scarab_strict_warnings(d3d12_xs)
 
 # version.lib: the backend resolver reports which d3d12.dll it actually loaded,

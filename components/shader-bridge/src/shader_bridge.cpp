@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Pedro Portela
+// ============================================================================
+//  shader_bridge.cpp -- the FSSM -> RDNA2 -> DXIL seam
+// ============================================================================
+// The declarations live in include/shader_bridge.h. This file implements the
+// half that is done and refuses the half that is not, with a named reason each
+// time -- the same "real / recorded / refused, never silent" rule as the rest of
+// the layer.
+//
+//   unwrap       : done. FSSM header -> the raw RDNA2 word span + a structural
+//                  walk. Mirrors components/shader-bridge/fssm_to_rdna2.py
+//                  (parse_fssm + code_words), which produced and verified the
+//                  25,321-stream corpus.
+//   translate    : refused, loudly. RDNA2 -> DXIL needs the gfx1013 decoder, and
+//                  that decoder rejects RDNA2 native VOP3 source modifiers in
+//                  ~every real shader (docs/isa/decoder-gap.md). Pretending
+//                  otherwise would hand the PC runtime junk.
+//   bindings     : refused, loudly. The synthetic console ABI record
+//                  (docs/shader-abi-notes.md) is not built yet.
+//
+// Host-independent and dependency-free: it touches bytes, never a driver, a
+// compiler or a GPU, so it links into the test binaries and runs anywhere.
+
+#include "shader_bridge.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace {
+
+constexpr std::uint32_t kFssmMagic = 0x4D535346u;  // 'FSSM' little-endian
+constexpr std::uint32_t kFssmVersionExpected = 0x101u;
+constexpr std::uint32_t kCodeSubHeaderBytes = 0x10u;
+constexpr std::uint32_t kEndpgm = 0xBF810000u;
+constexpr std::uint32_t kCodeEnd = 0xBF9F0000u;
+
+std::uint32_t rd_u32(const std::uint8_t* p) {
+    return (std::uint32_t)p[0] | ((std::uint32_t)p[1] << 8) |
+           ((std::uint32_t)p[2] << 16) | ((std::uint32_t)p[3] << 24);
+}
+
+std::uint64_t rd_u64(const std::uint8_t* p) {
+    return (std::uint64_t)rd_u32(p) | ((std::uint64_t)rd_u32(p + 4) << 32);
+}
+
+// --- the RDNA2 length model, mirroring rdna2_classify.py ---------------------
+// Kept in step with the Python walker deliberately: the two must agree or the
+// corpus statistics (tools/rt_classify.py, xbsc_corpus_compare.py) and this
+// runtime report would describe different streams.
+
+enum class Family { One, Mimg, Vop3, Two, OneOrLiteral };
+
+Family family_of(std::uint32_t w) {
+    if ((w & 0x80000000u) == 0) {
+        // VOP2 / VOP1 / VOPC -- one dword, or two when SRC0 is the literal sentinel.
+        return Family::OneOrLiteral;
+    }
+    if ((w & 0xC0000000u) == 0x80000000u) {
+        const std::uint32_t op = (w >> 23) & 0x7Fu;
+        if (op == 0x7D) return Family::OneOrLiteral;  // SOP1
+        if (op == 0x7E) return Family::OneOrLiteral;  // SOPC
+        if (op == 0x7F) return Family::One;           // SOPP (no literal)
+        if (op >= 0x60) return Family::One;           // SOPK (no literal)
+        return Family::OneOrLiteral;                  // SOP2
+    }
+    switch (w >> 26) {
+    case 0x32: return Family::One;       // VINTRP (no literal)
+    case 0x33: return Family::Vop3;      // VOP3P
+    case 0x35: return Family::Vop3;      // VOP3
+    case 0x36: return Family::Two;       // DS
+    case 0x37: return Family::Two;       // FLAT
+    case 0x38: return Family::Two;       // MUBUF
+    case 0x3A: return Family::Two;       // MTBUF
+    case 0x3C: return Family::Mimg;      // MIMG
+    case 0x3D: return Family::Two;       // SMEM
+    case 0x3E: return Family::Two;       // EXP
+    default:   return Family::One;
+    }
+}
+
+bool vop3_has_literal(const std::uint32_t* w, std::size_t n, std::size_t i) {
+    if (i + 1 >= n) return false;
+    const std::uint32_t w1 = w[i + 1];
+    return (w1 & 0x1FFu) == 0xFFu || ((w1 >> 9) & 0x1FFu) == 0xFFu ||
+           ((w1 >> 18) & 0x1FFu) == 0xFFu;
+}
+
+std::uint32_t instr_length(const std::uint32_t* w, std::size_t n, std::size_t i) {
+    const Family f = family_of(w[i]);
+    switch (f) {
+    case Family::Mimg:  return 2u + ((w[i] >> 1) & 0x3u);
+    case Family::Vop3:  return vop3_has_literal(w, n, i) ? 3u : 2u;
+    case Family::Two:   return 2u;
+    case Family::OneOrLiteral:
+        // A 1-dword family carries a second dword when SRC0 is the 0xFF sentinel.
+        if ((w[i] & 0xFFu) == 0xFFu && i + 1 < n) return 2u;
+        return 1u;
+    default: return 1u;
+    }
+}
+
+struct Walk {
+    std::uint32_t instructions = 0;
+    std::uint32_t endpgm = 0;
+    std::uint32_t code_end_pad = 0;
+};
+
+Walk walk_stream(const std::uint32_t* w, std::size_t n) {
+    Walk out;
+    for (std::size_t i = 0; i < n;) {
+        if (w[i] == kEndpgm) ++out.endpgm;
+        if (w[i] == kCodeEnd) ++out.code_end_pad;
+        const std::uint32_t len = instr_length(w, n, i);
+        out.instructions++;
+        i += len ? len : 1u;
+    }
+    return out;
+}
+
+}  // namespace
+
+extern "C" int scarab_shader_unwrap(const void* fssm, std::size_t fssm_size,
+                                    const void** out_rdna2, std::size_t* out_rdna2_size,
+                                    XtlShaderTranslateStats* out_stats) {
+    if (out_rdna2) *out_rdna2 = nullptr;
+    if (out_rdna2_size) *out_rdna2_size = 0;
+    if (out_stats) {
+        XtlShaderTranslateStats z{};
+        *out_stats = z;
+    }
+    if (!fssm || fssm_size < 0xF8) return 1;
+
+    const std::uint8_t* p = (const std::uint8_t*)fssm;
+    if (rd_u32(p) != kFssmMagic) return 2;   // not FSSM
+    const std::uint32_t version = rd_u32(p + 4);
+    if (version != kFssmVersionExpected) return 3;  // unexpected version
+
+    const std::uint64_t code_off = rd_u64(p + 0xC0);
+    const std::uint64_t code_size = rd_u64(p + 0xC8);
+    const std::uint64_t code_end = rd_u64(p + 0xE8);
+
+    // Structure the corpus was verified to hold: code_off is 8-aligned, the code
+    // region starts 0x10 bytes into it, and it ends at code_end. Refuse rather
+    // than guess when any of that is off.
+    if (code_off < 0x10 || (code_off & 7u) != 0) return 4;
+    if (code_end > fssm_size) return 5;
+    const std::uint64_t start = code_off + kCodeSubHeaderBytes;
+    if (code_end < start) return 6;
+
+    const std::uint64_t span_bytes = (code_end - start) & ~(std::uint64_t)3u;
+
+    const std::uint32_t* words = (const std::uint32_t*)(p + start);
+    const Walk w = walk_stream(words, (std::size_t)(span_bytes / 4u));
+
+    if (out_rdna2) *out_rdna2 = p + start;
+    if (out_rdna2_size) *out_rdna2_size = (std::size_t)span_bytes;
+    if (out_stats) {
+        out_stats->fssm_version = version;
+        out_stats->code_offset = (std::uint32_t)code_off;
+        out_stats->code_size = (std::uint32_t)code_size;
+        out_stats->instruction_count = w.instructions;
+        out_stats->decoded = 0;                // nothing is translated yet
+        out_stats->undecoded = w.instructions; // the whole stream, honestly
+        out_stats->spirv_bytes = 0;
+        out_stats->reserved = w.endpgm;        // s_endpgm count, for triage
+    }
+    return 0;
+}
+
+extern "C" int scarab_shader_translate(const void* fssm, std::size_t fssm_size,
+                                       XtlShaderStage stage, const void* root_signature,
+                                       std::size_t root_signature_size, void** out_pc_blob,
+                                       std::size_t* out_pc_blob_size, char* out_diagnostic,
+                                       std::size_t diagnostic_capacity) {
+    (void)stage; (void)root_signature; (void)root_signature_size;
+    if (out_pc_blob) *out_pc_blob = nullptr;
+    if (out_pc_blob_size) *out_pc_blob_size = 0;
+
+    const void* rdna2 = nullptr;
+    std::size_t rdna2_size = 0;
+    XtlShaderTranslateStats stats{};
+    const int unwrapped = scarab_shader_unwrap(fssm, fssm_size, &rdna2, &rdna2_size, &stats);
+
+    if (out_diagnostic && diagnostic_capacity) {
+        const char* msg;
+        if (unwrapped != 0) {
+            msg = "refused: not a parseable FSSM container (see scarab_shader_unwrap)";
+        } else {
+            msg = "refused: RDNA2 -> DXIL is not implemented. The gfx1013 decoder "
+                  "rejects RDNA2 native VOP3 source modifiers, which appear in "
+                  "essentially every console shader (docs/isa/decoder-gap.md), so "
+                  "no stream decodes to IR yet.";
+        }
+        std::size_t n = std::strlen(msg);
+        if (n >= diagnostic_capacity) n = diagnostic_capacity - 1;
+        std::memcpy(out_diagnostic, msg, n);
+        out_diagnostic[n] = '\0';
+    }
+    return unwrapped != 0 ? unwrapped : 10;  // refuse, never a fake blob
+}
+
+extern "C" int scarab_shader_synthesise_bindings(const void* root_signature,
+                                                 std::size_t root_signature_size,
+                                                 const void* pc_blob, std::size_t pc_blob_size,
+                                                 void** out_bound_blob,
+                                                 std::size_t* out_bound_blob_size) {
+    (void)root_signature; (void)root_signature_size; (void)pc_blob; (void)pc_blob_size;
+    if (out_bound_blob) *out_bound_blob = nullptr;
+    if (out_bound_blob_size) *out_bound_blob_size = 0;
+    return 11;  // refused: the synthetic console ABI record is not built yet
+}
+
+extern "C" const char* scarab_shader_chain_status(void) {
+    return "shader chain: FSSM unwrap=done; RDNA2->DXIL=blocked (gfx1013 decoder "
+           "rejects RDNA2 VOP3 source modifiers, docs/isa/decoder-gap.md); "
+           "binding synthesis=not built";
+}

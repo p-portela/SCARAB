@@ -21,7 +21,7 @@ set(_own_inc "${CMAKE_CURRENT_SOURCE_DIR}/include")
 # The same binary also self-tests the *cooked* console pipeline-state container
 # (include/cooked_pso.h) with synthetic bytes, so a container regression fails
 # here even on a host with no vendor compiler at all.
-add_executable(dxc_emit_test src/dxc_emit_test.cpp)
+add_executable(dxc_emit_test src/dxc_emit_test.cpp src/shader_bridge.cpp)
 target_include_directories(dxc_emit_test PRIVATE "${_dxc_inc}" "${_own_inc}")
 scarab_configure_exe(dxc_emit_test)
 if(NOT SCARAB_MSVC_LIKE)

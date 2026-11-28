@@ -80,6 +80,10 @@ int scarab_shader_synthesise_bindings(const void* root_signature, size_t root_si
                                    const void* pc_blob, size_t pc_blob_size,
                                    void** out_bound_blob, size_t* out_bound_blob_size);
 
+// One-line state of the whole chain, for the runtime hook's log: what is done,
+// what is refused, and the named reason. Never NULL.
+const char* scarab_shader_chain_status(void);
+
 #ifdef __cplusplus
 }
 #endif

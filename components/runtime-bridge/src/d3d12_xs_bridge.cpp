@@ -44,6 +44,9 @@
 #include <emmintrin.h>
 #include <new>
 
+// The shader seam (see D3D12UploadCustomMicrocodeX below).
+#include "shader_bridge.h"
+
 // ---------------------------- logging --------------------------------------
 static CRITICAL_SECTION g_log_cs;
 static HANDLE g_log = INVALID_HANDLE_VALUE;
@@ -546,12 +549,15 @@ extern "C" HRESULT WINAPI D3D12ConfigureVirtualMemoryX() {
 //                ->  PC PSO / shader blob  (this hook)
 //
 // Until that chain is complete the hook fails loudly rather than silently
-// accepting microcode the PC runtime would reject anyway.
+// accepting microcode the PC runtime would reject anyway. The refusal text comes
+// from the seam itself (scarab_shader_chain_status), so the log names the actual
+// blocker -- today the gfx1013 decoder's rejection of RDNA2 VOP3 source
+// modifiers (docs/isa/decoder-gap.md) -- rather than a generic line.
 extern "C" HRESULT WINAPI D3D12UploadCustomMicrocodeX() {
     static volatile LONG warned = 0;
     if (InterlockedCompareExchange(&warned, 1, 0) == 0) {
         blog("D3D12UploadCustomMicrocodeX: console microcode upload is NOT translatable yet.");
-        blog("  chain: FSSM -> RDNA2 -> DXIL. See the shader-target notes");
+        blog("  %s", scarab_shader_chain_status());
     }
     return E_NOTIMPL;  // deliberate: fail loudly, do not pretend
 }
