@@ -62,7 +62,52 @@ of the corpus at the first VOP3-with-modifiers.
   need the gfx1013 decoder. The two workstreams meet only when a decode is fed
   into the recompiler.
 
+## The "unknown family" bucket is not (yet) 7 missing families
+
+`tools/decoder_blockers.py` ranks the 18,937 blocked streams. The largest bucket
+looks like missing dispatch: 3,625 streams reach `unknown RDNA instruction family`.
+Keeping the numbers shows it is exactly six values, ~600 streams each:
+
+| family | streams | family | streams |
+|---|---|---|---|
+| `0x39` | 649 | `0x3f` | 599 |
+| `0x3b` | 617 | `0x31` | 589 |
+| `0x30` | 614 | `0x34` | 557 |
+
+Two readings, and the evidence does not yet separate them:
+
+- **Missing families.** `GetRdnaInstructionFamily` (`RdnaInstructionDecoder.cpp:85`)
+  knows 0x32/0x33/0x35/0x36/0x37/0x38/0x3a/0x3c/0x3d/0x3e. Six gfx10.3 values are
+  absent, so each needs a dispatch case and a table.
+- **Decoder drift, not missing families.** Every stream sampled has the failing
+  word immediately after a `VOP3` (`0xd580xxxx`) whose second dword has
+  `src2 == 0xFF`, the literal sentinel. If such a VOP3 really carries three
+  sources, the instruction is three dwords and the decoder dropping the literal
+  lands mid-instruction — on a value that cannot be an opcode word. Note
+  `0x3f` with bit 31 set (`0xff...`) is not a valid family in any encoding, which
+  is what a continuation word looks like. That would make this bucket the same
+  literal bug already fixed in the walker
+  (`docs/isa/shader-isa-notes.md` section 6), not new work.
+
+The vendor cannot arbitrate on the sampled stream: its own output for
+`AMSNC_VS_MirrorReflectionPedTransformSkinDecalsD_*` is incoherent
+(`v_readlane_b32 s255, v152, s210`, `SOPP_invalid_32`), so it is not ground truth
+there.
+
+**Test that settles it** — run, and inconclusive so far. Over the 203-stream
+vendor sample, 34 streams fail with `unknown family`; the failing word appears as
+a printed operand in **1** of them and is absent in **33**. Absent would mean the
+word is not a literal, favouring "the family list is short". But 5 of the 6
+streams checked also produce `invalid` lines in the vendor's own output, so the
+vendor is not authoritative for them, and an alignment shift in its text is as
+likely an explanation for "absent" as a real opcode. The bucket stays open.
+
 ## Reproduce
+
+```
+python3 tools/decoder_baseline.py          # rebuild + rate + top reasons
+python3 tools/decoder_blockers.py --top 14 # ranked, with the opcode/family named
+```
 
 ```
 python3 tools/decoder_gap.py --decoder <path-to>/rdna2_recompile <corpus-dir>
