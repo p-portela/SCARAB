@@ -125,6 +125,11 @@ def code_words(container):
     return list(struct.unpack("<%dI" % (len(code) // 4), code[:len(code) // 4 * 4]))
 
 
+# marker a caller can test for: the interface was emitted, the body was not, so
+# the text deliberately has no entry point to compile (phase1_close checks this
+# rather than blaming the compiler for "missing entry point definition")
+WITHHELD = "// entry point withheld:"
+
 # the modelled instruction subset, by opcode
 SOPP_NO_EFFECT = {0x00, 0x0C, 0x1F, 0x20}   # s_nop, s_waitcnt, s_code_end, s_inst_prefetch
 VOP1_MOV_B32 = 0x01
@@ -179,11 +184,26 @@ def emit_body(words):
             output = "float4(%s)" % ", ".join(comps)
             lines.append("// exp mrt, %s" % ", ".join(comps))
             continue
-        raise EmitterError("family %s opcode 0x%x not modelled" % (fam, w))
+        raise EmitterError("%s opcode 0x%x (%s) not modelled: word 0x%08x"
+                           % (fam, _opcode_of(fam, w), rc.name_of(fam, w), w))
 
     if output is None:
         raise EmitterError("no export: the shader would write nothing")
     return lines, output
+
+
+# family -> the rdna2_classify helper that extracts its opcode field. Missing
+# helpers degrade to 0 (getattr) rather than breaking every refusal message.
+FAMILY_OPCODE = {"SOPP": "sopp_opcode", "SOP1": "sop1_opcode", "SOP2": "sop2_opcode",
+                 "SOPK": "sopk_opcode", "SOPC": "sopc_opcode",
+                 "VOP1": "vop1_opcode", "VOP2": "vop2_opcode"}
+
+
+def _opcode_of(fam, word):
+    """The opcode field for a family, so a refusal names the thing to implement
+    (the whole word alone does not aggregate across shaders)."""
+    fn = getattr(rc, FAMILY_OPCODE.get(fam, ""), None)
+    return fn(word) if fn else 0
 
 
 def _vgpr(index, regs):
@@ -213,7 +233,7 @@ def emit(container, check=False):
     try:
         body, output = emit_body(code_words(container))
     except EmitterError as ex:
-        lines.append("// entry point withheld: %s" % ex)
+        lines.append("%s %s" % (WITHHELD, ex))
     else:
         lines.append("float4 main(PSInput input) : SV_Target {")
         lines += ["    " + b for b in body]

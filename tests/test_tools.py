@@ -664,6 +664,25 @@ def test_hlsl_emit_signature_and_body():
             assert out.startswith("float4(") and body, (body, out)
 
 
+# -------------------------------------------------------------- phase1_close --
+def test_phase1_close_helpers_and_skip_convention():
+    """phase1_close must translate host paths to the Wine view, report SKIP (77)
+    when the vendor compiler is absent rather than a fake pass, and only ever
+    nominate a toolchain whose three paths actually exist.
+
+    The full chain is exercised by gate G6 (CTest) and by --sweep, not here: it
+    needs Wine, so it does not belong in a hermetic unit run.
+    """
+    sys.path.insert(0, TOOLS)
+    import phase1_close
+    assert phase1_close.selftest() == 0
+    assert phase1_close.SKIP == 77
+    assert phase1_close.zpath("/tmp/x") == "Z:\\tmp\\x", phase1_close.zpath("/tmp/x")
+    tc = phase1_close.toolchain()
+    if tc is not None:
+        assert all(os.path.exists(p) for p in tc), tc
+
+
 # --------------------------------------------------------------- gfx10_vop3 --
 def test_gfx10_vop3_selftest_and_modifier_role():
     """The VOP3 decoder must decode the modifier fields and must not report them

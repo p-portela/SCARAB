@@ -9,25 +9,27 @@ blocker. Nothing here is asserted that the probe cannot show.
 
 | stage | state | evidence |
 |---|---|---|
-| 1 FSSM → RDNA2 | **done** | `scarab_shader_unwrap()` / `tools/fssm_bindings.py`: the container is unwrapped, the code span and stage are reported, and 25,889/25,889 corpus payloads parse. |
-| 2 RDNA2 → IR (decode) | **blocked** | the gfx1013 decoder rejects RDNA2 native VOP3 source modifiers in 99.8% of streams (`docs/isa/decoder-gap.md`). |
-| 2b boundary model | **blocked** | the length-aware walker agrees with the vendor on only 6.4% of a fair sample (`docs/isa/shader-isa-notes.md` §5). |
-| 3 IR → HLSL | **not built** | no emitter; depends on stage 2. |
-| 4 HLSL → DXIL | **ready** | gate G6 (`dxc_emit_test`) already compiles HLSL to a real DXIL container locally, verified part-by-part. |
-| 5 interface oracle | **ready** | `tools/sigdiff.py` compares ISG1/OSG1/SFI0/PSV0 against the console container; it needs a stage-4 output to compare. |
+| 1 FSSM → RDNA2 | **done** | `scarab_shader_unwrap()` / `tools/fssm_bindings.py`: the container is unwrapped, the code span and stage are reported, and 25,889/25,889 corpus payloads parse. Note the span opens with a 6-dword record that is not code (`docs/isa/shader-isa-notes.md` §8). |
+| 2 RDNA2 → IR (decode) | **done** | the local decoder accepts every corpus stream, 25,321/25,321, 0 refusals (`tools/decoder_baseline.py`). |
+| 2b boundary model | **done** | gate replaced: the walk must cover every dword and end on `s_endpgm` + pad. The old count-agreement metric could not referee it (§7). |
+| 3 IR → HLSL | **partial** | `tools/hlsl_emit.py`: the ISG1/OSG1 interface is emitted exactly; the body is emitted for a measured subset (V_MOV_B32, V_MIN_U16, EXP, no-effect SOPP) and refused by name otherwise. |
+| 4 HLSL → DXIL | **ready** | gate G6 (`dxc_emit_test`) compiles HLSL to a real DXIL container locally, verified part-by-part. |
+| 5 interface oracle | **closes** | `tools/phase1_close.py` runs the chain for one container and reports MATCH — achieved for `PS_AlphaTransmission_187cb7f7` (ISG1 14/14, OSG1 1/1, SFI0 match). |
 
 Run it:
 
 ```
-tools/phase1_probe.py <container.dxbc>
-tools/phase1_probe.py --decoder <rdna2_recompile> <container.dxbc>   # observe stage 2 failing
+tools/phase1_probe.py <container.dxbc>                # stage-by-stage state
+tools/phase1_close.py <container.dxbc>                # the whole loop + verdict
+tools/phase1_close.py --sweep artifacts/shaders       # how many containers close
 ```
 
-The interesting property is the shape: **the two ends of the loop are done and the
-middle is blocked.** Stages 1, 4 and 5 all work today; 2 and 3 do not. That is a
-better position than a half-built translator at every stage, because the two
-finished ends are exactly the parts that need no ISA knowledge (container
-handling, DXC, signature comparison) and the blocked middle is one named problem.
+The shape has changed. **The loop now closes for a real shader**: the console
+container goes in, our HLSL comes out, the vendor DXC compiles it, and the
+interface oracle matches — no GPU, no console. What is *not* done is coverage:
+the body emitter models a handful of opcodes, so most shaders still stop at a
+refusal that names the instruction it would need next. That is a work list, not
+an unknown.
 
 ## What closes stage 2, and why it is not mesh- or RT-specific
 
