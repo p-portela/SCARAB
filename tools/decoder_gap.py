@@ -13,11 +13,13 @@ it; if it is absent the tool SKIPs (77) rather than guessing.
     tools/decoder_gap.py --decoder <rdna2_recompile> <dir-or-files>...
     tools/decoder_gap.py --selftest
 
-Measured 2026-11 on a 120-shader sample spread across the corpus: **0/120 decode**,
-all with the same reason -- `VOP3 source modifiers are not implemented`. RDNA2
-(gfx10.3) added native abs/neg/omod modifiers that the gfx1013 (PS5) decoder does
-not accept, so no real console shader decodes through it at all. That is the
-single decoder gap to close first; docs/isa/decoder-gap.md has the detail.
+Measured 2026-11 on the full 25,321-stream corpus, in two rounds. Round 1,
+before any fix: **0/120** on the first sample, all `VOP3 source modifiers are not
+implemented` -- RDNA2 (gfx10.3) added native abs/neg/omod modifiers the gfx1013
+(PS5) decoder rejected, so no real console shader decoded at all. Round 2, after
+the source-modifier relaxation and the structural VOP3 literal rule: **25,274
+decoded (99.8%)**; the 47 left are all `VOP3 perm-lane op_sel bits are not
+implemented`. docs/isa/decoder-gap.md has the detail.
 
 Stdlib only. Part of SCARAB (GPL-3.0-only).
 """
