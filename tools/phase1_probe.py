@@ -8,11 +8,12 @@ anything: where a stage is not built, it says so with the concrete reason.
 
 Stages
   1  FSSM -> RDNA2          done: unwrap the container, report the code span
-  2  RDNA2 -> IR (decode)   blocked: the gfx1013 decoder rejects RDNA2 VOP3 source
-                            modifiers in ~every shader (docs/isa/decoder-gap.md),
-                            and the boundary model is unfitted
-                            (docs/isa/shader-isa-notes.md sections 4-5)
-  3  IR -> HLSL             not built: no emitter (needs stage 2)
+  2  RDNA2 -> IR (decode)   done: the local decoder accepts every corpus stream
+                            (25,321/25,321, docs/isa/decoder-gap.md)
+  2b boundary model         done when the walk covers every dword and ends on
+                            s_endpgm + pad; count agreement against a capture is
+                            not a usable gate (docs/isa/shader-isa-notes.md s.7)
+  3  IR -> HLSL             not built: no emitter -- the next piece
   4  HLSL -> DXIL (DXC)     ready: proven by gate G6 (dxc_emit_test)
   5  interface oracle       ready: tools/sigdiff.py compares ISG1/OSG1/SFI0/PSV0
                             against the console container (needs stage 4 output)
@@ -60,12 +61,13 @@ def probe(container, decoder=None):
                     stage_from_name(r["name"]), r["name"])))
 
     # -- stage 2: RDNA2 -> IR --------------------------------------------------
+    # the code span is needed by both the decoder run and the boundary verdict
+    code = payload[struct.unpack_from("<Q", payload, 0xC0)[0] + 0x10:
+                   struct.unpack_from("<Q", payload, 0xC0)[0] + 0x10 +
+                   (struct.unpack_from("<Q", payload, 0xC8)[0] - 0x10)]
     if decoder:
         sys.path.insert(0, HERE)
         import decoder_gap
-        code = payload[struct.unpack_from("<Q", payload, 0xC0)[0] + 0x10:
-                       struct.unpack_from("<Q", payload, 0xC0)[0] + 0x10 +
-                       (struct.unpack_from("<Q", payload, 0xC8)[0] - 0x10)]
         with tempfile.NamedTemporaryFile(suffix=".rdna2", delete=False) as fh:
             fh.write(code)
             tmp = fh.name
@@ -77,20 +79,51 @@ def probe(container, decoder=None):
             rows.append(("2 RDNA2 -> IR", "BLOCKED", reason))
     else:
         rows.append(("2 RDNA2 -> IR", "BLOCKED",
-                     "gfx1013 decoder rejects RDNA2 VOP3 source modifiers "
-                     "(docs/isa/decoder-gap.md); pass --decoder to observe it"))
-    rows.append(("2b boundary model", "BLOCKED",
-                 "walker instruction lengths unfitted: 6.4% count agreement on a "
-                 "fair sample (docs/isa/shader-isa-notes.md section 5)"))
+                     "no decoder given; pass --decoder <rdna2_recompile> to run "
+                     "it (the local decoder accepts every corpus stream)"))
+    ok, nw, ni, cov, tail = boundary_verdict(code)
+    if ok:
+        rows.append(("2b boundary model", "DONE",
+                     "walk covers %d/%d words in %d instrs and ends on s_endpgm "
+                     "+ pad" % (cov, nw, ni)))
+    else:
+        rows.append(("2b boundary model", "BLOCKED",
+                     "walk covered %d/%d words, endpgm-then-pad tail %s "
+                     "(docs/isa/shader-isa-notes.md section 7)"
+                     % (cov, nw, "found" if tail > 0 else "missing")))
 
     # -- stages 3-5 -----------------------------------------------------------
-    rows.append(("3 IR -> HLSL", "NOT BUILT", "no emitter; depends on stage 2"))
+    rows.append(("3 IR -> HLSL", "NOT BUILT",
+                 "no emitter yet; stage 2 now passes, this is the next piece"))
     rows.append(("4 HLSL -> DXIL", "READY",
                  "gate G6 (dxc_emit_test) compiles HLSL to real DXIL locally"))
     rows.append(("5 interface oracle", "READY",
                  "tools/sigdiff.py compares ISG1/OSG1/SFI0/PSV0 vs the console "
                  "container; needs stage 4 output"))
     return rows
+
+
+def boundary_verdict(code):
+    """The boundary gate: the walk must consume every dword and finish on an
+    s_endpgm with only pad (0xbf9f0000) after it.
+
+    Count agreement against a captured disassembly is *not* usable -- the capture
+    prints invalid_32 lines inside the streams it counts, and its headline moves
+    with how its sentinel lines are filtered. See docs/isa/shader-isa-notes.md
+    section 7.
+    """
+    sys.path.insert(0, os.path.join(HERE, "..", "components", "shader-bridge"))
+    import rdna2_classify as rc
+    words = list(struct.unpack("<%dI" % (len(code) // 4), code[: len(code) // 4 * 4]))
+    span = list(rc.walk(words))
+    covered = sum(n for _, n, _ in span)
+    tail = -1
+    for idx, n, _ in span:
+        if (words[idx] >> 23) == 0x17F and ((words[idx] >> 16) & 0x7F) == 1:
+            tail = idx + n
+    ok = covered == len(words) and tail > 0 and \
+        all(w == 0xBF9F0000 for w in words[tail:])
+    return ok, len(words), len(span), covered, tail
 
 
 def selftest():

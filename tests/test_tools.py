@@ -584,10 +584,20 @@ def test_mesh_classify_selftest_and_wiring():
 # --------------------------------------------------------------- phase1_probe --
 def test_phase1_probe_selftest_and_stage1_done():
     """The phase-1 probe must run offline, classify stages from names, and report
-    stage 1 working while stage 2 is blocked -- never claim the loop closes."""
+    stage 1 working, the boundary gate done, and no HLSL emitter yet -- never
+    claim the loop is finished."""
+    import struct
     sys.path.insert(0, TOOLS)
     import phase1_probe
     assert phase1_probe.selftest() == 0
+    # the boundary gate: accept a walk that ends on s_endpgm + pad, reject one
+    # that never reaches s_endpgm
+    s_endpgm, pad = 0xBF810000, 0xBF9F0000
+    ok, nw, ni, cov, tail = phase1_probe.boundary_verdict(
+        struct.pack("<4I", s_endpgm, pad, pad, pad))
+    assert ok and cov == nw == 4 and tail == 1, (ok, nw, cov, tail)
+    ok2 = phase1_probe.boundary_verdict(struct.pack("<2I", pad, pad))[0]
+    assert not ok2, "a walk with no s_endpgm must not pass the gate"
     cs = _shader_containers()
     if not cs:
         print("SKIP (artifacts not linked)")
@@ -595,7 +605,10 @@ def test_phase1_probe_selftest_and_stage1_done():
     rows = phase1_probe.probe(cs[0])
     states = {n: s for n, s, _ in rows}
     assert states["1 FSSM -> RDNA2"] == "DONE", states
-    assert any(s == "BLOCKED" for s in states.values()), states
+    assert states["2b boundary model"] == "DONE", states
+    assert states["3 IR -> HLSL"] == "NOT BUILT", states
+    # without a decoder stage 2 stays blocked and the loop is not claimed closed
+    assert states["2 RDNA2 -> IR"] == "BLOCKED", states
 
 
 # --------------------------------------------------------------- gfx10_vop3 --
