@@ -1052,6 +1052,31 @@ static Family g_families[] = {
     {"XNETWORKING",
      {0x37e56907, 0x2f10, 0x41e8, {0xb7, 0x2f, 0x36, 0xed, 0xb1, 0x85, 0x33, 0x1a}},
      {0xbf2346b2, 0x39af, 0x4658, {0xb5, 0xea, 0x44, 0x71, 0x3c, 0x7e, 0x83, 0xb3}}, {}},
+    // Two further families the title asks for. Both GUIDs are the ones the title
+    // passes to QueryApiImpl, and each *interface* IID is carried by exactly one
+    // shipped library, which is what names them:
+    //
+    //   {0b9d556e-ab70-43f4-baa0-9999ac4cb040} -> GameChat2.dll alone
+    //   {41a4e10c-5a7e-41d9-8c37-37bde62a07d6} -> libHttpClient.GDK.dll (and the
+    //                                            PlayFab libraries, which depend
+    //                                            on it)
+    //
+    // The *class* {af406016-...} is shared by GameChat2, libHttpClient and PlayFab,
+    // so it is the IID that selects the surface, not the class. Names are taken
+    // from the owning library rather than invented; slot layouts are NOT recovered,
+    // so every slot refuses by index.
+    //
+    // They resolve at all for one reason: with REGDB_E_CLASSNOTREG the title only
+    // reports "XGameRuntime is missing required dependencies" and the surface stays
+    // invisible, whereas a family object answers and then refuses *by slot index*,
+    // which named exactly what the title calls (0x18, 0x20, 0x138 here). Answering
+    // is not a claim that the family is implemented.
+    {"XGAMECHAT2",
+     {0xaf406016, 0xe850, 0x4aa8, {0xa8, 0x8d, 0x2f, 0x3d, 0xcb, 0x9d, 0xac, 0x7e}},
+     {0x0b9d556e, 0xab70, 0x43f4, {0xba, 0xa0, 0x99, 0x99, 0xac, 0x4c, 0xb0, 0x40}}, {}},
+    {"XLIBHTTPCLIENT",
+     {0xf4faf4d4, 0x2d04, 0x4fce, {0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84}},
+     {0x41a4e10c, 0x5a7e, 0x41d9, {0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6}}, {}},
 };
 
 static void init_families() {

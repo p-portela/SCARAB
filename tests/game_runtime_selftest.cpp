@@ -303,6 +303,46 @@ int main(int argc, char** argv) {
     check(slot_of(async_obj, 20)(async_obj, nullptr, nullptr, nullptr, nullptr, nullptr) == E_NOTIMPL,
           "an unmapped slot still refuses with E_NOTIMPL");
 
+    // --- the two families the title asks for and this layer has not named ----
+    // Their GUIDs are recovered from the title's own QueryApiImpl calls (and from
+    // the GDK runtime's .rdata); their names are not, which is why the entry
+    // carries the GUID. They must RESOLVE -- with REGDB_E_CLASSNOTREG the title
+    // only reports "missing required dependencies" and the surface stays hidden --
+    // and then refuse by slot, so a call names itself.
+    struct Unknown {
+        const GUID* clsid;
+        const GUID* iid;
+        const char* what;
+    };
+    const GUID kUnk1Class =
+        {0xaf406016, 0xe850, 0x4aa8, {0xa8, 0x8d, 0x2f, 0x3d, 0xcb, 0x9d, 0xac, 0x7e}};
+    const GUID kUnk1Iid =
+        {0x0b9d556e, 0xab70, 0x43f4, {0xba, 0xa0, 0x99, 0x99, 0xac, 0x4c, 0xb0, 0x40}};
+    const GUID kUnk2Class =
+        {0xf4faf4d4, 0x2d04, 0x4fce, {0xb3, 0xe0, 0x47, 0x4a, 0x71, 0x3a, 0x3e, 0x84}};
+    const GUID kUnk2Iid =
+        {0x41a4e10c, 0x5a7e, 0x41d9, {0x8c, 0x37, 0x37, 0xbd, 0xe6, 0x2a, 0x07, 0xd6}};
+    const Unknown unknowns[] = {{&kUnk1Class, &kUnk1Iid, "af406016"},
+                                {&kUnk2Class, &kUnk2Iid, "f4faf4d4"}};
+    const GUID kIUnknown =
+        {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+    for (const Unknown& u : unknowns) {
+        char msg[160];
+        void* obj = nullptr;
+        wsprintfA(msg, "QueryApiImpl resolves the %s family the title asks for", u.what);
+        check(query(u.clsid, u.iid, &obj) == S_OK && obj != nullptr, msg);
+        if (!obj) continue;
+        wsprintfA(msg, "the %s family answers IUnknown rather than only its own IID", u.what);
+        void* via_unknown = nullptr;
+        check(query(u.clsid, &kIUnknown, &via_unknown) == S_OK && via_unknown == obj, msg);
+        // Its slot order is not recovered, so every slot must refuse by index --
+        // and the refusal must be E_NOTIMPL, not a crash or a fabricated success.
+        wsprintfA(msg, "an unnamed slot on %s refuses with E_NOTIMPL", u.what);
+        check(slot_of(obj, 3)(obj, nullptr, nullptr, nullptr, nullptr, nullptr) == E_NOTIMPL, msg);
+        wsprintfA(msg, "a high slot on %s refuses too, rather than running off the table", u.what);
+        check(slot_of(obj, 30)(obj, nullptr, nullptr, nullptr, nullptr, nullptr) == E_NOTIMPL, msg);
+    }
+
     printf(fails == 0 ? "RESULT: PASS\n" : "RESULT: FAIL\n");
     return fails;
 }
