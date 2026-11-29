@@ -78,7 +78,10 @@ int usage() {
           "  --list       parse and bind, but run nothing\n"
           "  --deps <dir> extra directory to resolve import modules from\n"
           "  --mount X:=<dir> map console drive letter X: onto a host directory\n"
-          "               (the title reads its content from G:\\, which no PC has)\n",
+          "               (the title reads its content from G:\\, which no PC has)\n"
+          "  --skip-asserts step past the title's own int3 assertions and count every\n"
+          "               skip; those assert on content the retail packs carry and\n"
+          "               this tree does not, so a run that uses this is not a clean run\n",
           stderr);
     return 1;
 }
@@ -706,11 +709,44 @@ const char* module_of(ULONG_PTR a, ULONG_PTR* off) {
     return found;
 }
 
+// The console build asserts its own preconditions with `int3` -- the storage
+// content guard at <title>+0x1ce6e13 is one. Those preconditions are about
+// content this tree does not have (the retail packs are tens of gigabytes), and
+// an assertion cannot be satisfied by any amount of API work. So the launcher
+// can step past them, but only when asked, only inside the title's own image,
+// only where the byte really is an `int3`, and every skip is named and counted
+// -- a run that used this must not be mistakable for a clean one.
+bool g_skip_asserts = false;
+unsigned g_assert_skips = 0;
+constexpr unsigned kAssertLogCap = 16;
+
+bool is_title_int3(ULONG_PTR rip) {
+    if (!g_base || rip < g_base || rip >= g_base + g_size) return false;
+    unsigned char b = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(rip), &b, 1, nullptr))
+        return false;
+    return b == 0xcc;
+}
+
 LONG WINAPI crash_report(EXCEPTION_POINTERS* ep) {
     // OutputDebugString and thread naming raise exceptions by design.
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code == 0x40010006 || code == 0x406D1388) return EXCEPTION_CONTINUE_SEARCH;
     auto* c = ep->ContextRecord;
+    if (code == 0x80000003 && g_skip_asserts && is_title_int3(c->Rip)) {
+        ULONG_PTR off = c->Rip - g_base;
+        ++g_assert_skips;
+        if (g_assert_skips <= kAssertLogCap)
+            printf("scarab_launch: [skipped] title assertion (int3) at <title>+0x%llx "
+                   "-- this PC cannot satisfy the title's content precondition here\n",
+                   static_cast<unsigned long long>(off));
+        else if (g_assert_skips == kAssertLogCap + 1)
+            printf("scarab_launch: [skipped] further title assertions are counted, not "
+                   "printed (cap %u)\n", kAssertLogCap);
+        fflush(stdout);
+        c->Rip += 1;  // step over the int3 and let the title carry on
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     ULONG_PTR off = 0;
     const char* at = module_of(c->Rip, &off);
     printf("scarab_launch: fault %08lx at %p (%s+0x%llx) rsp=%p rcx=%p rdx=%p r8=%p r9=%p\n",
@@ -771,6 +807,8 @@ int main() {
             deps.emplace_back(argv[++i]);
         } else if (!wcscmp(argv[i], L"--mount") && i + 1 < argc) {
             mounts.emplace_back(argv[++i]);
+        } else if (!wcscmp(argv[i], L"--skip-asserts")) {
+            g_skip_asserts = true;
         } else if (path.empty() && argv[i][0] != L'-') {
             path = argv[i];
         } else {
@@ -847,6 +885,9 @@ int main() {
     }
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
+    if (g_assert_skips)
+        printf("scarab_launch: %u title assertion(s) were stepped over -- this run proves "
+               "nothing about the paths behind them\n", g_assert_skips);
     printf("scarab_launch: entry returned %lu\n", run.result);
     return static_cast<int>(run.result);
 }
