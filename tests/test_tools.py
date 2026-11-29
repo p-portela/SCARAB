@@ -553,6 +553,23 @@ def test_mesh_classify_selftest_and_wiring():
     assert r.returncode == 0, r.stderr
 
 
+# --------------------------------------------------------------- phase1_probe --
+def test_phase1_probe_selftest_and_stage1_done():
+    """The phase-1 probe must run offline, classify stages from names, and report
+    stage 1 working while stage 2 is blocked -- never claim the loop closes."""
+    sys.path.insert(0, TOOLS)
+    import phase1_probe
+    assert phase1_probe.selftest() == 0
+    cs = _shader_containers()
+    if not cs:
+        print("SKIP (artifacts not linked)")
+        return
+    rows = phase1_probe.probe(cs[0])
+    states = {n: s for n, s, _ in rows}
+    assert states["1 FSSM -> RDNA2"] == "DONE", states
+    assert any(s == "BLOCKED" for s in states.values()), states
+
+
 # ------------------------------------------------------------------- runner --
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
