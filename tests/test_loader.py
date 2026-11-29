@@ -111,7 +111,7 @@ def title():
     r = run([pathlib.Path(args[0]), "--list", *dep_dirs(), game], xmem.parent)
     if r is None:
         print("SKIP cannot launch the title")
-        return 0
+        return 77
     out = r.stdout
     check(r.returncode == 0, "the title's PE maps and binds", f"exit={r.returncode} {r.stderr[-300:]}")
     check("modules=68" in out, "68 import modules parsed")
@@ -157,8 +157,10 @@ def title_runs():
     r = run([pathlib.Path(args[0]), *dep_dirs(), game], xmem.parent,
             timeout=120, headless=True)
     if r is None:
-        print("SKIP the title did not terminate")
-        return 0
+        # A hang is a defect, not a gap in the environment: the docstring above
+        # says so, and returning 0 here made the run look verified.
+        print("FAIL the title did not terminate (hang or timeout)")
+        return 1
     out = r.stdout + r.stderr
     check("gameinput: GameInputCreate" in out,
           "the running title calls our GameInput shim", out[-400:])
@@ -177,7 +179,7 @@ def gameinput_surface():
     tools = pathlib.Path(args[5]) if len(args) > 5 else None
     if gi is None or tools is None or not gi.exists() or not tools.exists():
         print("SKIP gameinput.dll or tools/ not present")
-        return 0
+        return 77
     sys.path.insert(0, str(tools))
     from peinfo import PE
     names = {n for n, _o, _r in PE(str(gi)).exports()["names"]}
@@ -193,7 +195,7 @@ def xmem_surface():
     tools = pathlib.Path(args[5]) if len(args) > 5 else None
     if xmem is None or tools is None or not xmem.exists() or not tools.exists():
         print("SKIP xmem.dll or tools/ not present")
-        return 0
+        return 77
     sys.path.insert(0, str(tools))
     from peinfo import PE
     names = {n for n, _o, _r in PE(str(xmem)).exports()["names"]}
@@ -217,7 +219,7 @@ def gdk_surface():
     tools = pathlib.Path(args[5]) if len(args) > 5 else None
     if gdk is None or tools is None or not gdk.exists() or not tools.exists():
         print("SKIP xgameruntime.dll or tools/ not present")
-        return 0
+        return 77
     sys.path.insert(0, str(tools))
     from peinfo import PE
     names = {n for n, _o, _r in PE(str(gdk)).exports()["names"]}

@@ -268,6 +268,13 @@ static bool g_stub_pool_sealed = false;
 constexpr size_t STUB_SLOT = 48;
 constexpr size_t STUB_POOL = 64 * 1024;
 
+// The "module!symbol" labels the stubs print. They live as long as the process
+// does, so they come from one arena instead of a malloc per stub that nothing
+// would ever free.
+static char* g_name_pool = nullptr;
+static size_t g_name_used = 0;
+constexpr size_t NAME_POOL = 32 * 1024;
+
 FARPROC make_stub(const std::string& name) {
     if (!g_stub_pool)
         g_stub_pool = static_cast<BYTE*>(
@@ -278,8 +285,12 @@ FARPROC make_stub(const std::string& name) {
     DWORD reopened = 0;
     if (g_stub_pool_sealed)
         VirtualProtect(g_stub_pool, STUB_POOL, PAGE_EXECUTE_READWRITE, &reopened);
-    char* copy = static_cast<char*>(malloc(name.size() + 1));
-    if (!copy) return nullptr;
+    if (!g_name_pool)
+        g_name_pool = static_cast<char*>(
+            VirtualAlloc(nullptr, NAME_POOL, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!g_name_pool || g_name_used + name.size() + 1 > NAME_POOL) return nullptr;
+    char* copy = g_name_pool + g_name_used;
+    g_name_used += name.size() + 1;
     memcpy(copy, name.c_str(), name.size() + 1);
 
     BYTE* code = g_stub_pool + g_stub_used;
@@ -514,9 +525,18 @@ int bind(const Image& img, ULONG_PTR base, const std::vector<std::wstring>& deps
         }
         auto* dst = reinterpret_cast<ULONGLONG*>(base + im.iat_rva);
         DWORD old = 0;
-        VirtualProtect(dst, sizeof(*dst), PAGE_READWRITE, &old);
+        if (!VirtualProtect(dst, sizeof(*dst), PAGE_READWRITE, &old)) {
+            // Writing anyway would fault with no explanation; name the slot and
+            // stop, so a failed bind reads as a failed bind.
+            printf("scarab_launch: cannot make %s!%s writable (error %lu)\n",
+                   img.modules[im.module].c_str(),
+                   im.by_ordinal ? "#(ordinal)" : im.name.c_str(),
+                   static_cast<unsigned long>(GetLastError()));
+            fflush(stdout);
+            return 1;
+        }
         *dst = reinterpret_cast<ULONGLONG>(fn);
-        VirtualProtect(dst, sizeof(*dst), old, &old);
+        if (old) VirtualProtect(dst, sizeof(*dst), old, &old);
     }
     printf("scarab_launch: imports %zu: %u bound, %u stubbed\n", img.imports.size(), bound, missing);
     size_t show = missing_names.size() < 30 ? missing_names.size() : 30;
@@ -671,7 +691,10 @@ int main() {
 
     g_base = reinterpret_cast<ULONG_PTR>(module);
     g_size = img.image_size;
-    bind(img, reinterpret_cast<ULONG_PTR>(module), deps, list);
+    if (bind(img, reinterpret_cast<ULONG_PTR>(module), deps, list) != 0) {
+        fputs("scarab_launch: import binding failed\n", stderr);
+        return 4;
+    }
 
     if (list) {
         puts("scarab_launch: --list, not running the entry point");

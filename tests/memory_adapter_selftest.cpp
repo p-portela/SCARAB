@@ -368,6 +368,39 @@ int main() {
             XMemFree(g, make_xalloc_attributes(0, 0, XALLOC_MEMTYPE_GRAPHICS_CACHEABLE, 0, 0, 0));
     }
 
+    // Every memory type, on both heaps. Before this loop only one graphics type
+    // was ever allocated, and only on the small heap, so an index that ran past
+    // the end of the heap table stayed invisible: the large-heap stride used to
+    // be 16 against a 26-entry array, which put types 10..15 out of bounds.
+    {
+        bool all_ok = true;
+        for (uint32_t t = 0; t < 13; t++) {
+            const uint64_t sizes[2] = { 4096ull, 128ull * 1024ull };
+            for (uint64_t sz : sizes) {
+                uint64_t attrs = make_xalloc_attributes(0, 0, t, 0, 0, 0);
+                void* p = XMemAlloc((SIZE_T)sz, attrs);
+                if (!p) {
+                    all_ok = false;
+                    printf("     type %u size %llu: null\n", t, (unsigned long long)sz);
+                    continue;
+                }
+                memset(p, 0xA5, 4096);   // touch it: a bad heap index corrupts here
+                XMemFree(p, attrs);
+            }
+        }
+        check(all_ok, "all 13 memory types allocate on both heaps");
+    }
+
+    // Sizes the heap must refuse rather than accept. A zero size, and a size
+    // that wraps to zero when rounded up, both used to hand back a valid pointer
+    // to a zero-byte block.
+    {
+        uint64_t attrs = make_xalloc_attributes(0, 0, XALLOC_MEMTYPE_GRAPHICS_CACHEABLE, 0, 0, 0);
+        check(XMemAlloc(0, attrs) == nullptr, "a zero-byte allocation is refused");
+        check(XMemAlloc((SIZE_T)-1, attrs) == nullptr,
+              "an allocation that would wrap when rounded up is refused");
+    }
+
     // physical pages: 64 KiB units over one lazy section, aliasable
     ULONG_PTR n = 2;
     ULONG_PTR pages[2] = {0, 0};

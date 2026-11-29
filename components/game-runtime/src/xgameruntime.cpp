@@ -59,6 +59,7 @@ struct GdkObject {
     void** vtable;
     const char* name;
     GUID iid;
+    volatile LONG refs;      // static objects: never reaches zero, never freed
     const Method* methods;   // recovered slot table, or null when unknown
     int n_methods;
     bool is_async;           // this family's slots are the XAsync/XTaskQueue set
@@ -78,17 +79,34 @@ static bool guid_eq(const GUID& a, const GUID& b) {
 static const GUID IID_IUNKNOWN_ = {0x00000000, 0x0000, 0x0000,
                                    {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
+static ULONG gdk_addref(GdkObject* self);   // defined below
+
 static HRESULT gdk_qi(GdkObject* self, const GUID* riid, void** out) {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!riid) return E_INVALIDARG;
     if (!guid_eq(self->iid, *riid) && !guid_eq(IID_IUNKNOWN_, *riid)) return E_NOINTERFACE;
     *out = self;
+    gdk_addref(self);   // a successful QueryInterface hands out a reference
     return S_OK;
 }
 
-static ULONG gdk_addref(GdkObject*) { return 1; }
-static ULONG gdk_release(GdkObject*) { return 1; }
+// The family objects are static, so they are never destroyed and the count only
+// has to behave: it moves on AddRef/Release, and never reaches zero, because
+// reporting 0 would tell a caller the object it still holds is gone.
+static ULONG gdk_addref(GdkObject* self) {
+    ULONG n = static_cast<ULONG>(InterlockedIncrement(&self->refs));
+    return n ? n : 1;
+}
+
+static ULONG gdk_release(GdkObject* self) {
+    LONG n = InterlockedDecrement(&self->refs);
+    if (n < 1) {
+        InterlockedExchange(&self->refs, 1);
+        return 1;
+    }
+    return static_cast<ULONG>(n);
+}
 
 // -------------------------------------------------------------------------
 //  Family slot tables
@@ -344,6 +362,7 @@ static void init_families() {
         f.object.vtable = const_cast<void**>(GDK_VTBL);
         f.object.name = f.name;
         f.object.iid = f.iid;
+        f.object.refs = 1;
         f.object.methods = nullptr;
         f.object.n_methods = 0;
         f.object.is_async = false;

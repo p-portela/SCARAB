@@ -409,9 +409,15 @@ public:
 
     void* alloc(size_t size, uint32_t align_code) {
         std::lock_guard<std::mutex> g(lock);
+        // A zero-byte allocation has no heap representation, and rounding a size
+        // near SIZE_MAX wraps to zero -- both used to hand back a valid pointer
+        // to a zero-byte block that the caller then wrote through.
+        if (size == 0 || size > capacity_bytes()) return nullptr;
+        if (align_code >= 63) return nullptr;   // shifting past the type is UB
         ensure_locked();
         if (!base_) return nullptr;
         size_t gran = 1ull << granularity_shift_;
+        if (size > SIZE_MAX - (gran - 1)) return nullptr;   // rounding overflows
         size = (size + gran - 1) & ~(gran - 1);
         uint64_t align = 1ull << align_code;
         if (align < gran) align = gran;
@@ -495,16 +501,27 @@ public:
 
 namespace heap_table {
 
-constexpr uint32_t HEAP_COUNT = 26;  // 13 memory types x (small, large)
+constexpr uint32_t HEAP_TYPES = 13;               // memory types the console defines
+constexpr uint32_t HEAP_COUNT = HEAP_TYPES * 2;   // (small, large) per type
 
 static std::mutex g_table_lock;
 static heap::Heap g_heaps[HEAP_COUNT];
 
 inline uint32_t index_for(uint32_t memory_type, bool large) {
-    return memory_type + (large ? 0x10u : 0u);
+    // The stride is HEAP_TYPES, not 16. Using 16 put the large heaps of types
+    // 10..15 past the end of g_heaps, which is reachable: the memory type comes
+    // from the allocation attributes the title passes in.
+    return memory_type + (large ? HEAP_TYPES : 0u);
 }
 
 static heap::Heap& get(uint32_t memory_type, bool large) {
+    if (memory_type >= HEAP_TYPES) {
+        // Every public entry point range-checks before calling; this is the
+        // backstop so a missed check cannot index outside the table.
+        printf("xmem: memory type %u out of range, using 0\n", memory_type);
+        fflush(stdout);
+        memory_type = 0;
+    }
     std::lock_guard<std::mutex> g(g_table_lock);
     heap::Heap& h = g_heaps[index_for(memory_type, large)];
     if (!h.base_) {
@@ -942,20 +959,20 @@ BOOL WINAPI XMemGetPhysicalMemoryLayout(PXMEM_PHYSICAL_MEMORY_LAYOUT layout) {
 // ---------------------------------------------------------------------------
 
 BOOL WINAPI XMemSetAllocationHysteresis(DWORD mem_type, BOOL large_heap, SIZE_T new_size) {
-    if (mem_type > 0x0f) return FALSE;
+    if (mem_type >= heap_table::HEAP_TYPES) return FALSE;
     heap::Heap& h = heap_table::get(mem_type, (BOOL)large_heap != FALSE);
     h.hysteresis_ = new_size;
     return TRUE;
 }
 
 SIZE_T WINAPI XMemGetAllocationHysteresis(DWORD mem_type, BOOL large_heap) {
-    if (mem_type > 0x0f) return UINT64_MAX;
+    if (mem_type >= heap_table::HEAP_TYPES) return UINT64_MAX;
     heap::Heap& h = heap_table::get(mem_type, (BOOL)large_heap != FALSE);
     return h.hysteresis_;
 }
 
 BOOL WINAPI XMemPreallocateFreeSpace(DWORD mem_type, BOOL large_heap) {
-    if (mem_type > 0x0f) return FALSE;
+    if (mem_type >= heap_table::HEAP_TYPES) return FALSE;
     // console: commit free groups up to the hysteresis allowance. The PC
     // heap commits on demand; there is no explicit preallocation, so report
     // success (nothing to do) rather than pretending to commit.
@@ -963,6 +980,13 @@ BOOL WINAPI XMemPreallocateFreeSpace(DWORD mem_type, BOOL large_heap) {
 }
 
 BOOL WINAPI XMemGetAllocationStatistics(DWORD mem_type, BOOL large_heap, PXMEM_HEAP_STATISTICS statistics) {
+    // The memory type comes from the title, so it is checked here like the
+    // neighbouring entry points check theirs; without this the value is used
+    // directly as an index into the heap table.
+    if (mem_type >= heap_table::HEAP_TYPES) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (!statistics || statistics->dwSize != sizeof(XMEM_HEAP_STATISTICS)) {
         SetLastError(ERROR_BAD_LENGTH);
         return FALSE;
