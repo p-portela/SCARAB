@@ -48,6 +48,20 @@ import struct
 import hashlib
 import argparse
 
+# Deflate expands at most ~1032:1. A record claiming more than this is corrupt,
+# and inflating it would cost gigabytes before anything noticed.
+MAX_INFLATED = 64 << 20
+
+
+def _inflate_limited(data, raw):
+    """Inflate one stream with a hard ceiling, zlib (raw=False) or raw deflate."""
+    d = zlib.decompressobj(-15) if raw else zlib.decompressobj()
+    out = d.decompress(data, MAX_INFLATED + 1)
+    if d.unconsumed_tail:
+        raise ValueError("shader stream expands past %d bytes" % MAX_INFLATED)
+    out += d.flush()
+    return out
+
 NAME_RE = re.compile(rb"[A-Za-z][A-Za-z0-9_]{5,90}_Wrapped")
 S_CODE_END = 0xBF9F0000
 S_ENDPGM = 0xBF810000
@@ -89,7 +103,7 @@ def unwrap(path):
     if i is None:
         raise ValueError("no valid XBCH section")
     ver, csize, _, usize, _ = struct.unpack_from("<5I", b, i + 4)
-    payload = zlib.decompress(b[i + 24:])
+    payload = _inflate_limited(b[i + 24:], raw=False)
     info.update(xbchVersion=ver, xbchCompressed=csize, xbchUncompressed=usize)
     if payload[:4] != b"FSSM":
         raise ValueError("XBCH did not decompress to FSSM: %r" % payload[:4])
@@ -175,8 +189,8 @@ def main():
             # RPF9 shader records store a RAW deflate stream (no zlib header),
             # unlike the XBCH section inside, which IS zlib (78 9c).
             try:
-                d = zlib.decompressobj(-15)
-                payload = d.decompress(memoryview(raw)[e + 18:e + 18 + (1 << 20)])
+                payload = _inflate_limited(
+                    memoryview(raw)[e + 18:e + 18 + (1 << 20)], raw=True)
             except Exception:
                 skipped += 1
                 continue
@@ -244,7 +258,7 @@ def unwrap_blob(b):
     if i is None:
         raise ValueError("no valid XBCH section")
     ver, csize, _, usize, _ = struct.unpack_from("<5I", b, i + 4)
-    payload = zlib.decompress(b[i + 24:])
+    payload = _inflate_limited(b[i + 24:], raw=False)
     if payload[:4] != b"FSSM":
         raise ValueError("XBCH did not decompress to FSSM")
     return payload, {"xbchVersion": ver, "xbchCompressed": csize, "xbchUncompressed": usize}

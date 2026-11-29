@@ -79,11 +79,14 @@ int main(int argc, char** argv) {
                     detail = buf;
 
                     // Identify the mnemonic by re-decoding with the modifier bit
-                    // fields cleared (bits 8..15 of word0).
-                    std::vector<std::uint32_t> patched(words);
-                    patched[w] = word0 & ~((0x7u << 8u) | (0xfu << 11u) | (1u << 15u));
+                    // fields cleared (bits 8..15 of word0). The word is patched in
+                    // place and put back: this runs once per rejected instruction,
+                    // so copying the whole stream here made the sweep quadratic in
+                    // stream length.
+                    const std::uint32_t saved = words[w];
+                    words[w] = word0 & ~((0x7u << 8u) | (0xfu << 11u) | (1u << 15u));
                     try {
-                        const auto clean = DecodeRdnaInstruction(static_cast<std::uint32_t>(w * 4u), patched,
+                        const auto clean = DecodeRdnaInstruction(static_cast<std::uint32_t>(w * 4u), words,
                                                                  static_cast<std::uint32_t>(w));
                         std::string text = RdnaInstructionToString(clean);
                         const auto newline = text.find('\n');
@@ -92,6 +95,7 @@ int main(int argc, char** argv) {
                     } catch (const std::exception& inner) {
                         detail += std::string(" | unmasked also failed: ") + inner.what();
                     }
+                    words[w] = saved;
                     vop3Field[detail] += 1;
                 } else {
                     char buf[64];

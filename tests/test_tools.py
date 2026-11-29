@@ -15,6 +15,7 @@ import os
 import re
 import struct
 import sys
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
@@ -621,6 +622,62 @@ def test_decode_coverage_selftest():
 
 
 # ------------------------------------------------------------------- runner --
+def _dxbc_container(chunks):
+    """Build a minimal DXBC container from [(fourcc, payload)]."""
+    n = len(chunks)
+    header = b"DXBC" + b"\0" * 24 + struct.pack("<I", n)
+    off = 32 + 4 * n
+    offs, body = [], b""
+    for fourcc, payload in chunks:
+        offs.append(off + len(body))
+        body += fourcc + struct.pack("<I", len(payload)) + payload
+    return header + struct.pack("<%dI" % n, *offs) + body
+
+
+def _xbch_payload(fssm, declare=None, version=3):
+    """A DXIL-chunk body carrying one zlib-compressed FSSM payload."""
+    z = zlib.compress(fssm)
+    usize = len(fssm) if declare is None else declare
+    return b"XBCH" + struct.pack("<5I", version, len(z), 0, usize, 0) + z
+
+
+def test_fssm_lib_refuses_malformed_containers():
+    """The Python container parsers read every shader in the corpus, and the C++
+    parser is already tested against malformed input. These are the cases that
+    used to raise something unhelpful or nothing at all."""
+    import fssm_lib
+
+    fssm = b"FSSM" + struct.pack("<I", 0x101) + b"\0" * 60
+    good = _dxbc_container([(b"DXIL", _xbch_payload(fssm))])
+
+    # positive control: the shape we accept must still parse
+    assert fssm_lib.fssm_from_dxbc(good) == fssm
+
+    def refuses(blob, why):
+        try:
+            fssm_lib.fssm_from_dxbc(blob)
+        except ValueError:
+            return
+        raise AssertionError("accepted a blob that should be refused: " + why)
+
+    refuses(b"DXBC", "truncated header")
+    refuses(b"NOPE" + good[4:], "wrong magic")
+    refuses(good[:28] + struct.pack("<I", 0) + good[32:], "zero chunk count")
+    refuses(good[:28] + struct.pack("<I", 1 << 20) + good[32:], "chunk count larger than the file")
+    refuses(_dxbc_container([(b"DXIL", b"")])[:-4], "chunk payload past the end")
+    refuses(_dxbc_container([(b"DXIL", _xbch_payload(fssm)),
+                             (b"DXIL", _xbch_payload(fssm))]), "duplicate chunk tag")
+    refuses(_dxbc_container([(b"HASH", b"xxxx")]), "no DXIL chunk")
+    refuses(_dxbc_container([(b"DXIL", b"HASH" + b"\0" * 32)]), "no XBCH section")
+    # a stream that inflates past what it declares is cut off, not trusted
+    refuses(_dxbc_container([(b"DXIL", _xbch_payload(fssm, declare=16))]),
+            "inflates past the declared size")
+    # and a payload that is not FSSM must be named, not asserted (assert is
+    # stripped under python -O)
+    refuses(_dxbc_container([(b"DXIL", _xbch_payload(b"NOPE" + b"\0" * 60))]),
+            "decompresses to something that is not FSSM")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
