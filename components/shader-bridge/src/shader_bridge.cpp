@@ -244,34 +244,50 @@ extern "C" const char* scarab_shader_chain_status(void) {
 // Verified against every FSSM payload in hand and against docs/fssm-analysis.md;
 // tools/fssm_bindings.py is the same extraction in Python.
 
-// Locate the length-prefixed shader name in the tail. 0 on success.
-static int find_shader_name(const std::uint8_t* p, std::size_t fssm_size,
-                            char* out, std::size_t out_capacity) {
-    if (!p || !out || out_capacity == 0 || fssm_size < 0xF8) return 1;
-    if (rd_u32(p) != kFssmMagic) return 1;
+// The tail after the code region, with the trailing s_code_end padding stripped.
+// `marker` is the byte offset of the name record's 0xFFFFFFFF marker within
+// `body`, which is therefore also the binding region's byte length.
+struct Tail {
+    const std::uint8_t* body;
+    std::size_t body_len;
+    std::size_t marker;
+};
+
+// Resolve the tail and the name marker. false when the payload is not a
+// recognizable FSSM with a name record. Shared by the manifest and the stage map
+// so the two can never disagree about the boundaries.
+static bool find_tail(const std::uint8_t* p, std::size_t fssm_size, Tail& t) {
+    if (!p || fssm_size < 0xF8 || rd_u32(p) != kFssmMagic) return false;
     const std::uint64_t code_off = rd_u64(p + 0xC0);
     const std::uint64_t code_end = resolve_code_end(p, fssm_size, code_off, rd_u64(p + 0xC8));
-    if (code_end > fssm_size || code_end < code_off + kCodeSubHeaderBytes) return 2;
+    if (code_end > fssm_size || code_end < code_off + kCodeSubHeaderBytes) return false;
 
     const std::uint8_t* tail = p + code_end;
     const std::size_t tail_len = (std::size_t)(fssm_size - code_end);
     std::size_t pad = 0;
     while (pad * 4 + 4 <= tail_len && rd_u32(tail + pad * 4) == kCodeEnd) ++pad;
-    const std::uint8_t* body = tail + pad * 4;
-    const std::size_t body_len = tail_len - pad * 4;
 
-    std::size_t marker = (std::size_t)-1;
-    for (std::size_t i = 0; i + 4 <= body_len; i += 4) {
-        if (rd_u32(body + i) == 0xFFFFFFFFu) { marker = i; break; }
+    t.body = tail + pad * 4;
+    t.body_len = tail_len - pad * 4;
+    t.marker = (std::size_t)-1;
+    for (std::size_t i = 0; i + 4 <= t.body_len; i += 4) {
+        if (rd_u32(t.body + i) == 0xFFFFFFFFu) { t.marker = i; break; }
     }
-    if (marker == (std::size_t)-1 || marker + 12 > body_len) return 3;
-    const std::uint16_t name_len = (std::uint16_t)(body[marker + 10] |
-                                                   ((std::uint16_t)body[marker + 11] << 8));
-    if (marker + 12 + name_len > body_len) return 4;
+    return t.marker != (std::size_t)-1 && t.marker + 12 <= t.body_len;
+}
+
+// The length-prefixed shader name from the tail. nullptr on failure.
+static const char* tail_name(const std::uint8_t* p, std::size_t fssm_size,
+                             char* out, std::size_t out_capacity) {
+    Tail t;
+    if (!out || out_capacity == 0 || !find_tail(p, fssm_size, t)) return nullptr;
+    const std::uint16_t name_len = (std::uint16_t)(t.body[t.marker + 10] |
+                                                   ((std::uint16_t)t.body[t.marker + 11] << 8));
+    if (t.marker + 12 + name_len > t.body_len) return nullptr;
     const std::size_t copy = name_len < out_capacity - 1 ? name_len : out_capacity - 1;
-    std::memcpy(out, body + marker + 12, copy);
+    std::memcpy(out, t.body + t.marker + 12, copy);
     out[copy] = '\0';
-    return 0;
+    return out;
 }
 
 extern "C" int scarab_shader_binding_manifest(const void* fssm, std::size_t fssm_size,
@@ -280,30 +296,17 @@ extern "C" int scarab_shader_binding_manifest(const void* fssm, std::size_t fssm
     if (!out || out_capacity < 16) return 1;
     const std::uint8_t* p = (const std::uint8_t*)fssm;
     char name[128] = {0};
-    const int nr = find_shader_name(p, fssm_size, name, sizeof(name));
-    if (nr != 0) return nr;
+    Tail t;
+    if (!tail_name(p, fssm_size, name, sizeof(name)) || !find_tail(p, fssm_size, t)) return 2;
 
     const std::uint64_t code_off = rd_u64(p + 0xC0);
-    const std::uint64_t code_end = rd_u64(p + 0xE8);
-    // The binding byte length is the distance from the end of the trailing pad to
-    // the name marker; recompute it here rather than return it from the helper.
-    std::size_t pad = 0;
-    {
-        const std::uint8_t* tail = p + code_end;
-        const std::size_t tail_len = (std::size_t)(fssm_size - code_end);
-        while (pad * 4 + 4 <= tail_len && rd_u32(tail + pad * 4) == kCodeEnd) ++pad;
-        const std::uint8_t* body = tail + pad * 4;
-        std::size_t marker = (std::size_t)-1;
-        for (std::size_t i = 0; i + 4 <= tail_len - pad * 4; i += 4) {
-            if (rd_u32(body + i) == 0xFFFFFFFFu) { marker = i; break; }
-        }
-        if (marker == (std::size_t)-1) return 5;
-        std::snprintf(out, out_capacity,
-                      "version=0x%x stage=%s code_words=%zu binding_bytes=%zu name=%s",
-                      rd_u32(p + 4), scarab_shader_stage_name(scarab_shader_stage_of(fssm, fssm_size)),
-                      (std::size_t)((code_end - (code_off + kCodeSubHeaderBytes)) / 4),
-                      marker, name);
-    }
+    const std::uint64_t code_end = resolve_code_end(p, fssm_size, code_off, rd_u64(p + 0xC8));
+    std::snprintf(out, out_capacity,
+                  "version=0x%x stage=%s code_words=%zu binding_bytes=%zu name=%s",
+                  rd_u32(p + 4),
+                  scarab_shader_stage_name(scarab_shader_stage_of(fssm, fssm_size)),
+                  (std::size_t)((code_end - (code_off + kCodeSubHeaderBytes)) / 4),
+                  t.marker, name);
     return 0;
 }
 
@@ -324,7 +327,7 @@ extern "C" const char* scarab_shader_stage_name(XtlShaderStage stage) {
 
 extern "C" XtlShaderStage scarab_shader_stage_of(const void* fssm, std::size_t fssm_size) {
     char name[128] = {0};
-    if (find_shader_name((const std::uint8_t*)fssm, fssm_size, name, sizeof(name)) != 0)
+    if (!tail_name((const std::uint8_t*)fssm, fssm_size, name, sizeof(name)))
         return SCARAB_SHADER_STAGE_UNKNOWN;
 
     // The stage is the name's first '_'-delimited token. Mapping per the corpus

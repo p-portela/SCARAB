@@ -211,10 +211,25 @@ static bool shader_seam_selftest() {
     const char* status = scarab_shader_chain_status();
     ok = ok && status && strstr(status, "gfx1013") != nullptr;
 
+    // code_end unset (the 0xDEADBEEFDEADBEEF sentinel, as on the 17 corpus
+    // payloads) must be derived from code_off + code_size, not refused
+    unsigned char dead[sizeof(fssm)];
+    memcpy(dead, fssm, sizeof(fssm));
+    put_u64(dead, 0xe8, 0xDEADBEEFDEADBEEFull);
+    const void* dspan = nullptr;
+    size_t dsize = 0;
+    XtlShaderTranslateStats dst{};
+    int dr = scarab_shader_unwrap(dead, sizeof(dead), &dspan, &dsize, &dst);
+    char dman[256] = {0};
+    int dmr = scarab_shader_binding_manifest(dead, sizeof(dead), dman, sizeof(dman));
+    ok = ok && dr == 0 && dsize == span_size && dst.instruction_count == 2 &&
+         dmr == 0 && strstr(dman, "PS_SeamTest_abcdef00_Wrapped") != nullptr;
+
     printf("%s shader seam self-test (unwrap + manifest done, translate refused)\n",
            ok ? "ok  " : "FAIL");
-    if (!ok) printf("      unwrap r=%d size=%zu instr=%u manifest r=%d: %s tr=%d\n",
-                    r, span_size, st.instruction_count, mr, man, tr);
+    if (!ok) printf("      unwrap r=%d size=%zu instr=%u manifest r=%d: %s tr=%d "
+                    "dead r=%d size=%zu man r=%d\n",
+                    r, span_size, st.instruction_count, mr, man, tr, dr, dsize, dmr);
     return ok;
 }
 
