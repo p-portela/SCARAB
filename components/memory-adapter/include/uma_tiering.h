@@ -39,6 +39,13 @@ enum {
     XTL_GRADE_REFUSED  = 2   // no PC equivalent; mapped to a safe fallback
 };
 
+// How many individual refusal lines a per-reference or per-allocation path may
+// emit before it switches to a per-frame summary. The counters stay exact; only
+// the log volume is bounded. A stress probe drove 200k hostile allocations
+// through these paths and produced 22 MB of stdout, which is its own defect in a
+// shim that ships inside the title's process.
+#define XTL_REFUSAL_LOG_LIMIT 16
+
 // --- the two bands ----------------------------------------------------------
 // Values are ours; the console's own band carriers are the flag bits in xmem.h.
 enum { XTL_BAND_STANDARD = 0, XTL_BAND_OPTIMAL = 1 };

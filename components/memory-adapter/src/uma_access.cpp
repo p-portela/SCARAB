@@ -36,6 +36,21 @@ static void frame_log(const char* action, uint32_t grade, uint64_t id,
     fflush(stdout);
 }
 
+// A refused reference is counted in full but logged at most XTL_REFUSAL_LOG_LIMIT
+// times a frame, with one summary line at frame end. The stress probe showed the
+// unbounded version emitting a line per reference -- 22 MB of stdout from one
+// hostile run -- which is its own defect.
+static int frame_refusal(XtlFrameAccess* fa, const char* action, uint64_t id,
+                         uint64_t bytes, const char* reason) {
+    fa->unrouted++;
+    if (fa->unrouted <= XTL_REFUSAL_LOG_LIMIT) {
+        frame_log(action, XTL_GRADE_REFUSED, id, bytes, reason);
+    } else {
+        fa->refusals_suppressed++;
+    }
+    return -1;
+}
+
 void scarab_frame_access_init(XtlFrameAccess* fa, XtlResidencyManager* rm) {
     if (!fa) return;
     memset(fa, 0, sizeof(*fa));
@@ -78,18 +93,30 @@ int scarab_frame_reference(XtlFrameAccess* fa, uint64_t id, uint64_t offset,
     XtlResidencyEntry re;
     const int known = fa->rm ? (scarab_residency_lookup(fa->rm, id, &re) == 0) : 0;
     if (fa->rm && !known) {
-        fa->unrouted++;
-        frame_log("RefuseUnknownId", XTL_GRADE_REFUSED, id, bytes,
-                  "no such residency id");
-        return -1;
+        return frame_refusal(fa, "RefuseUnknownId", id, bytes,
+                             "no such residency id");
+    }
+
+    // The referenced range has to be a range at all, and has to be inside the
+    // resource we registered. A stress probe found the alternative: offset 1 with
+    // UINT64_MAX bytes wrapped to write_hi == 0, which the dirty-range sentinel
+    // read as "never written", so a written resource was reported clean. And
+    // offset UINT64_MAX + 1 byte produced a flush span that wrapped the address
+    // space. Absurd inputs, but booking nonsense as success is the one thing the
+    // house rule forbids -- these are refused by name instead.
+    if (offset + bytes < offset) {
+        return frame_refusal(fa, "RefuseRangeWraps", id, bytes,
+                             "the referenced range wraps the 64-bit address space");
+    }
+    if (fa->rm && (offset > re.size || bytes > re.size - offset)) {
+        return frame_refusal(fa, "RefuseEscapesResource", id, bytes,
+                             "the referenced range escapes the registered allocation");
     }
 
     XtlFrameAccessEntry* e = entry_for(fa, id, 1);
     if (!e) {
-        fa->unrouted++;
-        frame_log("RefuseFrameFull", XTL_GRADE_REFUSED, id, bytes,
-                  "the frame's reference table is full");
-        return -1;
+        return frame_refusal(fa, "RefuseFrameFull", id, bytes,
+                             "the frame's reference table is full");
     }
 
     // A tracked binding/barrier is the console ABI's own information (real). A
@@ -183,6 +210,13 @@ int scarab_frame_end(XtlFrameAccess* fa) {
 
     scarab_frame_over_budget(fa);
 
+    // One summary line for the refusals whose individual lines were suppressed,
+    // so the log stays bounded while the count stays exact.
+    if (fa->refusals_suppressed) {
+        frame_log("RefusalsSuppressed", XTL_GRADE_REFUSED, 0,
+                  fa->refusals_suppressed, "further refused references this frame");
+    }
+
     // Item 1: one promotion pass per presented frame, exactly where the design
     // doc says it belongs.
     int decisions = fa->rm ? scarab_residency_end_frame(fa->rm) : 0;
@@ -199,6 +233,7 @@ int scarab_frame_end(XtlFrameAccess* fa) {
     fa->bytes_crossed = 0;
     fa->routed = 0;
     fa->unrouted = 0;
+    fa->refusals_suppressed = 0;
     fa->over_budget_frames = 0;
     memset(fa->entries, 0, sizeof(fa->entries));
     return decisions;

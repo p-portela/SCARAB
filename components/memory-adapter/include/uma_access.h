@@ -98,6 +98,7 @@ typedef struct XtlFrameAccess {
     uint32_t signal;              // XTL_SIGNAL_*, best source reached this run
     uint64_t routed;              // references resolved to a residency id
     uint64_t unrouted;            // references for ids the manager does not know
+    uint64_t refusals_suppressed; // refused references whose log line was suppressed
     uint64_t frames;
     uint64_t bytes_crossed;       // this frame
     uint64_t bytes_crossed_total;
@@ -124,7 +125,11 @@ void scarab_frame_access_attach_ring(XtlFrameAccess* fa, XtlUploadRing* ring);
 
 // One GPU (or CPU-lock) reference: [offset, offset+bytes) of residency id `id`,
 // writing when `is_write` is non-zero. Returns 0 on success, -1 when the frame
-// table is full, the entry is unknown to the residency manager, or `bytes` is 0.
+// table is full, the entry is unknown to the residency manager, `bytes` is 0, the
+// range wraps the address space, or the range escapes the registered allocation
+// (a reference outside its own resource is a wiring error, not a statistic).
+// Individual refusal lines are capped per frame (XTL_REFUSAL_LOG_LIMIT) and
+// summarised by scarab_frame_end(); the counters are always exact.
 int scarab_frame_reference(XtlFrameAccess* fa, uint64_t id, uint64_t offset,
                            uint64_t bytes, int is_write);
 

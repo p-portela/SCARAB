@@ -26,6 +26,20 @@ static void ring_log(const char* action, uint32_t grade, uint32_t slot,
     fflush(stdout);
 }
 
+// A refusal that the ring cannot serve is a `LockCopyFallback`: the caller copies
+// per lock instead. The counter is always exact; the *log* is bounded, because a
+// stress probe of 200k hostile allocations produced 22 MB of stdout from this one
+// path, and an unbounded per-allocation log is its own defect in a shipping shim.
+static void ring_refusal(XtlUploadRing* r, const char* reason, uint64_t bytes) {
+    r->refusals++;
+    r->copy_fallbacks++;
+    if (r->copy_fallbacks <= XTL_REFUSAL_LOG_LIMIT) {
+        ring_log("LockCopyFallback", XTL_GRADE_REFUSED, 0, bytes, reason);
+    } else {
+        r->copy_fallbacks_suppressed++;
+    }
+}
+
 void scarab_ring_init(XtlUploadRing* r, const XtlRingDevice* device,
                       uint64_t capacity, uint32_t slots) {
     if (!r) return;
@@ -79,15 +93,23 @@ int scarab_ring_alloc(XtlUploadRing* r, uint64_t bytes, uint64_t align,
     if (r->slot_bytes == 0 || bytes > r->slot_bytes) {
         // A hint we cannot honour: one allocation larger than a slot is copied
         // per lock instead of aliasing the ring. Logged, not silently degraded.
-        r->refusals++;
-        r->copy_fallbacks++;
-        ring_log("LockCopyFallback", XTL_GRADE_REFUSED, 0, bytes, "RingTooLarge");
+        ring_refusal(r, "RingTooLarge", bytes);
         return -1;
     }
     if (!r->cpu && !r->recorded) {
-        r->refusals++;
-        r->copy_fallbacks++;
-        ring_log("LockCopyFallback", XTL_GRADE_REFUSED, 0, bytes, "NoRing");
+        ring_refusal(r, "NoRing", bytes);
+        return -1;
+    }
+
+    // An alignment the ring cannot honour is refused by name. Relaxing it
+    // silently is how a stress probe found this handing out offset 528 KiB of a
+    // 256 KiB ring -- a CPU pointer past the end of the mapping, which a caller
+    // would then have written through. Only a power of two no larger than a slot
+    // can be served: every larger or non-power-of-two alignment would push the
+    // slice out of its slot.
+    if (align == 0) align = 64;
+    if ((align & (align - 1)) != 0 || align > r->slot_bytes) {
+        ring_refusal(r, "RingAlignUnfit", bytes);
         return -1;
     }
 
@@ -102,17 +124,26 @@ int scarab_ring_alloc(XtlUploadRing* r, uint64_t bytes, uint64_t align,
         // Every slot is still awaiting its fence. This is the fence ordering the
         // plan asks the gate to prove: no slot is handed out twice before the
         // GPU is done with it.
-        r->refusals++;
-        r->copy_fallbacks++;
-        ring_log("LockCopyFallback", XTL_GRADE_REFUSED, 0, bytes, "RingSlotBusy");
+        ring_refusal(r, "RingSlotBusy", bytes);
         return -1;
     }
 
-    if (align == 0) align = 64;
-    uint64_t off = (uint64_t)chosen * r->slot_bytes;
-    off = (off + align - 1) & ~(align - 1);
-    uint64_t room = ((uint64_t)(chosen + 1) * r->slot_bytes) - off;
+    const uint64_t slot_start = (uint64_t)chosen * r->slot_bytes;
+    const uint64_t slot_end = slot_start + r->slot_bytes;
+    // align <= slot_bytes, so the rounded start is always inside its own slot
+    // (<= slot_start + align - 1 < slot_end). The bound is still checked rather
+    // than argued: this is the arithmetic the probe broke.
+    uint64_t off = (slot_start + align - 1) & ~(align - 1);
+    if (off < slot_start || off >= slot_end) {
+        ring_refusal(r, "RingAlignUnfit", bytes);
+        return -1;
+    }
+    uint64_t room = slot_end - off;
     if (bytes > room) bytes = room;   // a slot's tail is used, never overrun
+    if (bytes == 0 || off + bytes > r->capacity) {
+        ring_refusal(r, "RingAlignUnfit", bytes);
+        return -1;
+    }
 
     const int held_contents = r->slot[chosen].bytes != 0;
 
@@ -171,5 +202,12 @@ uint64_t scarab_ring_frame_upload(XtlUploadRing* r) {
     if (!r) return 0;
     uint64_t bytes = r->bytes_uploaded;
     r->bytes_uploaded = 0;
+    // One summary per frame for the refusals whose individual lines were
+    // suppressed, so the volume is bounded without hiding the count.
+    if (r->copy_fallbacks_suppressed) {
+        ring_log("LockCopyFallbackSuppressed", XTL_GRADE_REFUSED, 0,
+                 r->copy_fallbacks_suppressed, "further refusals this frame");
+        r->copy_fallbacks_suppressed = 0;
+    }
     return bytes;
 }

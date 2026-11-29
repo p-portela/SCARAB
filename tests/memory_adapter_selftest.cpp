@@ -807,6 +807,41 @@ int main() {
               "item 3: a resource nothing wrote has no transition to pay for");
         check(scarab_frame_flush_plan(&fd, 4242, &dp) == -1 && dp.grade == XTL_GRADE_REFUSED,
               "item 3: an id with no recorded reference is refused by name");
+
+        // Ranges that are not ranges. A stress probe found these booking
+        // nonsense as success: offset 1 + UINT64_MAX bytes wrapped to the
+        // "never written" sentinel and reported a written resource as clean.
+        XtlFrameAccess fw;
+        scarab_frame_access_init(&fw, &rd);
+        check(scarab_frame_reference(&fw, i1, 1, UINT64_MAX, 1) == -1 &&
+              fw.unrouted == 1 && fw.count == 0 &&
+              scarab_frame_flush_plan(&fw, i1, &dp) == -1,
+              "item 3: a write whose range wraps the address space is refused, not booked clean");
+        check(scarab_frame_reference(&fw, i1, UINT64_MAX - 5, 10, 1) == -1 &&
+              fw.unrouted == 2,
+              "item 3: a write straddling the top of the address space is refused");
+        // a1 is 1 GiB: a reference past its end is a wiring error, not a stat
+        check(scarab_frame_reference(&fw, i1, 0, 2ull * kGiB, 0) == -1 &&
+              fw.unrouted == 3 && fw.count == 0,
+              "item 3: a reference escaping the registered allocation is refused");
+        check(scarab_frame_reference(&fw, i1, 0x3FFFF000, 0x1000, 0) == 0,
+              "item 3: a reference at the resource's last page is still accepted");
+    }
+
+    // --- bounded refusals: a hostile volume must not flood the log ----------
+    {
+        XtlResidencyManager rv;
+        scarab_residency_init(&rv, nullptr);
+        scarab_residency_set_budget(&rv, 64 * kGiB, 64 * kGiB);
+        XtlFrameAccess fz;
+        scarab_frame_access_init(&fz, &rv);
+        for (int i = 0; i < 100; i++) scarab_frame_reference(&fz, 888888, 0, 4096, 0);
+        check(fz.unrouted == 100 &&
+              fz.refusals_suppressed == 100 - XTL_REFUSAL_LOG_LIMIT,
+              "refusals are counted in full but logged at most XTL_REFUSAL_LOG_LIMIT times");
+        scarab_frame_end(&fz);
+        check(fz.refusals_suppressed == 0 && fz.frames == 1,
+              "the suppressed-refusal count is summarised and cleared per frame");
     }
 
     // --- item 4: bytes crossed per frame, and the budget assertion ----------
@@ -924,6 +959,32 @@ int main() {
         uint64_t fence_now = 0;
         check(mock_ring_fence_value(&md, &fence_now) == 0 && fence_now == 4,
               "item 2: the host asks the device for the completed fence value");
+
+        // An alignment the ring cannot serve must be refused, never rounded into
+        // a pointer past the mapping. A stress probe found the old arithmetic
+        // handing out offset 528 KiB of a 256 KiB ring for a 1 MiB alignment,
+        // with a CPU pointer a caller would have written through.
+        XtlUploadRing ra;
+        scarab_ring_init(&ra, &rv, 4 * 64 * 1024, 4);
+        XtlRingSlice sa;
+        uint64_t al_fallbacks = ra.copy_fallbacks;
+        check(scarab_ring_alloc(&ra, 4096, 1ull << 20, &sa) == -1 &&
+              ra.copy_fallbacks == al_fallbacks + 1 && sa.cpu == nullptr,
+              "item 2: an alignment larger than a slot is refused by name");
+        check(scarab_ring_alloc(&ra, 4096, 48, &sa) == -1 &&
+              ra.copy_fallbacks == al_fallbacks + 2,
+              "item 2: a non-power-of-two alignment is refused by name");
+        bool inside = true, aligned_ok = true;
+        for (uint64_t align = 64; align <= ra.slot_bytes; align <<= 1) {
+            scarab_ring_advance(&ra, UINT64_MAX);
+            XtlRingSlice s;
+            if (scarab_ring_alloc(&ra, 4096, align, &s) != 0) { aligned_ok = false; continue; }
+            if (s.offset + s.size > ra.capacity ||
+                (s.cpu && (uint8_t*)s.cpu + s.size > (uint8_t*)ra.cpu + ra.capacity))
+                inside = false;
+        }
+        check(aligned_ok, "item 2: every alignment up to one slot is served");
+        check(inside, "item 2: no slice ever leaves the ring's mapping");
 
         // No device at all: the ring records its shape and refuses to pretend.
         XtlUploadRing headless;

@@ -87,6 +87,7 @@ typedef struct XtlUploadRing {
     uint64_t      allocs;
     uint64_t      reuses;          // slices handed out over an existing slot
     uint64_t      copy_fallbacks;  // locks the ring could not serve: a copy happens
+    uint64_t      copy_fallbacks_suppressed;  // refusals whose log line was suppressed
     uint64_t      bytes_uploaded;  // this frame (item 4's upload choke point)
     uint64_t      uploaded_total;
     uint64_t      refusals;
@@ -100,9 +101,13 @@ void scarab_ring_init(XtlUploadRing* r, const XtlRingDevice* device,
 
 // Hand out an aligned slice of `bytes`. Returns 0 with `out` filled, or -1 on
 // refusal (named in the log): RingTooLarge when one allocation cannot fit a
-// slot, RingSlotBusy when every slot is still awaiting its fence, NoRing when
-// there is no capacity. Every refusal is a `LockCopyFallback` line -- the caller
-// copies, and the divergence is recorded rather than hidden.
+// slot, RingAlignUnfit when the alignment cannot be served inside a slot,
+// RingSlotBusy when every slot is still awaiting its fence, NoRing when there is
+// no capacity. Every refusal is a `LockCopyFallback` line -- the caller copies,
+// and the divergence is recorded rather than hidden. No slice is ever returned
+// outside the ring's mapping. Individual refusal lines are capped per frame
+// (XTL_REFUSAL_LOG_LIMIT) and summarised by scarab_ring_frame_upload(); the
+// counters are always exact.
 int scarab_ring_alloc(XtlUploadRing* r, uint64_t bytes, uint64_t align,
                       XtlRingSlice* out);
 
