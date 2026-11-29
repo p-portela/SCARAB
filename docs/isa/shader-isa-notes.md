@@ -145,7 +145,7 @@ That residue is separate from the boundary question and is not ours to fix.
 
 The measurement was re-run on a fair corpus sample (every 125th of the 25,321
 streams, 203 shaders, all stages): `tools/xbsc_corpus_compare.py` reports
-**count_match 13/203 (6.4%)**, **s_endpgm-index match 8/203 (3.9%)**. So the
+**count_match 14/203 (6.9%)**, **s_endpgm-index match 10/203 (4.9%)**. So the
 walker still disagrees with the vendor on ~94% of streams — the length model is
 **not** fitted yet, and section 4's "97.2% differ" is confirmed as the right
 order of magnitude rather than a stale figure.
@@ -173,4 +173,26 @@ Reproduce: `tools/xbsc_corpus_compare.py <vendor-capture>` (headline rates +
 buckets) and `tools/xbsc_boundaries.py <stream.rdna2>` (the vendor's exact
 boundary set for one stream by prefix probing, with each extra boundary's cause
 grouped by the words it sits on — the tool with which the next rule is fitted).
+
+### 6. Fit in progress — the first-divergence loop
+
+`tools/boundary_first_diff.py <streams...>` finds the *first* word where the two
+boundary sets differ and prints the surrounding words with our length and family.
+Fitting at the first divergence is the method: a later symptom is usually a
+cascade from one earlier wrong length (section 5), so per-boundary cause counts
+mislead.
+
+Cause found and fixed this round: **a VOP3 literal may only come from a field the
+opcode really uses as a source.** `vop3_has_literal` checked all three 9-bit
+fields, but on a VOP1-derived opcode (`0x180..0x1FF`) there is one source — the
+field we called `src2` is not an operand. A `0xFF` there invented a literal dword
+and split the instruction (measured on `PS_AlphaTransmission_*`,
+`CS_BuildProjDecalTrailVertexBuffer*`). The count now comes from
+`rdna2_classify.vop3_source_count`, shared with the VOP3 decoder so the two
+cannot drift: `0x000..0x0FF` two, `0x100..0x13F` two, `0x140..0x17F` three
+(ternary), `0x180..0x1FF` one, `0x200+` three.
+
+Effect: count_match 13→14/203, endpgm-index match 8→10/203. Small because each
+fix removes one cause; the loop continues from the next first-divergence.
+
 

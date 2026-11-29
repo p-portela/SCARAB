@@ -44,17 +44,9 @@ LITERAL_SENTINEL = 0xFF
 
 
 def _src_count(opcode, is_vop3p):
-    """Sources the encoding carries. gfx10 offsets the opcode space: 0x000..0x0FF
-    are VOP3-native, 0x100..0x13F VOP2-in-VOP3, 0x180..0x1FF VOP1-in-VOP3."""
-    if is_vop3p:
-        return 3
-    if opcode < 0x100:
-        return 2          # VOP3-native (mostly binary)
-    if opcode < 0x140:
-        return 2          # VOP2-in-VOP3
-    if opcode < 0x180:
-        return 2          # VOPC-in-VOP3
-    return 1              # VOP1-in-VOP3
+    """Sources the encoding carries. VOP3P has its own packed layout; plain VOP3
+    uses the shared rule in rdna2_classify so the literal check cannot drift."""
+    return 3 if is_vop3p else rc.vop3_source_count(opcode)
 
 
 def decode_src(code):

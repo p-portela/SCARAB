@@ -18,6 +18,8 @@ _SW26 = {
 }
 # families that occupy two dwords in their base form
 TWO_WORD = {"VOP3", "VOP3P", "SMEM", "MUBUF", "MTBUF", "FLAT", "DS", "EXP"}
+VOP3_TOP = 0x35
+VOP3P_TOP = 0x33
 
 
 def family(word):
@@ -89,17 +91,45 @@ def src0_of(fam, word):
     return None
 
 
+def vop3_source_count(opcode):
+    """How many 9-bit source fields a VOP3 encoding actually carries.
+
+    gfx10 offsets the opcode space, so the operand count depends on it:
+    0x000..0x0FF VOP3-native binary, 0x100..0x13F VOP2-in-VOP3, 0x140..0x17F
+    VOP3-native ternary (mad/div_scale), 0x180..0x1FF VOP1-in-VOP3, 0x200+ the
+    remaining native forms. Reading a field that is not a source invents a
+    literal: on a VOP1-derived opcode the field we would call src2 is not an
+    operand, and treating it as the 0xFF sentinel appends a dword the vendor does
+    not (measured, tools/boundary_first_diff.py).
+    """
+    if opcode < 0x100:
+        return 2
+    if opcode < 0x140:
+        return 2
+    if opcode < 0x180:
+        return 3
+    if opcode < 0x200:
+        return 1
+    return 3
+
+
 def vop3_has_literal(words, i):
-    """VOP3/VOP3P carry a third dword when any 9-bit source field is the literal
-    sentinel 0xFF (source0/1/2 at word1 bits 0, 9, 18). This is the rule the
-    vendor applies (RdnaVectorOpDecoder + ReadRdnaLiteralOperands): the operand
-    becomes a LiteralConstant and one dword is appended. Missing it splits a
-    3-dword VOP3 into a 2-dword VOP3 plus a bogus instruction at the literal --
-    the dominant remaining boundary drift (tools/xbsc_boundaries.py)."""
+    """VOP3/VOP3P carry a third dword when one of *its* source fields is the
+    literal sentinel 0xFF (source0/1/2 at word1 bits 0, 9, 18). This is the rule
+    the vendor applies (RdnaVectorOpDecoder + ReadRdnaLiteralOperands): the
+    operand becomes a LiteralConstant and one dword is appended. Missing it
+    splits a 3-dword VOP3 into a 2-dword VOP3 plus a bogus instruction at the
+    literal -- the dominant remaining boundary drift (tools/xbsc_boundaries.py).
+    """
     if i + 1 >= len(words):
         return False
+    w0 = words[i]
     w1 = words[i + 1]
-    return 0xFF in (w1 & 0x1FF, (w1 >> 9) & 0x1FF, (w1 >> 18) & 0x1FF)
+    if (w0 >> 26) == VOP3P_TOP:
+        count = 3
+    else:
+        count = vop3_source_count((w0 >> 16) & 0x3FF)
+    return any(((w1 >> (9 * k)) & 0x1FF) == 0xFF for k in range(count))
 
 
 def instr_length(words, i):
