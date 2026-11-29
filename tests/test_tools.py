@@ -570,6 +570,30 @@ def test_phase1_probe_selftest_and_stage1_done():
     assert any(s == "BLOCKED" for s in states.values()), states
 
 
+# --------------------------------------------------------------- gfx10_vop3 --
+def test_gfx10_vop3_selftest_and_modifier_role():
+    """The VOP3 decoder must decode the modifier fields and must not report them
+    as modifiers where the same bits are a scalar destination."""
+    sys.path.insert(0, os.path.join(ROOT, "components", "shader-bridge"))
+    import gfx10_vop3 as v
+    assert v.selftest() == 0
+    # VOP2-in-VOP3 (0x100..0x13F) -> modifier space
+    assert v.modifier_role(0x101, False) == "modifiers"
+    # VOPC-in-VOP3 and VOP1-in-VOP3 -> the bits are a scalar destination
+    assert v.modifier_role(0x150, False) == "sdst"
+    assert v.modifier_role(0x182, False) == "sdst"
+    # VOP3P always uses its own modifier layout
+    assert v.modifier_role(0x000, True) == "modifiers"
+
+
+# ------------------------------------------------------------ decode_coverage --
+def test_decode_coverage_selftest():
+    """The decode census must count a modifier only in a modifier-field space."""
+    sys.path.insert(0, TOOLS)
+    import decode_coverage
+    assert decode_coverage.selftest() == 0
+
+
 # ------------------------------------------------------------------- runner --
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
