@@ -13,7 +13,8 @@ Stages
   2b boundary model         done when the walk covers every dword and ends on
                             s_endpgm + pad; count agreement against a capture is
                             not a usable gate (docs/isa/shader-isa-notes.md s.7)
-  3  IR -> HLSL             not built: no emitter -- the next piece
+  3  IR -> HLSL             partial: tools/hlsl_emit.py emits the ISG1/OSG1
+                            interface exactly; the body is not modelled yet
   4  HLSL -> DXIL (DXC)     ready: proven by gate G6 (dxc_emit_test)
   5  interface oracle       ready: tools/sigdiff.py compares ISG1/OSG1/SFI0/PSV0
                             against the console container (needs stage 4 output)
@@ -62,9 +63,7 @@ def probe(container, decoder=None):
 
     # -- stage 2: RDNA2 -> IR --------------------------------------------------
     # the code span is needed by both the decoder run and the boundary verdict
-    code = payload[struct.unpack_from("<Q", payload, 0xC0)[0] + 0x10:
-                   struct.unpack_from("<Q", payload, 0xC0)[0] + 0x10 +
-                   (struct.unpack_from("<Q", payload, 0xC8)[0] - 0x10)]
+    code = fssm_bindings.code_bytes(payload)[0]
     if decoder:
         sys.path.insert(0, HERE)
         import decoder_gap
@@ -93,8 +92,9 @@ def probe(container, decoder=None):
                      % (cov, nw, "found" if tail > 0 else "missing")))
 
     # -- stages 3-5 -----------------------------------------------------------
-    rows.append(("3 IR -> HLSL", "NOT BUILT",
-                 "no emitter yet; stage 2 now passes, this is the next piece"))
+    rows.append(("3 IR -> HLSL", "PARTIAL",
+                 "tools/hlsl_emit.py emits the ISG1/OSG1 interface exactly and "
+                 "refuses a body it does not model (operand fields unverified)"))
     rows.append(("4 HLSL -> DXIL", "READY",
                  "gate G6 (dxc_emit_test) compiles HLSL to real DXIL locally"))
     rows.append(("5 interface oracle", "READY",

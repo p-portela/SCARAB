@@ -606,9 +606,42 @@ def test_phase1_probe_selftest_and_stage1_done():
     states = {n: s for n, s, _ in rows}
     assert states["1 FSSM -> RDNA2"] == "DONE", states
     assert states["2b boundary model"] == "DONE", states
-    assert states["3 IR -> HLSL"] == "NOT BUILT", states
+    assert states["3 IR -> HLSL"] == "PARTIAL", states
     # without a decoder stage 2 stays blocked and the loop is not claimed closed
     assert states["2 RDNA2 -> IR"] == "BLOCKED", states
+
+
+# ---------------------------------------------------------------- hlsl_emit --
+def test_hlsl_emit_signature_and_body_gap():
+    """Stage 3 must emit exactly the container's ISG1/OSG1 and must name a body
+    it does not model rather than invent one."""
+    sys.path.insert(0, TOOLS)
+    import hlsl_emit
+    assert hlsl_emit.selftest() == 0
+    cs = _shader_containers()
+    if not cs:
+        print("SKIP (artifacts not linked)")
+        return
+    checked = 0
+    for c in cs:
+        try:
+            isg, osg = hlsl_emit.interface(c)
+        except hlsl_emit.EmitterError:
+            continue
+        text = "\n".join(hlsl_emit.emit_struct("PSInput", isg))
+        assert hlsl_emit.decls(text) == [hlsl_emit._decl_triple(e) for e in isg]
+        assert len(hlsl_emit.decls(text)) == len(isg) >= 1
+        checked += 1
+        if checked >= 8:
+            break
+    assert checked > 0, "no container exposed an ISG1/OSG1"
+    # the body is a declared gap: it must refuse and name the instruction
+    try:
+        hlsl_emit.emit_body(hlsl_emit.code_words(cs[0]))
+    except hlsl_emit.EmitterError as ex:
+        assert "body not modelled" in str(ex), ex
+    else:
+        raise AssertionError("an unmodelled body must raise EmitterError")
 
 
 # --------------------------------------------------------------- gfx10_vop3 --

@@ -53,29 +53,35 @@ class FormatError(ValueError):
     pass
 
 
-def parse(payload):
-    """FSSM bytes -> the verified structural fields. Raises FormatError."""
-    if payload[:4] != b"FSSM":
-        raise FormatError("not an FSSM payload: %r" % payload[:4])
-    version = struct.unpack_from("<I", payload, 4)[0]
+def code_bytes(payload):
+    """The RDNA2 code span of an FSSM payload: (code, code_off, code_end).
+
+    The span runs from code_off + 0x10 (past the sub-header) to code_end. The
+    code_end field is unset (0xDEADBEEFDEADBEEF) on a minority of payloads, where
+    the real end is code_off + code_size -- the invariant docs/fssm-analysis.md
+    records as holding in 99.9% of the corpus, so derive it rather than refuse.
+    """
     code_off = struct.unpack_from("<Q", payload, 0xC0)[0]
     code_size = struct.unpack_from("<Q", payload, 0xC8)[0]
     code_end = struct.unpack_from("<Q", payload, 0xE8)[0]
-    # code_end is 0xDEADBEEFDEADBEEF on a minority of payloads (the 15 shaders
-    # sharing the a250f417 hash, plus two others): the field is simply unset, and
-    # the real end is code_off + code_size -- the invariant docs/fssm-analysis.md
-    # records as holding in 99.9% of the corpus. Derive it rather than refuse.
     if code_end == DEAD or code_end > len(payload) or code_end < code_off + 0x10:
         code_end = code_off + code_size
     if code_off < 0x10 or (code_off & 7) != 0:
         raise FormatError("code_off not 8-aligned/past the header: 0x%x" % code_off)
     if code_end > len(payload) or code_end < code_off + 0x10:
         raise FormatError("code_end out of range (0x%x)" % code_end)
+    return payload[code_off + 0x10:code_end], code_off, code_end
 
-    start = code_off + 0x10
-    code = payload[start:code_end]
+
+def parse(payload):
+    """FSSM bytes -> the verified structural fields. Raises FormatError."""
+    if payload[:4] != b"FSSM":
+        raise FormatError("not an FSSM payload: %r" % payload[:4])
+    version = struct.unpack_from("<I", payload, 4)[0]
+    code_size = struct.unpack_from("<Q", payload, 0xC8)[0]
+    code, code_off, code_end = code_bytes(payload)
+
     sub_header = payload[code_off:code_off + 0x10]
-
     tail = payload[code_end:]
     pad_words = 0
     while (pad_words * 4 + 4) <= len(tail) and \
