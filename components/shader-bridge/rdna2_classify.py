@@ -92,15 +92,11 @@ def src0_of(fam, word):
 
 
 def vop3_source_count(opcode):
-    """How many 9-bit source fields a VOP3 encoding actually carries.
+    """How many 9-bit source fields a VOP3 encoding carries, for naming only.
 
-    gfx10 offsets the opcode space, so the operand count depends on it:
-    0x000..0x0FF VOP3-native binary, 0x100..0x13F VOP2-in-VOP3, 0x140..0x17F
-    VOP3-native ternary (mad/div_scale), 0x180..0x1FF VOP1-in-VOP3, 0x200+ the
-    remaining native forms. Reading a field that is not a source invents a
-    literal: on a VOP1-derived opcode the field we would call src2 is not an
-    operand, and treating it as the 0xFF sentinel appends a dword the vendor does
-    not (measured, tools/boundary_first_diff.py).
+    gfx10 offsets the opcode space: 0x100..0x13F VOP2-in-VOP3, 0x140..0x17F
+    VOP3-native ternary (mad/div_scale), 0x180..0x1FF VOP1-in-VOP3, the rest
+    native. This is NOT the literal rule -- see vop3_has_literal.
     """
     if opcode < 0x100:
         return 2
@@ -114,22 +110,21 @@ def vop3_source_count(opcode):
 
 
 def vop3_has_literal(words, i):
-    """VOP3/VOP3P carry a third dword when one of *its* source fields is the
-    literal sentinel 0xFF (source0/1/2 at word1 bits 0, 9, 18). This is the rule
-    the vendor applies (RdnaVectorOpDecoder + ReadRdnaLiteralOperands): the
-    operand becomes a LiteralConstant and one dword is appended. Missing it
-    splits a 3-dword VOP3 into a 2-dword VOP3 plus a bogus instruction at the
-    literal -- the dominant remaining boundary drift (tools/xbsc_boundaries.py).
+    """VOP3/VOP3P carry a third dword when ANY of the three 9-bit source fields
+    (word1 bits 0, 9, 18) is the literal sentinel 0xFF.
+
+    The check is unconditional -- it does not consult the opcode's nominal source
+    count. Measured over the whole corpus (tools/walk_rules.py): the
+    unconditional rule walks 98.4% of 25,321 console streams to an exact
+    s_endpgm on the final dword, vs 80.8% for an opcode-aware count. Skipping an
+    unused field loses alignment on the dominant blocker bucket -- the words
+    reported as "unknown instruction family" 0x30/0x31/0x34/0x39/0x3b/0x3f are
+    the literal payload of a VOP3 whose opcode nominally has fewer sources.
     """
     if i + 1 >= len(words):
         return False
-    w0 = words[i]
     w1 = words[i + 1]
-    if (w0 >> 26) == VOP3P_TOP:
-        count = 3
-    else:
-        count = vop3_source_count((w0 >> 16) & 0x3FF)
-    return any(((w1 >> (9 * k)) & 0x1FF) == 0xFF for k in range(count))
+    return any(((w1 >> (9 * k)) & 0x1FF) == 0xFF for k in range(3))
 
 
 def instr_length(words, i):

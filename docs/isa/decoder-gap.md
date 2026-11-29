@@ -146,3 +146,34 @@ python3 tools/decoder_gap.py --selftest          # offline, no decoder needed
 
 The per-file output names each stream and its exact failure string; the summary
 prints the normalised distribution above.
+
+## Resolution: the six families are VOP3 literal payloads
+
+The bucket above is not a family gap. The words reported as
+`unknown RDNA instruction family` (`0x30/0x31/0x34/0x39/0x3b/0x3f`) are the
+**literal payload dword of a VOP3**, reached because the walker read the
+instruction as two dwords instead of three.
+
+The rule is structural, not per-opcode: VOP3/VOP3P append the extra dword when
+*any* of the three 9-bit source fields (word1 bits 0, 9, 18) is the sentinel
+`0xFF`, including a field the opcode does not name as an operand. Two things had
+to line up:
+
+- `RdnaInstructionDecoder::instructionHasLiteral` decided from the *decoded
+  operand list*, so a field the opcode skipped was invisible.
+- `DecodeRdnaVop3` had early-return paths (the no-operand VOP1-in-VOP3 case is
+  the common one) that returned *before* the literal word was ever appended.
+
+Both are fixed in the local decoder tree. Measured over 25,321 console streams
+(`tools/walk_rules.py`, which needs no decoder and is the gate for this):
+
+| rule | walks clean | reaches s_endpgm + pad |
+|------|-------------|------------------------|
+| unconditional (current) | 98.4% | 98.4% |
+| source-count-gated (old) | 80.8% | 80.8% |
+
+The old per-boundary probe metric (`tools/xbsc_boundaries.py`) moved one stream
+when the source-count rule was introduced, which is why the wrong rule looked
+like a win: its boundaries come from prefix probing *under the same length
+model*, so it cannot referee the length model. A corpus walk that has to land on
+`s_endpgm` followed only by pad (`0xbf9f0000`) can.

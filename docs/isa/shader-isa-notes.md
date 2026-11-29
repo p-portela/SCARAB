@@ -182,17 +182,24 @@ Fitting at the first divergence is the method: a later symptom is usually a
 cascade from one earlier wrong length (section 5), so per-boundary cause counts
 mislead.
 
-Cause found and fixed this round: **a VOP3 literal may only come from a field the
-opcode really uses as a source.** `vop3_has_literal` checked all three 9-bit
-fields, but on a VOP1-derived opcode (`0x180..0x1FF`) there is one source — the
-field we called `src2` is not an operand. A `0xFF` there invented a literal dword
-and split the instruction (measured on `PS_AlphaTransmission_*`,
-`CS_BuildProjDecalTrailVertexBuffer*`). The count now comes from
-`rdna2_classify.vop3_source_count`, shared with the VOP3 decoder so the two
-cannot drift: `0x000..0x0FF` two, `0x100..0x13F` two, `0x140..0x17F` three
-(ternary), `0x180..0x1FF` one, `0x200+` three.
+Cause found and **reversed** this round: the VOP3 literal rule is *structural, not
+per-opcode.* An earlier fix gated it on the opcode's nominal source count, so a
+VOP1-in-VOP3 (`0x180..0x1FF`, one source) ignored a `0xFF` in the src2 field and
+read the instruction as two dwords. That was backwards: the sentinel counts in
+*any* of the three 9-bit fields (word1 bits 0, 9, 18), even a field the opcode
+does not name.
 
-Effect: count_match 13→14/203, endpgm-index match 8→10/203. Small because each
-fix removes one cause; the loop continues from the next first-divergence.
+The measurement that settles it is corpus-wide, not per-boundary
+(`tools/walk_rules.py`, 25,321 console streams): the unconditional rule walks
+**98.4%** clean and **98.4%** land on an `s_endpgm` with only pad
+(`0xbf9f0000`) after it, against **80.8%** for the source-gated rule. The words
+that were read as "unknown instruction family" `0x30/0x31/0x34/0x39/0x3b/0x3f`
+-- the largest blocker bucket, ~600 streams each -- are the *literal payload* of
+a VOP3, not a family.
+
+The old per-boundary metric (count_match 13→14/203) moved one stream and looked
+like a win; it was noise. `tools/xbsc_boundaries.py` derives its boundaries by
+prefix probing under the same length model, so it cannot referee the length
+model itself. Corpus walk + `s_endpgm` can.
 
 

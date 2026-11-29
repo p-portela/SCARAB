@@ -87,14 +87,11 @@ def decode(words, i):
 
     opcode = (w0 >> 16) & 0x3FF
     count = _src_count(opcode, is_vop3p)
-    srcs = []
-    has_literal = False
-    for k in range(count):
-        code = (w1 >> (9 * k)) & 0x1FF
-        s = decode_src(code)
-        if s["kind"] == "literal":
-            has_literal = True
-        srcs.append(s)
+    # The literal rule is unconditional: any of the three fields may be the
+    # sentinel, even one the opcode does not name (rdna2_classify.vop3_has_literal).
+    fields = [(w1 >> (9 * k)) & 0x1FF for k in range(SRC_FIELDS)]
+    srcs = [decode_src(c) for c in fields[:count]]
+    has_literal = LITERAL_SENTINEL in fields
 
     inst = {
         "index": i,

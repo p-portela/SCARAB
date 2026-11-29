@@ -446,26 +446,31 @@ def test_rt_classify_selftest_and_wiring():
 
 
 # --------------------------------------------------------------- rdna2 walk --
-def test_rdna2_vop3_literal_respects_source_count():
-    """A VOP3 literal may only come from a field the opcode really uses as a
-    source. Reading a non-source field as the 0xFF sentinel invented a dword the
-    vendor does not, and split the instruction (tools/boundary_first_diff.py)."""
+def test_rdna2_vop3_literal_is_unconditional():
+    """Any of the three 9-bit source fields holding 0xFF appends the literal
+    dword -- the opcode's nominal source count does not gate the check.
+
+    Measured over the corpus (tools/walk_rules.py): gating on the source count
+    loses alignment on the dominant blocker bucket, whose words read as
+    "unknown instruction family" 0x30/0x31/0x34/0x39/0x3b/0x3f are the literal
+    payload of a VOP3 whose opcode nominally has fewer sources."""
     sys.path.insert(0, os.path.join(ROOT, "components", "shader-bridge"))
     import rdna2_classify as rc
-    # VOP1-in-VOP3 (0x180..0x1FF) carries one source: 0xFF in the src2 field is
-    # not a literal, so the instruction stays two dwords
-    w = [(0x35 << 26) | (0x180 << 16), 0xFF << 18, 0]
-    assert rc.vop3_source_count(0x180) == 1
-    assert rc.vop3_has_literal(w, 0) is False
-    assert rc.instr_length(w, 0)[0] == 2
-    # VOP3-native ternary (0x140..0x17F) carries three: src2 == 0xFF is a literal
+    # VOP1-in-VOP3 (0x180..0x1FF) names one source, but a 0xFF in the src2
+    # field still appends the dword -- the rule is structural, not per-opcode.
+    w = [(0x35 << 26) | (0x180 << 16), 0xFF << 18, 0xDEADBEEF]
+    assert rc.vop3_source_count(0x180) == 1          # naming only
+    assert rc.vop3_has_literal(w, 0) is True
+    assert rc.instr_length(w, 0)[0] == 3
+    # VOP3-native ternary (0x140..0x17F) names three
     w = [(0x35 << 26) | (0x140 << 16), 0xFF << 18, 0xDEADBEEF]
     assert rc.vop3_source_count(0x140) == 3
     assert rc.vop3_has_literal(w, 0) is True
     assert rc.instr_length(w, 0)[0] == 3
-    # the shared rule is the same one the VOP3 decoder uses
+    # a field the opcode does not name is still scanned in the decoder
     import gfx10_vop3 as v
-    assert v._src_count(0x180, False) == 1 and v._src_count(0x140, False) == 3
+    i = v.decode([(0x35 << 26) | (0x180 << 16), 0xFF << 18, 0xDEADBEEF], 0)
+    assert i["length"] == 3 and i["literal"] == 0xDEADBEEF, i
 
 
 def test_rdna2_vop3_literal_is_three_dwords():
@@ -486,8 +491,7 @@ def test_rdna2_vop3_literal_is_three_dwords():
     # src1 field (bits [17:9]) == 255 also counts
     w_lit1 = [vop3, 0xFF << 9, 0, 0]
     assert rc.instr_length(w_lit1, 0)[0] == 3, hex(w_lit1[1])
-    # src2 field (bits [26:18]) == 255 counts only for a ternary opcode: on a
-    # two-source opcode that field is not an operand (see the source-count test)
+    # src2 field (bits [26:18]) == 255 counts too, whatever the opcode names
     w_lit2 = [(0x35 << 26) | (0x140 << 16), 0xFF << 18, 0, 0]
     assert rc.instr_length(w_lit2, 0)[0] == 3, hex(w_lit2[1])
     # no field is 255 -> two dwords
