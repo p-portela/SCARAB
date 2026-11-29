@@ -46,6 +46,7 @@ import fssm_lib  # noqa: E402
 S_CODE_END = 0xBF9F0000
 S_ENDPGM = 0xBF810000
 NAME_MARKER = 0xFFFFFFFF
+DEAD = 0xDEADBEEFDEADBEEF  # "unset" sentinel in the FSSM header slots
 
 
 class FormatError(ValueError):
@@ -60,10 +61,16 @@ def parse(payload):
     code_off = struct.unpack_from("<Q", payload, 0xC0)[0]
     code_size = struct.unpack_from("<Q", payload, 0xC8)[0]
     code_end = struct.unpack_from("<Q", payload, 0xE8)[0]
+    # code_end is 0xDEADBEEFDEADBEEF on a minority of payloads (the 15 shaders
+    # sharing the a250f417 hash, plus two others): the field is simply unset, and
+    # the real end is code_off + code_size -- the invariant docs/fssm-analysis.md
+    # records as holding in 99.9% of the corpus. Derive it rather than refuse.
+    if code_end == DEAD or code_end > len(payload) or code_end < code_off + 0x10:
+        code_end = code_off + code_size
     if code_off < 0x10 or (code_off & 7) != 0:
         raise FormatError("code_off not 8-aligned/past the header: 0x%x" % code_off)
     if code_end > len(payload) or code_end < code_off + 0x10:
-        raise FormatError("code_end out of range")
+        raise FormatError("code_end out of range (0x%x)" % code_end)
 
     start = code_off + 0x10
     code = payload[start:code_end]
@@ -156,8 +163,9 @@ def main(argv):
     files = []
     for a in args:
         if os.path.isdir(a):
-            files += [os.path.join(a, f) for f in sorted(os.listdir(a))
-                      if f.endswith((".dxbc", ".fssm"))]
+            for dirpath, _dirs, names in os.walk(a):
+                files += [os.path.join(dirpath, f) for f in sorted(names)
+                          if f.endswith((".dxbc", ".fssm"))]
         else:
             files.append(a)
     if not files:

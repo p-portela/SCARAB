@@ -6,46 +6,68 @@ On the console those come from the PSO **root signature**, not the shader
 for capturing the per-shader record that follows the code region as the
 *shader-local binding manifest*. This note fixes the verified boundaries of that
 record. Tool: `tools/fssm_bindings.py` (Python) and
-`scarab_shader_binding_manifest()` (the same extraction in `shader_bridge.cpp`).
+`scarab_shader_binding_manifest()` in `shader_bridge.cpp`.
 
 ## Verified tail structure
-
-Measured on the FSSM payloads in hand (the ten console containers under
-`artifacts/early_xmas/shader-containers`, all `FSSM` version `0x101`), and
-consistent with `docs/fssm-analysis.md`:
 
 ```
 ... code region ends at code_end ...
 code_end          trailing s_code_end (0xBF9F0000) padding words
-+padding          the binding region          (variable length — NOT decoded)
-+4                u32 0xFFFFFFFF              name-record marker
-+8                u32 0, u16 0, u16 nameLen   (fixed)
-+                 name bytes                  the shader name, e.g. *_Wrapped
++padding          the per-shader metadata region   (large, variable — NOT decoded)
++4                u32 0xFFFFFFFF                   name-record marker
++8                u32 0, u16 0, u16 nameLen        (fixed)
++                 name bytes                       the shader name, e.g. *_Wrapped
 ```
 
-Measured on the sample:
+## Measured, corpus-wide
+
+Read over **all 25,889 supplied containers**:
 
 | field | observation |
 |---|---|
+| payloads parsed | **25,889 / 25,889 — zero refusals** |
+| marker + name record | present on every payload |
+| embedded name | equals the container name on 630/648 of an even sample; the rest are variant-prefixed or slot-truncated filenames (see below) |
+| metadata region | **8 B to 7,708 B; median 4,748 B** (~1.2 KB…7.7 KB) |
 | trailing `s_code_end` pad | 4 words on every payload |
-| name-record marker | present, dword-aligned, on 10/10 |
-| name length field | at marker+10 (u16); the name at marker+12 |
-| parsed name | matches the shader's `*_Wrapped` name on 10/10 |
-| binding region size | 28 bytes (a trivial PS) to 48 bytes (a matching VS); always a multiple of 4 |
+
+Three consequences worth stating plainly:
+
+1. **The "binding region" is not a small record — it is the bulk of the payload.**
+   The ten containers in `artifacts/early_xmas/shader-containers` gave 8–48-byte
+   regions only because every one of them is a trivial `*_Clear` shader. Across
+   the real corpus it is a median 4.7 KB metadata blob, which is where the
+   reflection, register map and binding tables live.
+2. **The embedded name is the base shader name; the container filename carries a
+   variant prefix.** Observed mismatches are all of the form `APS_MirrorReflection…`
+   / `AMSNC_VS_…` / `AVBatch…` / `BTL_…` on disk whose embedded name is
+   `PS_MirrorReflection…` / `MSNC_VS_…` / `VBatch…` / `TL_…`. So the letter (or
+   `A…`/`B…`) prefix on the *filename* is a game-level variant/permutation tag and
+   the payload holds the base name. That matters for stage derivation: the payload
+   alone reports `PS` for a shader the game calls `APS` (amplification). Where a
+   container-supplied name is available it is the better source of the *stage
+   variant*; the payload is authoritative for the base name and everything else in
+   the tail. (A few filenames are also slot-truncated, e.g. `athering_…` for
+   `PS_TiledWeathering_…`.)
+3. **`code_end` is the unset sentinel `0xDEADBEEFDEADBEEF` on a minority of
+   payloads** — the shaders sharing the `a250f417` hash, plus two others (17 in
+   total). Those are exactly the cases `docs/fssm-analysis.md` records as the
+   0.1% where `code_end != code_off + code_size`. The field is simply unset, so
+   the end is derived from `code_off + code_size`; that is what turned those 17
+   from parse refusals into ordinary payloads, and the derivation is implemented
+   in both the tool and `scarab_shader_unwrap()`.
 
 ## What is NOT claimed
 
-**The layout inside the binding region is not decoded.** It is a whole number of
-dwords and its first words are stable across the sample (`1, 0, 2, 0, 8, …`,
-with the VS carrying extra trailing words), but no field meaning is asserted —
-there is not enough of the corpus in hand to fit one, and a guessed binding layout
-would be worse than none. That decoding is an open item, and it is the reason
-`scarab_shader_synthesise_bindings()` still refuses: it would need a decoded
-binding region *and* the DXIL blob (which does not exist yet) to bake bindings in.
+**The layout inside the metadata region is not decoded.** Its size, its varying
+first dword (3 or 4) and the absence of any public prior art for `FSSM`
+(`docs/shader-container-prior-art.md`) mean a guessed binding layout would be worse
+than none. Decoding it is an open item, and it is one reason
+`scarab_shader_synthesise_bindings()` still refuses: baking bindings also needs the
+DXIL blob, which does not exist yet.
 
-The extraction above is deliberately narrow: it hands over the bytes and the
-name, and refuses a payload whose name marker is missing or misaligned, rather
-than inventing structure.
+The extraction is deliberately narrow: verified boundaries, the base name, and a
+refusal on a payload whose marker is missing or misaligned — nothing invented.
 
 ## Reproduce
 

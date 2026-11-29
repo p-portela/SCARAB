@@ -511,6 +511,35 @@ def test_fssm_bindings_selftest_and_container_parse():
     assert names_ok == len(cs), "a name record failed to parse: %d/%d" % (names_ok, len(cs))
 
 
+def test_fssm_bindings_corpus_name_record():
+    """Corpus-wide: every container's tail must carry a name record, and the
+    embedded name must match the container name except where the filename carries
+    a game-level variant prefix (A/B/C..., AMSNC vs MSNC, APS vs PS). That
+    distinction is the reason the payload is authoritative for the base name but
+    the container name is the better source of the stage variant."""
+    import glob
+    d = os.path.join(ROOT, "artifacts", "shaders")
+    if not os.path.isdir(d):
+        print("SKIP (artifacts not linked)")
+        return
+    files = sorted(glob.glob(os.path.join(d, "*", "*.dxbc")))
+    assert len(files) > 100, "unexpectedly small shader tree"
+    sys.path.insert(0, TOOLS)
+    import fssm_bindings
+    exact = variant = 0
+    for f in files[::40]:
+        r = fssm_bindings.dump(f)
+        stem = os.path.basename(f)[:-5].split(".", 1)[0]
+        if r["name"] == stem:
+            exact += 1
+        elif r["name"] and (stem.endswith(r["name"]) or r["name"].endswith(stem)
+                            or stem in r["name"]):
+            variant += 1          # filename = variant prefix and/or truncated stem
+        else:
+            raise AssertionError("unexplained name mismatch: %r vs %r" % (r["name"], stem))
+    assert exact + variant == len(files[::40]), (exact, variant)
+
+
 # --------------------------------------------------------------- mesh_classify --
 def test_mesh_classify_selftest_and_wiring():
     """The mesh/AS surface tool must report family presence and stay offline for

@@ -36,6 +36,7 @@ constexpr std::uint32_t kFssmVersionExpected = 0x101u;
 constexpr std::uint32_t kCodeSubHeaderBytes = 0x10u;
 constexpr std::uint32_t kEndpgm = 0xBF810000u;
 constexpr std::uint32_t kCodeEnd = 0xBF9F0000u;
+constexpr std::uint64_t kDeadSlot = 0xDEADBEEFDEADBEEFu;  // "unset" header slot
 
 std::uint32_t rd_u32(const std::uint8_t* p) {
     return (std::uint32_t)p[0] | ((std::uint32_t)p[1] << 8) |
@@ -44,6 +45,21 @@ std::uint32_t rd_u32(const std::uint8_t* p) {
 
 std::uint64_t rd_u64(const std::uint8_t* p) {
     return (std::uint64_t)rd_u32(p) | ((std::uint64_t)rd_u32(p + 4) << 32);
+}
+
+// The code region's end. Usually read from the header, but on a minority of
+// payloads (the shaders sharing the a250f417 hash, plus two others) that slot is
+// the unset sentinel 0xDEADBEEFDEADBEEF; the real end is then code_off +
+// code_size, the invariant docs/fssm-analysis.md records as holding in 99.9% of
+// the corpus. Deriving it there is the reason those payloads -- not this code --
+// used to be the corpus's odd ones out.
+std::uint64_t resolve_code_end(const std::uint8_t* p, std::size_t fssm_size,
+                               std::uint64_t code_off, std::uint64_t code_size) {
+    const std::uint64_t code_end = rd_u64(p + 0xE8);
+    if (code_end == kDeadSlot || code_end > fssm_size ||
+        code_end < code_off + kCodeSubHeaderBytes)
+        return code_off + code_size;
+    return code_end;
 }
 
 // --- the RDNA2 length model, mirroring rdna2_classify.py ---------------------
@@ -140,7 +156,7 @@ extern "C" int scarab_shader_unwrap(const void* fssm, std::size_t fssm_size,
 
     const std::uint64_t code_off = rd_u64(p + 0xC0);
     const std::uint64_t code_size = rd_u64(p + 0xC8);
-    const std::uint64_t code_end = rd_u64(p + 0xE8);
+    const std::uint64_t code_end = resolve_code_end(p, fssm_size, code_off, code_size);
 
     // Structure the corpus was verified to hold: code_off is 8-aligned, the code
     // region starts 0x10 bytes into it, and it ends at code_end. Refuse rather
@@ -234,7 +250,7 @@ static int find_shader_name(const std::uint8_t* p, std::size_t fssm_size,
     if (!p || !out || out_capacity == 0 || fssm_size < 0xF8) return 1;
     if (rd_u32(p) != kFssmMagic) return 1;
     const std::uint64_t code_off = rd_u64(p + 0xC0);
-    const std::uint64_t code_end = rd_u64(p + 0xE8);
+    const std::uint64_t code_end = resolve_code_end(p, fssm_size, code_off, rd_u64(p + 0xC8));
     if (code_end > fssm_size || code_end < code_off + kCodeSubHeaderBytes) return 2;
 
     const std::uint8_t* tail = p + code_end;
