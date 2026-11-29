@@ -196,3 +196,19 @@ add_test(NAME G11_present_adapter
 set_tests_properties(G11_present_adapter PROPERTIES
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:present_adapter_selftest>")
 
+# ---------------------------------------------------------------------------
+# G12: game-runtime. The GDK family surface the title calls through
+# QueryApiImpl, exercised through the exported ABI: the XASYNC task queue (real
+# worker threads, manual dispatch, delayed submission, termination) and the
+# XAsync block lifecycle (run, status, result size, cancel, completion routine).
+# SKIPs (77) when the shim DLL is not built.
+# ---------------------------------------------------------------------------
+add_executable(game_runtime_selftest "${_t}/game_runtime_selftest.cpp")
+scarab_configure_exe(game_runtime_selftest)
+
+add_test(NAME G12_game_runtime
+  COMMAND ${_launch} "$<TARGET_FILE:game_runtime_selftest>" "$<TARGET_FILE:xgameruntime>")
+set_tests_properties(G12_game_runtime PROPERTIES
+  SKIP_RETURN_CODE 77
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:game_runtime_selftest>")
+

@@ -16,7 +16,17 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
+
+// The repo's house rule for every call: real / recorded / refused. Used in the
+// log line so a reader can tell what actually happened without reading the code.
+static const char* grade_name(int grade) {
+    return grade == 0 ? "real" : (grade == 1 ? "recorded" : "refused");
+}
+enum { GRADE_REAL = 0, GRADE_RECORDED = 1, GRADE_REFUSED = 2 };
 
 static void print_guid(const char* what, const GUID* g) {
     if (!g) return;
@@ -49,10 +59,16 @@ extern "C" void UninitializeApiImpl(void) {}
 
 // The GDK families the title queries (per its own QueryApiImpl calls and the
 // xcl gdk_table GUIDs). Each family gets one object that answers QueryInterface
-// for the family's main interface and refuses every method loudly: nothing it
-// exposes is a fake, it does not claim behavior that is not implemented.
-// shortcut: every slot refuses; the axes that matter (XAsync run/complete,
-// XSystem queries) are the first to implement.
+// for the family's main interface.
+//
+// XASYNC is the family that is actually implemented: the task queue, the async
+// block lifecycle and the completion path are real (see the XTaskQueue section
+// below), because every asynchronous GDK API the title calls is built on them.
+// The other families name their slots from the recovered tables and refuse them
+// by name -- nothing they expose is a fake, and nothing claims behavior that is
+// not implemented.
+// shortcut: XUSER / XSYSTEM / XGAME / XNETWORKING refuse every slot. Upgrade:
+// serve the queries (console id, user identity) when a title needs them to boot.
 struct Method;   // recovered slot table entry; defined below
 
 struct GdkObject {
@@ -203,6 +219,294 @@ static const char* method_name(const Method* table, int count, int slot) {
 }
 
 // -------------------------------------------------------------------------
+//  XTaskQueue: a real queue, with a real worker thread per port
+// -------------------------------------------------------------------------
+// Before this, every XASYNC slot past the result half refused, so the title
+// could not create the queue its whole async plumbing hangs off: XTaskQueueCreate
+// returned E_NOTIMPL, every XAsyncBlock had a null queue, and nothing async could
+// ever complete. This is the queue.
+//
+// What is real: the queue object, the FIFO per port, the worker thread per port,
+// delayed submission, manual dispatch, termination, and the XAsync completion
+// routine actually running on the block's completion port.
+//
+// Divergence, stated rather than hidden: the GDK's thread-pool mode may run work
+// items in parallel; ours runs one worker per port, so items run in order. A
+// title that wants parallelism still makes progress, one item at a time. That is
+// logged once per queue (see queue_create) and graded accordingly.
+//
+// Handle safety: a queue handle from the title is validated against a registry
+// before it is dereferenced, so a stale or invented handle is refused by name
+// instead of being read as memory.
+
+enum { XTL_PORT_WORK = 0, XTL_PORT_COMPLETION = 1 };
+enum {
+    XTL_DISPATCH_MANUAL     = 0,  // XTaskQueueDispatchMode::Manual
+    XTL_DISPATCH_POOL       = 1,  // ...ThreadPool
+    XTL_DISPATCH_SERIALIZED = 2,  // ...SerializedThread
+    XTL_DISPATCH_IMMEDIATE  = 3,  // ...Immediate
+};
+
+struct Task {
+    void* context;
+    void (*fn)(void* context, int canceled);
+    uint64_t due_ms;   // absolute tick; 0 = run as soon as possible
+};
+
+struct Port {
+    uint32_t mode;
+    std::deque<Task> ready;
+    std::deque<Task> delayed;
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+    HANDLE worker;
+    DWORD worker_tid;
+    bool stopping;
+    bool initialized;
+};
+
+struct Queue {
+    LONG refs;
+    Port ports[2];
+};
+
+#define XTL_MAX_QUEUES 64
+static Queue* g_queues[XTL_MAX_QUEUES];
+static std::mutex g_queues_lock;
+static void* g_process_queue = nullptr;
+
+static uint64_t now_ms() { return static_cast<uint64_t>(GetTickCount64()); }
+
+static Queue* queue_of(void* handle) {
+    if (!handle) return nullptr;
+    std::lock_guard<std::mutex> g(g_queues_lock);
+    for (Queue* q : g_queues) if (q == static_cast<Queue*>(handle)) return q;
+    return nullptr;
+}
+
+static void queue_register(Queue* q) {
+    std::lock_guard<std::mutex> g(g_queues_lock);
+    for (Queue*& slot : g_queues) if (!slot) { slot = q; return; }
+    // The registry is a fixed table: a title that leaks thousands of queues
+    // exhausts it, and that is refused rather than silently unmapped.
+    printf("xgameruntime: queue registry full (%d queues) - refusing a new handle\n",
+           XTL_MAX_QUEUES);
+    fflush(stdout);
+}
+
+static DWORD WINAPI port_worker(LPVOID param) {
+    Port* port = static_cast<Port*>(param);
+    port->worker_tid = GetCurrentThreadId();
+    for (;;) {
+        Task task{};
+        bool have = false;
+        EnterCriticalSection(&port->cs);
+        for (;;) {
+            const uint64_t t = now_ms();
+            // Promote whatever is due from the delayed queue.
+            for (size_t i = 0; i < port->delayed.size();) {
+                if (port->delayed[i].due_ms <= t) {
+                    port->ready.push_back(port->delayed[i]);
+                    port->delayed.erase(port->delayed.begin() + i);
+                } else {
+                    i++;
+                }
+            }
+            if (!port->ready.empty()) {
+                task = port->ready.front();
+                port->ready.pop_front();
+                have = true;
+                break;
+            }
+            if (port->stopping) break;
+            uint32_t wait = INFINITE;
+            if (!port->delayed.empty()) {
+                uint64_t earliest = UINT64_MAX;
+                for (const Task& d : port->delayed) if (d.due_ms < earliest) earliest = d.due_ms;
+                const uint64_t t2 = now_ms();
+                uint64_t delta = earliest > t2 ? earliest - t2 : 0;
+                if (delta > 0x7fffffffu) delta = 0x7fffffffu;
+                wait = static_cast<uint32_t>(delta);
+            }
+            SleepConditionVariableCS(&port->cv, &port->cs, wait);
+        }
+        const bool stopping = port->stopping;
+        LeaveCriticalSection(&port->cs);
+        if (have) {
+            task.fn(task.context, 0);
+            continue;
+        }
+        if (stopping) break;
+    }
+    return 0;
+}
+
+// Queue a task. Returns 0 when it was accepted, -1 when the port is stopping.
+static int port_submit(Port* port, const Task& task, uint32_t delay_ms) {
+    if (port->mode == XTL_DISPATCH_IMMEDIATE) {
+        Task immediate = task;
+        immediate.fn(immediate.context, 0);   // no thread, no queue: run now
+        return 0;
+    }
+    EnterCriticalSection(&port->cs);
+    if (port->stopping) {
+        LeaveCriticalSection(&port->cs);
+        return -1;
+    }
+    if (delay_ms) {
+        Task delayed = task;
+        delayed.due_ms = now_ms() + delay_ms;
+        port->delayed.push_back(delayed);
+    } else {
+        port->ready.push_back(task);
+    }
+    if ((port->mode == XTL_DISPATCH_POOL || port->mode == XTL_DISPATCH_SERIALIZED) &&
+        !port->worker) {
+        port->worker = CreateThread(nullptr, 0, port_worker, port, 0, nullptr);
+    }
+    WakeConditionVariable(&port->cv);
+    LeaveCriticalSection(&port->cs);
+    return 0;
+}
+
+// One task, for manual dispatch: wait up to timeout_ms, run at most one.
+static bool port_dispatch_one(Port* port, uint32_t timeout_ms) {
+    if (port->mode != XTL_DISPATCH_MANUAL) return false;
+    Task task{};
+    bool have = false;
+    EnterCriticalSection(&port->cs);
+    const uint64_t deadline = timeout_ms == 0xffffffffu ? UINT64_MAX : now_ms() + timeout_ms;
+    for (;;) {
+        const uint64_t t = now_ms();
+        for (size_t i = 0; i < port->delayed.size();) {
+            if (port->delayed[i].due_ms <= t) {
+                port->ready.push_back(port->delayed[i]);
+                port->delayed.erase(port->delayed.begin() + i);
+            } else {
+                i++;
+            }
+        }
+        if (!port->ready.empty()) {
+            task = port->ready.front();
+            port->ready.pop_front();
+            have = true;
+            break;
+        }
+        if (port->delayed.empty() || now_ms() >= deadline) break;
+        uint64_t earliest = UINT64_MAX;
+        for (const Task& d : port->delayed) if (d.due_ms < earliest) earliest = d.due_ms;
+        const uint64_t t2 = now_ms();
+        uint64_t delta = earliest > t2 ? earliest - t2 : 0;
+        const uint64_t room = deadline == UINT64_MAX ? delta : (deadline > t2 ? deadline - t2 : 0);
+        if (room < delta) delta = room;
+        if (delta > 0x7fffffffu) delta = 0x7fffffffu;
+        SleepConditionVariableCS(&port->cv, &port->cs, static_cast<uint32_t>(delta));
+    }
+    LeaveCriticalSection(&port->cs);
+    if (have) task.fn(task.context, 0);
+    return have;
+}
+
+static void port_init(Port* port, uint32_t mode) {
+    port->mode = mode;
+    port->worker = nullptr;
+    port->worker_tid = 0;
+    port->stopping = false;
+    InitializeCriticalSection(&port->cs);
+    InitializeConditionVariable(&port->cv);
+    port->initialized = true;
+}
+
+static const char* dispatch_mode_name(uint32_t m) {
+    switch (m) {
+    case XTL_DISPATCH_MANUAL:     return "manual";
+    case XTL_DISPATCH_POOL:       return "thread-pool";
+    case XTL_DISPATCH_SERIALIZED: return "serialized-thread";
+    case XTL_DISPATCH_IMMEDIATE:  return "immediate";
+    default:                      return "unknown";
+    }
+}
+
+extern "C" HRESULT XTaskQueueCreate(uint32_t work_mode, uint32_t completion_mode,
+                                    void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (work_mode > XTL_DISPATCH_IMMEDIATE || completion_mode > XTL_DISPATCH_IMMEDIATE)
+        return E_INVALIDARG;
+    Queue* q = static_cast<Queue*>(calloc(1, sizeof(Queue)));
+    if (!q) return E_OUTOFMEMORY;
+    q->refs = 1;
+    port_init(&q->ports[XTL_PORT_WORK], work_mode);
+    port_init(&q->ports[XTL_PORT_COMPLETION], completion_mode);
+    queue_register(q);
+    *out = q;
+    // real: a real queue with real ports. recorded: the pool mode's parallelism
+    // is ours as a single worker per port.
+    const int grade = (work_mode == XTL_DISPATCH_POOL || completion_mode == XTL_DISPATCH_POOL)
+                          ? GRADE_RECORDED : GRADE_REAL;
+    printf("xgameruntime: XTaskQueueCreate(work=%s, completion=%s) -> %p grade=%s%s\n",
+           dispatch_mode_name(work_mode), dispatch_mode_name(completion_mode),
+           static_cast<void*>(q), grade_name(grade),
+           grade == GRADE_REAL ? "" : " (pool mode: one worker per port, runs items in order)");
+    fflush(stdout);
+    return S_OK;
+}
+
+extern "C" void XTaskQueueCloseHandle(void* handle) {
+    Queue* q = queue_of(handle);
+    if (!q) return;
+    if (InterlockedDecrement(&q->refs) > 0) return;
+    // Last handle: stop the workers. The Queue block itself is never freed,
+    // because a task already running on a worker holds its port: leaking a
+    // few hundred bytes per queue is the honest cost of not racing a worker.
+    for (Port& port : q->ports) {
+        if (!port.initialized) continue;
+        EnterCriticalSection(&port.cs);
+        port.stopping = true;
+        WakeAllConditionVariable(&port.cv);
+        LeaveCriticalSection(&port.cs);
+    }
+    for (Port& port : q->ports) {
+        if (port.worker) { WaitForSingleObject(port.worker, 5000); CloseHandle(port.worker); port.worker = nullptr; }
+    }
+}
+
+// A title's queue callback is declared void(void* context, bool canceled) in the
+// GDK; our Task carries (void*, int). Adapting it here keeps the title's
+// signature exact instead of casting the function pointer and hoping the bool and
+// the int agree.
+struct SubmittedCallback {
+    void (*fn)(void*, bool);
+    void* context;
+};
+static void run_submitted_callback(void* ctx, int canceled) {
+    auto* s = static_cast<SubmittedCallback*>(ctx);
+    s->fn(s->context, canceled != 0);
+    free(s);
+}
+
+static bool queue_submit_callback(void* handle, uint32_t port_index, uint32_t delay_ms,
+                                  void* context, void (*callback)(void*, bool)) {
+    Queue* q = queue_of(handle);
+    if (!q || port_index > XTL_PORT_COMPLETION || !callback) {
+        printf("xgameruntime: XTaskQueueSubmit%sCallback -> E_INVALIDARG "
+               "(handle %p port %u)\n", delay_ms ? "Delayed" : "", handle, port_index);
+        fflush(stdout);
+        return false;
+    }
+    auto* s = static_cast<SubmittedCallback*>(malloc(sizeof(SubmittedCallback)));
+    if (!s) return false;
+    s->fn = callback;
+    s->context = context;
+    Task t{s, run_submitted_callback, 0};
+    if (port_submit(&q->ports[port_index], t, delay_ms) != 0) {
+        free(s);
+        return false;
+    }
+    return true;
+}
+
+// -------------------------------------------------------------------------
 //  XAsync completion state
 // -------------------------------------------------------------------------
 // An XAsyncBlock is caller-owned memory: queue, context, callback, then four
@@ -231,10 +535,217 @@ static AsyncState* async_state(XAsyncBlockLite* b) {
     return reinterpret_cast<AsyncState*>(b->internal);
 }
 
-static HRESULT async_get_status(XAsyncBlockLite* b) {
+// -------------------------------------------------------------------------
+//  The async call table
+// -------------------------------------------------------------------------
+// An XAsyncBlock is caller-owned memory; the four private words inside it hold
+// the completion state (above). A call in flight needs more than that -- which
+// provider owns it, its context and identity, and whether it has been claimed --
+// so those live here, keyed by the block's address. The table is fixed and
+// small: a title has a handful of concurrent async calls, not thousands, and a
+// full table is refused by name rather than silently losing a call.
+struct ProviderData {
+    XAsyncBlockLite* block;
+    size_t buffer_size;
+    void* buffer;
+    void* context;
+};
+typedef HRESULT (*ProviderFn)(uint32_t op, const ProviderData* data);
+typedef HRESULT (*AsyncWorkFn)(XAsyncBlockLite*);
+enum { OP_BEGIN = 0, OP_DO_WORK = 1, OP_GET_RESULT = 2, OP_CANCEL = 3, OP_CLEANUP = 4 };
+
+struct AsyncCall {
+    XAsyncBlockLite* block;
+    const void* identity;
+    void* context;
+    const char* name;
+    ProviderFn provider;
+    volatile LONG claimed;
+};
+
+#define XTL_MAX_ASYNC_CALLS 64
+static AsyncCall g_calls[XTL_MAX_ASYNC_CALLS];
+static std::mutex g_calls_lock;
+
+static AsyncCall* call_of(XAsyncBlockLite* b) {
+    if (!b) return nullptr;
+    std::lock_guard<std::mutex> g(g_calls_lock);
+    for (AsyncCall& c : g_calls) if (c.block == b) return &c;
+    return nullptr;
+}
+
+// Claim the call slot for this block, reusing its slot when the block is reused
+// for a new call. A slot is never returned to the free list: the block address
+// is the key, and a stale slot is caught by the identity check in
+// XAsyncGetResult rather than by a free() that could race a completion.
+static AsyncCall* call_begin(XAsyncBlockLite* b, void* context, const void* identity,
+                             const char* name, ProviderFn provider) {
+    if (!b) return nullptr;
+    std::lock_guard<std::mutex> g(g_calls_lock);
+    AsyncCall* free_slot = nullptr;
+    for (AsyncCall& c : g_calls) {
+        if (c.block == b) {
+            c.context = context; c.identity = identity; c.name = name;
+            c.provider = provider; InterlockedExchange(&c.claimed, 0);
+            return &c;
+        }
+        if (!c.block && !free_slot) free_slot = &c;
+    }
+    if (!free_slot) return nullptr;
+    free_slot->block = b;
+    free_slot->context = context;
+    free_slot->identity = identity;
+    free_slot->name = name;
+    free_slot->provider = provider;
+    InterlockedExchange(&free_slot->claimed, 0);
+    return free_slot;
+}
+
+static void invoke_callback(void* ctx, int canceled) {
+    auto* b = static_cast<XAsyncBlockLite*>(ctx);
+    (void)canceled;
+    if (b->callback) b->callback(b);
+}
+
+// Publish the result, then run the title's completion routine on the block's
+// completion port. The first completion wins: a provider that completes twice,
+// or completes after the title began another call on the same block, does not
+// end the newer call (the block's own words would otherwise be read twice).
+static void async_complete(XAsyncBlockLite* b, HRESULT hr, size_t required_size) {
+    if (!b) return;
+    AsyncState* s = async_state(b);
+    if (!(s->flags & kAsyncStarted) || hr == E_PENDING) return;
+    AsyncCall* c = call_of(b);
+    if (c && InterlockedExchange(&c->claimed, 1)) return;
+
+    // Read the queue and the routine *before* publishing the status: once the
+    // status says complete, the title may free the block.
+    void* queue_handle = b->queue;
+    void (*routine)(XAsyncBlockLite*) = b->callback;
+    s->result_size = required_size;
+    s->status = hr;
+    s->flags |= kAsyncComplete;
+    if (!routine) return;
+    Queue* q = queue_of(queue_handle);
+    Task task{b, invoke_callback, 0};
+    if (!q || port_submit(&q->ports[XTL_PORT_COMPLETION], task, 0) != 0)
+        invoke_callback(b, 1);   // no completion port: run it here rather than never
+}
+
+// The title's own work callback (XAsyncRun), queued on the work port.
+struct WorkItem {
+    XAsyncBlockLite* block;
+    AsyncWorkFn work;
+};
+static void run_work_task(void* ctx, int canceled) {
+    auto* w = static_cast<WorkItem*>(ctx);
+    const HRESULT hr = canceled ? E_ABORT : w->work(w->block);
+    async_complete(w->block, hr, 0);
+    free(w);
+}
+
+// A provider's op, queued on the work port (XAsyncSchedule).
+struct ProviderInvocation {
+    AsyncCall* call;
+    XAsyncBlockLite* block;
+    uint32_t op;
+};
+static void run_provider_task(void* ctx, int canceled) {
+    auto* w = static_cast<ProviderInvocation*>(ctx);
+    ProviderData d{w->block, 0, nullptr, w->call ? w->call->context : nullptr};
+    const HRESULT hr = canceled
+                           ? E_ABORT
+                           : (w->call && w->call->provider ? w->call->provider(w->op, &d) : E_NOTIMPL);
+    if (w->op == OP_DO_WORK) async_complete(w->block, hr, 0);
+    free(w);
+}
+
+static HRESULT async_begin(XAsyncBlockLite* b, void* context, const void* identity,
+                           const char* name, ProviderFn provider) {
+    if (!b) return E_INVALIDARG;
+    AsyncState* s = async_state(b);
+    s->status = E_PENDING;
+    s->flags = kAsyncStarted;
+    s->result = nullptr;
+    s->result_size = 0;
+    s->identity = identity;
+    if (!call_begin(b, context, identity, name, provider)) {
+        printf("xgameruntime: XAsyncBegin(%s) -> E_OUTOFMEMORY "
+               "(async call table full, %d in flight)\n", name ? name : "?", XTL_MAX_ASYNC_CALLS);
+        fflush(stdout);
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
+}
+
+static HRESULT async_run(XAsyncBlockLite* b, AsyncWorkFn work) {
+    if (!b || !work) return E_INVALIDARG;
+    AsyncState* s = async_state(b);
+    s->status = E_PENDING;
+    s->flags = kAsyncStarted;
+    s->result = nullptr;
+    s->result_size = 0;
+    s->identity = nullptr;
+    call_begin(b, nullptr, nullptr, "XAsyncRun", nullptr);
+    Queue* q = queue_of(b->queue);
+    if (q && q->ports[XTL_PORT_WORK].mode != XTL_DISPATCH_MANUAL) {
+        auto* w = static_cast<WorkItem*>(malloc(sizeof(WorkItem)));
+        if (w) {
+            w->block = b;
+            w->work = work;
+            if (port_submit(&q->ports[XTL_PORT_WORK], Task{w, run_work_task, 0}, 0) == 0)
+                return S_OK;
+            free(w);
+        }
+    }
+    // No queue, a manual queue, or a refused submit: run the work on this
+    // thread. The GDK permits a null queue, and running it is the only honest
+    // alternative to never completing.
+    async_complete(b, work(b), 0);
+    return S_OK;
+}
+
+static HRESULT async_schedule(XAsyncBlockLite* b, uint32_t delay_ms) {
+    if (!b) return E_INVALIDARG;
+    AsyncCall* c = call_of(b);
+    if (!c || !c->provider) return E_INVALIDARG;
+    Queue* q = queue_of(b->queue);
+    if (q) {
+        auto* w = static_cast<ProviderInvocation*>(malloc(sizeof(ProviderInvocation)));
+        if (w) {
+            w->call = c;
+            w->block = b;
+            w->op = OP_DO_WORK;
+            if (port_submit(&q->ports[XTL_PORT_WORK], Task{w, run_provider_task, 0}, delay_ms) == 0)
+                return S_OK;
+            free(w);
+        }
+    }
+    ProviderData d{b, 0, nullptr, c->context};
+    async_complete(b, c->provider(OP_DO_WORK, &d), 0);
+    return S_OK;
+}
+
+static HRESULT async_get_status(XAsyncBlockLite* b, int wait) {
     if (!b) return E_INVALIDARG;
     AsyncState* s = async_state(b);
     if (!(s->flags & kAsyncStarted)) return E_PENDING;   // nothing in flight
+    if (!wait || (s->flags & kAsyncComplete)) return s->status;
+    // A bounded wait: a title that asks to wait must not be able to hang the
+    // process forever, and a manual completion port is ours to pump.
+    Queue* q = queue_of(b->queue);
+    const uint64_t deadline = now_ms() + 30000;
+    while (!(s->flags & kAsyncComplete)) {
+        if (q && q->ports[XTL_PORT_COMPLETION].mode == XTL_DISPATCH_MANUAL)
+            port_dispatch_one(&q->ports[XTL_PORT_COMPLETION], 50);
+        else
+            Sleep(1);
+        if (now_ms() >= deadline) {
+            printf("xgameruntime: XAsyncGetStatus(wait=1) gave up after 30s -> E_PENDING\n");
+            fflush(stdout);
+            return E_PENDING;
+        }
+    }
     return s->status;
 }
 
@@ -246,12 +757,19 @@ static HRESULT async_get_result_size(XAsyncBlockLite* b, size_t* size) {
     return S_OK;
 }
 
-static HRESULT async_cancel(XAsyncBlockLite* b) {
-    if (!b) return E_INVALIDARG;
+// void, matching the GDK's XAsyncCancel. Tells the provider (OP_CANCEL) and then
+// completes the call with E_ABORT; a call that already finished is left alone.
+static void async_cancel(XAsyncBlockLite* b) {
+    if (!b) return;
     AsyncState* s = async_state(b);
+    if (!(s->flags & kAsyncStarted)) return;
+    AsyncCall* c = call_of(b);
+    if (c && c->provider) {
+        ProviderData d{b, 0, nullptr, c->context};
+        c->provider(OP_CANCEL, &d);
+    }
     s->flags |= kAsyncCancelled;
-    s->status = E_ABORT;
-    return S_OK;
+    async_complete(b, E_ABORT, s->result_size);
 }
 
 // mingw's headers do not define this one; the GDK's value is 0x8000000E.
@@ -272,6 +790,107 @@ static HRESULT async_get_result(XAsyncBlockLite* b, const void* identity, size_t
     return S_OK;
 }
 
+// -------------------------------------------------------------------------
+//  The rest of the task-queue surface
+// -------------------------------------------------------------------------
+
+static HRESULT queue_get_port(void* handle, uint32_t port_index, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    Queue* q = queue_of(handle);
+    if (!q || port_index > XTL_PORT_COMPLETION) return E_INVALIDARG;
+    *out = &q->ports[port_index];   // a port handle is the port itself
+    return S_OK;
+}
+
+static HRESULT queue_duplicate(void* handle, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    Queue* q = queue_of(handle);
+    if (!q) return E_INVALIDARG;
+    InterlockedIncrement(&q->refs);
+    *out = q;
+    return S_OK;
+}
+
+static bool queue_dispatch(void* handle, uint32_t port_index, uint32_t timeout_ms) {
+    Queue* q = queue_of(handle);
+    if (!q || port_index > XTL_PORT_COMPLETION) {
+        printf("xgameruntime: XTaskQueueDispatch -> false (unknown handle %p)\n", handle);
+        fflush(stdout);
+        return false;
+    }
+    if (q->ports[port_index].mode != XTL_DISPATCH_MANUAL) {
+        // Only a manual port is dispatched by hand; the GDK refuses this too
+        // rather than running a pool's work on the caller's thread.
+        printf("xgameruntime: XTaskQueueDispatch on a %s port -> false "
+               "(only manual ports are dispatched by hand)\n",
+               dispatch_mode_name(q->ports[port_index].mode));
+        fflush(stdout);
+        return false;
+    }
+    return port_dispatch_one(&q->ports[port_index], timeout_ms);
+}
+
+static HRESULT queue_terminate(void* handle, int wait, void* context,
+                               void (*callback)(void*)) {
+    Queue* q = queue_of(handle);
+    if (!q) return E_INVALIDARG;
+    for (Port& port : q->ports) {
+        if (!port.initialized) continue;
+        EnterCriticalSection(&port.cs);
+        port.stopping = true;
+        while (!port.ready.empty()) {
+            Task t = port.ready.front();
+            port.ready.pop_front();
+            LeaveCriticalSection(&port.cs);
+            t.fn(t.context, 1);   // canceled: the queue is going away
+            EnterCriticalSection(&port.cs);
+        }
+        port.delayed.clear();
+        WakeAllConditionVariable(&port.cv);
+        LeaveCriticalSection(&port.cs);
+    }
+    if (callback) {
+        // wait==1 is the honest path (the work above is already drained, so
+        // either way the callback runs after it); wait==0 in the GDK means
+        // "notify me after the queues drain on their own threads", which ours
+        // have already done here.
+        const int grade = wait ? GRADE_REAL : GRADE_RECORDED;
+        printf("xgameruntime: XTaskQueueTerminate(wait=%d) -> drained, terminated callback "
+               "invoked on the caller's thread grade=%s\n", wait, grade_name(grade));
+        fflush(stdout);
+        callback(context);
+    }
+    return S_OK;
+}
+
+static bool queue_get_process(void** out) {
+    if (!out) return false;
+    *out = g_process_queue;
+    return true;
+}
+
+static void queue_set_process(void* handle) {
+    Queue* q = queue_of(handle);
+    if (!q && handle) {
+        printf("xgameruntime: XTaskQueueSetCurrentProcessQueue(%p) -> refused "
+               "(not one of ours)\n", handle);
+        fflush(stdout);
+        return;
+    }
+    g_process_queue = q;
+}
+
+static bool queue_is_current_thread(void* handle) {
+    Queue* q = queue_of(handle);
+    if (!q) return false;
+    const DWORD me = GetCurrentThreadId();
+    for (const Port& port : q->ports)
+        if (port.worker_tid && port.worker_tid == me) return true;
+    return false;
+}
+
 // Dispatch for one family slot: name it, then either serve it or refuse it.
 static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void* a3,
                             void* a4, void* a5) {
@@ -279,11 +898,42 @@ static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void*
     if (self->is_async) {
         auto* block = reinterpret_cast<XAsyncBlockLite*>(a1);
         switch (slot) {
-        case 3:  return async_get_status(block);
+        case 3:  return async_get_status(block, static_cast<int>(reinterpret_cast<uintptr_t>(a2) != 0));
         case 4:  return async_get_result_size(block, reinterpret_cast<size_t*>(a2));
-        case 5:  return async_cancel(block);
+        case 5:  async_cancel(block);   // void in the GDK: no result to return
+                 return S_OK;
+        case 6:  return async_run(block, reinterpret_cast<AsyncWorkFn>(a2));
+        case 7:  return async_begin(block, a2, a3, reinterpret_cast<const char*>(a4),
+                                    reinterpret_cast<ProviderFn>(a5));
+        case 9:  return async_schedule(block, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)));
+        case 10: async_complete(block, static_cast<HRESULT>(reinterpret_cast<uintptr_t>(a2)),
+                                static_cast<size_t>(reinterpret_cast<uintptr_t>(a3)));
+                 return S_OK;
         case 11: return async_get_result(block, a2, reinterpret_cast<size_t>(a3), a4,
                                          reinterpret_cast<size_t*>(a5));
+        case 12: return XTaskQueueCreate(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a1)),
+                                        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)),
+                                        reinterpret_cast<void**>(a3));
+        case 13: // XTaskQueueCreateComposite: two ports from existing ports. Ours
+                 // are not separable handles, so this is refused by name.
+                 printf("xgameruntime: XASYNC::XTaskQueueCreateComposite -> E_NOTIMPL "
+                        "(composite ports are not separable here)\n");
+                 fflush(stdout);
+                 return E_NOTIMPL;
+        case 14: return queue_get_port(a1, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)),
+                                       reinterpret_cast<void**>(a3));
+        case 15: return queue_duplicate(a1, reinterpret_cast<void**>(a2));
+        case 18: return queue_submit_callback(a1,
+                                              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)),
+                                              0, a3, reinterpret_cast<void (*)(void*, bool)>(a4))
+                             ? S_OK : E_INVALIDARG;
+        case 19: return queue_submit_callback(a1,
+                                              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)),
+                                              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a3)),
+                                              a4, reinterpret_cast<void (*)(void*, bool)>(a5))
+                             ? S_OK : E_INVALIDARG;
+        case 22: return queue_terminate(a1, static_cast<int>(reinterpret_cast<uintptr_t>(a2) != 0),
+                                        a3, reinterpret_cast<void (*)(void*)>(a4));
         default: break;
         }
     }
@@ -291,6 +941,31 @@ static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void*
            self->name ? self->name : "?", name ? name : "unmapped", slot * 8);
     fflush(stdout);
     return E_NOTIMPL;
+}
+
+// Slots whose GDK return type is bool or void cannot go through gdk_dispatch:
+// x64 returns a bool in AL, so returning an HRESULT there would read as the low
+// byte of the HRESULT -- a true that looks like false. These have their own
+// thunks, and a refusal is still logged by name.
+static bool gdk_dispatch_bool(GdkObject* self, int slot, void* a1, void* a2, void* a3) {
+    if (slot == 16) return queue_dispatch(a1, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)),
+                                          static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a3)));
+    if (slot == 25) return queue_get_process(reinterpret_cast<void**>(a1));
+    if (slot == 29) return queue_is_current_thread(a1);
+    const char* name = self->methods ? method_name(self->methods, self->n_methods, slot) : nullptr;
+    printf("xgameruntime: %s::%s (slot offset 0x%02x) -> false (unimplemented)\n",
+           self->name ? self->name : "?", name ? name : "unmapped", slot * 8);
+    fflush(stdout);
+    return false;
+}
+
+static void gdk_dispatch_void(GdkObject* self, int slot, void* a1) {
+    if (slot == 17) { XTaskQueueCloseHandle(a1); return; }
+    if (slot == 26) { queue_set_process(a1); return; }
+    const char* name = self->methods ? method_name(self->methods, self->n_methods, slot) : nullptr;
+    printf("xgameruntime: %s::%s (slot offset 0x%02x) -> unhandled\n",
+           self->name ? self->name : "?", name ? name : "unmapped", slot * 8);
+    fflush(stdout);
 }
 
 // One thunk per slot, so a call can name the slot it landed on. Five arguments
@@ -303,12 +978,36 @@ static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void*
     }
 GDK_SLOT(3) GDK_SLOT(4) GDK_SLOT(5) GDK_SLOT(6) GDK_SLOT(7) GDK_SLOT(8)
 GDK_SLOT(9) GDK_SLOT(10) GDK_SLOT(11) GDK_SLOT(12) GDK_SLOT(13) GDK_SLOT(14)
-GDK_SLOT(15) GDK_SLOT(16) GDK_SLOT(17) GDK_SLOT(18) GDK_SLOT(19) GDK_SLOT(20)
-GDK_SLOT(21) GDK_SLOT(22) GDK_SLOT(23) GDK_SLOT(24) GDK_SLOT(25) GDK_SLOT(26)
-GDK_SLOT(27) GDK_SLOT(28) GDK_SLOT(29) GDK_SLOT(30) GDK_SLOT(31) GDK_SLOT(32)
+GDK_SLOT(15) GDK_SLOT(18) GDK_SLOT(19) GDK_SLOT(20)
+GDK_SLOT(21) GDK_SLOT(22) GDK_SLOT(23) GDK_SLOT(24)
+GDK_SLOT(27) GDK_SLOT(28)
+GDK_SLOT(30) GDK_SLOT(31) GDK_SLOT(32)
 GDK_SLOT(33) GDK_SLOT(34) GDK_SLOT(35) GDK_SLOT(36) GDK_SLOT(37) GDK_SLOT(38)
 GDK_SLOT(39) GDK_SLOT(40)
 #undef GDK_SLOT
+
+// 16 XTaskQueueDispatch, 25 XTaskQueueGetCurrentProcessQueue and 29
+// XTaskQueueIsCurrentThread are declared bool in the GDK, and 17/26 are void.
+// On x64 a bool comes back in AL: returning an HRESULT from a slot the caller
+// reads as bool would make S_OK (0) look like false. Hence their own thunks.
+// 29's recovered signature carries no argument (VIctory's module takes only the
+// family object); the GDK header declares a queue handle. Both readings are
+// served: the handle is read if it is one of ours, and the answer is a bool.
+static unsigned char gdk_slot16(GdkObject* self, void* a1, void* a2, void* a3, void*, void*) {
+    return gdk_dispatch_bool(self, 16, a1, a2, a3) ? 1 : 0;
+}
+static void gdk_slot17(GdkObject* self, void* a1, void*, void*, void*, void*) {
+    gdk_dispatch_void(self, 17, a1);
+}
+static unsigned char gdk_slot25(GdkObject* self, void* a1, void*, void*, void*, void*) {
+    return gdk_dispatch_bool(self, 25, a1, nullptr, nullptr) ? 1 : 0;
+}
+static void gdk_slot26(GdkObject* self, void* a1, void*, void*, void*, void*) {
+    gdk_dispatch_void(self, 26, a1);
+}
+static unsigned char gdk_slot29(GdkObject* self, void* a1, void*, void*, void*, void*) {
+    return gdk_dispatch_bool(self, 29, a1, nullptr, nullptr) ? 1 : 0;
+}
 
 static const void* GDK_VTBL[] = {
     (const void*)&gdk_qi,  (const void*)&gdk_addref, (const void*)&gdk_release,
