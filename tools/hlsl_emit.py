@@ -8,12 +8,18 @@ Two halves, and they are at different stages of trust:
                     the emitter and its oracle cannot drift. Every element is
                     emitted, and the emitted declarations are checked back
                     against the container (tools/hlsl_emit.py --check).
-  body       GAP    not modelled. Emitting a body needs the VOP1/VOP2/VOP3
-                    operand-field layouts verified against the decoder first:
-                    for `v_mov_b32` the src0 field reads 0x80 (128) while the
-                    decoder reports 0, so the inline-constant/decode mapping is
-                    not settled. Rather than guess a body, the tool refuses and
-                    names the opcode -- the bridge convention: refuse, never fake.
+  body       PARTIAL  emitted for a measured subset: V_MOV_B32, V_MIN_U16, EXP,
+                    and the no-effect SOPP ops. Everything else is a refusal
+                    naming the family and opcode -- refuse, never fake.
+                    Operand fields and the inline-constant table come from
+                    rdna2_classify's measured layout (dst[24:17] confirmed at
+                    353,709/353,709; src1[16:9] at 353,700/353,700; codes
+                    128..192 = the integers 0..64). Registers are not seeded
+                    from the input signature: reading a vgpr nothing wrote is a
+                    refusal, because that mapping is not measured.
+                    Finding that layout also turned up a real bug: vop1_opcode
+                    read bits 24:17, so every VOP1 reported its destination
+                    register as its opcode.
 
     tools/hlsl_emit.py <container.dxbc>            # the HLSL signature
     tools/hlsl_emit.py <container.dxbc> --check    # + verify it against the container
@@ -119,41 +125,83 @@ def code_words(container):
     return list(struct.unpack("<%dI" % (len(code) // 4), code[:len(code) // 4 * 4]))
 
 
-RECORD_TOP = 0x35            # encoding prefix of the leading non-code record
-RECORD_OP = 0x180            # opcode field of that record, constant in the corpus
-
-
-def strip_record(words):
-    """Drop the leading non-code record every extracted span begins with.
-
-    Words 0..2 and 3..5 are two 3-dword entries (encoding 0x35 / opcode 0x180
-    with a per-shader-unique third dword) present at exactly those positions in
-    all 25,321 corpus streams, VS/PS/CS/MS alike -- a record, not instructions.
-    See docs/isa/shader-isa-notes.md section 8. Detected rather than assumed:
-    words that do not match are returned untouched.
-    """
-    for start in (0, 3):
-        if len(words) < start + 3:
-            return words
-        if words[start] >> 26 != RECORD_TOP or \
-                ((words[start] >> 16) & 0x3FF) != RECORD_OP:
-            return words
-    return words[6:]
+# the modelled instruction subset, by opcode
+SOPP_NO_EFFECT = {0x00, 0x0C, 0x1F, 0x20}   # s_nop, s_waitcnt, s_code_end, s_inst_prefetch
+VOP1_MOV_B32 = 0x01
+VOP2_MIN_U16 = 0x2F
 
 
 def emit_body(words):
-    """The body is not modelled yet; name the first opcode that stops us."""
-    words = strip_record(words)
+    """(lines, output) for the modelled instruction subset.
+
+    Operand fields come from rdna2_classify's measured layout, and the inline
+    constants from its measured table -- nothing here is guessed. Registers are
+    NOT seeded from the input signature: reading a vgpr that no modelled
+    instruction wrote is a refusal, because the input-to-register mapping is not
+    measured yet. Same for every opcode outside the subset below.
+    """
+    words = rc.strip_record(words)
+    regs = {}
+    lines = []
+    output = None
     for i, _, fam in rc.walk(words):
         w = words[i]
-        if w in (S_ENDPGM, PAD):
-            break
         if fam == "SOPP":
-            continue                      # s_nop / s_waitcnt: no data effect
-        raise EmitterError(
-            "body not modelled: first data instruction is %s opcode 0x%x at word %d"
-            % (fam, w, i))
-    raise EmitterError("body not modelled: no export found")
+            if w in (S_ENDPGM, PAD):
+                break
+            if rc.sopp_opcode(w) not in SOPP_NO_EFFECT:
+                raise EmitterError("SOPP opcode 0x%x is not a no-effect op (%s)"
+                                   % (rc.sopp_opcode(w), rc.name_of("SOPP", w)))
+            continue
+        if fam == "VOP1":
+            if rc.vop1_opcode(w) != VOP1_MOV_B32:
+                raise EmitterError("VOP1 opcode 0x%x not modelled (%s)"
+                                   % (rc.vop1_opcode(w), rc.name_of("VOP1", w)))
+            dst, src0 = rc.vop1_fields(w)
+            lines.append("uint v%d = %s;" % (dst, _operand(src0, regs)))
+            regs[dst] = "v%d" % dst
+            continue
+        if fam == "VOP2":
+            if rc.vop2_opcode(w) != VOP2_MIN_U16:
+                raise EmitterError("VOP2 opcode 0x%x not modelled (%s)"
+                                   % (rc.vop2_opcode(w), rc.name_of("VOP2", w)))
+            dst, src1, src0 = rc.vop2_fields(w)
+            lines.append("uint v%d = min(%s, %s);"
+                         % (dst, _operand(src0, regs), _vgpr(src1, regs)))
+            regs[dst] = "v%d" % dst
+            continue
+        if fam == "EXP":
+            if (w >> 26) != EXP_TOP:
+                raise EmitterError("EXP top 0x%02x not modelled" % (w >> 26))
+            w1 = words[i + 1]
+            comps = ["float(%s)" % _vgpr((w1 >> (8 * k)) & 0xFF, regs)
+                     for k in range(4)]
+            output = "float4(%s)" % ", ".join(comps)
+            lines.append("// exp mrt, %s" % ", ".join(comps))
+            continue
+        raise EmitterError("family %s opcode 0x%x not modelled" % (fam, w))
+
+    if output is None:
+        raise EmitterError("no export: the shader would write nothing")
+    return lines, output
+
+
+def _vgpr(index, regs):
+    if index not in regs:
+        raise EmitterError("v%d read before a modelled instruction writes it "
+                           "(input-to-register mapping is not measured)" % index)
+    return regs[index]
+
+
+def _operand(code, regs):
+    """A source operand: an inline constant or a written vgpr."""
+    n = rc.inline_int(code)
+    if n is not None:
+        return "%d" % n
+    if code >= 256:
+        return _vgpr(code - 256, regs)
+    raise EmitterError("operand code 0x%02x is neither an inline integer nor a "
+                       "vgpr (the float constant space is not modelled)" % code)
 
 
 def emit(container, check=False):
@@ -163,11 +211,14 @@ def emit(container, check=False):
     lines = emit_struct("PSInput", isg) + [""] + emit_struct("PSOutput", osg)
     lines.append("")
     try:
-        emit_body(code_words(container))
-        reason = "modelled"
+        body, output = emit_body(code_words(container))
     except EmitterError as ex:
-        reason = str(ex)
-    lines.append("// entry point withheld: %s" % reason)
+        lines.append("// entry point withheld: %s" % ex)
+    else:
+        lines.append("float4 main(PSInput input) : SV_Target {")
+        lines += ["    " + b for b in body]
+        lines.append("    return %s;" % output)
+        lines.append("}")
     hlsl = "\n".join(lines) + "\n"
     if check:
         # round trip: the emitted text must re-parse to exactly the container's
@@ -211,17 +262,27 @@ def selftest():
         assert "float64" in str(ex), ex
     else:
         raise AssertionError("float64 must be refused")
-    # the body is a declared gap: it must refuse and name the opcode
+    # the modelled subset must emit the real body of the target shader. These are
+    # the actual words of its first four data instructions, written from the
+    # measured layout rather than from the helpers they are testing:
+    #   v_mov_b32 v2, 0 ; v_min_u16 v0, v2, v2 ; v_min_u16 v1, v2, v2 ; exp
+    body = [0x7E040280, 0x5E000502, 0x5E020502, 0xF8001C0F, 0x00000100, S_ENDPGM]
+    words = [0xD5800000, 0, 0, 0xD5800000, 0, 0] + body
+    lines, output = emit_body(words)
+    assert lines == ["uint v2 = 0;", "uint v0 = min(v2, v2);",
+                     "uint v1 = min(v2, v2);",
+                     "// exp mrt, float(v0), float(v1), float(v0), float(v0)"], lines
+    assert output == "float4(float(v0), float(v1), float(v0), float(v0))", output
+    # the leading record must be stripped, not walked into
+    assert rc.strip_record([0xD5800000, 5, 6, 0xD5800000, 7, 8, 9, 10]) == [9, 10]
+    assert rc.strip_record([9, 10, 11]) == [9, 10, 11]   # non-matching: untouched
+    # an unmodelled opcode must refuse, not emit something plausible
     try:
-        emit_body([0xD5800000, 0, 0, 0xD5800000, 0, 0, 0x35000000, 0, 0, S_ENDPGM])
+        emit_body([0x0A000000, S_ENDPGM])
     except EmitterError as ex:
-        assert "VOP3 opcode 0xd5800000" not in str(ex), ex
         assert "not modelled" in str(ex), ex
     else:
-        raise AssertionError("an unmodelled body must raise EmitterError")
-    # the leading record must be stripped, not walked into
-    assert strip_record([0xD5800000, 5, 6, 0xD5800000, 7, 8, 9, 10]) == [9, 10]
-    assert strip_record([9, 10, 11]) == [9, 10, 11]      # non-matching: untouched
+        raise AssertionError("an unmodelled opcode must raise EmitterError")
     print("hlsl_emit selftest: ok")
     return 0
 

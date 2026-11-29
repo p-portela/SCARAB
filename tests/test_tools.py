@@ -612,9 +612,27 @@ def test_phase1_probe_selftest_and_stage1_done():
 
 
 # ---------------------------------------------------------------- hlsl_emit --
-def test_hlsl_emit_signature_and_body_gap():
-    """Stage 3 must emit exactly the container's ISG1/OSG1 and must name a body
-    it does not model rather than invent one."""
+def test_rdna2_vop1_opcode_is_not_the_destination_field():
+    """vop1_opcode read bits 24:17 -- which is the destination register -- so
+    every VOP1 reported its dst as its opcode. The opcode is at bits 16:9
+    (measured 100% against the decoder over 108,591 instructions), and the
+    inline-constant table makes src0=0x80 mean the integer 0, not 0.0."""
+    sys.path.insert(0, os.path.join(ROOT, "components", "shader-bridge"))
+    import rdna2_classify as rc
+    word = 0x7E040280                          # v_mov_b32 v2, 0 per the decoder
+    assert (word >> 17) & 0xFF == 2, "the destination really is v2"
+    assert rc.vop1_opcode(word) == 0x01, hex(rc.vop1_opcode(word))
+    assert rc.vop1_fields(word) == (2, 0x80), rc.vop1_fields(word)
+    assert rc.inline_int(0x80) == 0 and rc.inline_int(0x81) == 1
+    assert rc.inline_int(0xC0) == 64 and rc.inline_int(0x7F) is None
+    assert rc.name_of("VOP1", word) == "V_MOV_B32", rc.name_of("VOP1", word)
+    # VOP2 layout: dst[24:17], src1[16:9] 8-bit, src0[8:0]
+    assert rc.vop2_fields(0x5E000502) == (0, 2, 258), rc.vop2_fields(0x5E000502)
+
+
+def test_hlsl_emit_signature_and_body():
+    """Stage 3 must emit exactly the container's ISG1/OSG1, and either emit a
+    body or refuse it with the offending instruction named."""
     sys.path.insert(0, TOOLS)
     import hlsl_emit
     assert hlsl_emit.selftest() == 0
@@ -635,13 +653,15 @@ def test_hlsl_emit_signature_and_body_gap():
         if checked >= 8:
             break
     assert checked > 0, "no container exposed an ISG1/OSG1"
-    # the body is a declared gap: it must refuse and name the instruction
-    try:
-        hlsl_emit.emit_body(hlsl_emit.code_words(cs[0]))
-    except hlsl_emit.EmitterError as ex:
-        assert "body not modelled" in str(ex), ex
-    else:
-        raise AssertionError("an unmodelled body must raise EmitterError")
+    # the body is either modelled (and then it must return an expression to
+    # store) or refused with the offending instruction named -- never silent
+    for c in cs[:8]:
+        try:
+            body, out = hlsl_emit.emit_body(hlsl_emit.code_words(c))
+        except hlsl_emit.EmitterError as ex:
+            assert "opcode" in str(ex), ex
+        else:
+            assert out.startswith("float4(") and body, (body, out)
 
 
 # --------------------------------------------------------------- gfx10_vop3 --

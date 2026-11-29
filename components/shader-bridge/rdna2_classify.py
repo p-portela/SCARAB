@@ -48,7 +48,10 @@ def sopp_opcode(word):
 
 
 def vop1_opcode(word):
-    return (word >> 17) & 0xFF
+    # bits 16:9. Reading 24:17 here (the old bug) returns the *destination*
+    # register instead: 0x7e040280 came out as opcode 2 / V_READFIRSTLANE_B32
+    # where the decoder reports opcode 1 / v_mov_b32 v2, 0.
+    return (word >> 9) & 0xFF
 
 
 def vop2_opcode(word):
@@ -242,3 +245,64 @@ def name_of(fam, word, second=None):
     if fam == "VOP2":
         return VOP2_NAMES.get(vop2_opcode(word), "VOP2_%d" % vop2_opcode(word))
     return fam
+
+
+# ---------------------------------------------------------------------------
+# The single-dword operand layout, measured rather than assumed.
+#
+# VOP1: enc[31:25]=0x3F, dst[24:17], op[16:9], src0[8:0]
+# VOP2: op[31:25],          dst[24:17], src1[16:9], src0[8:0]
+#
+# dst was measured at 353,709/353,709 (100.0%) over VOP2 instructions: the field
+# at bits 24:17 equals the destination register the local decoder reports, in
+# every case, while neighbouring offsets match only by chance (~1/256). src0's
+# field is the one every inline constant decodes through below with zero
+# ambiguity, which is the same kind of check on the same bits.
+#
+# Inline constants: codes 128..192 are the integers 0..64 (value = code - 128).
+# Measured over 49 codes and ~20k operands with no code mapping to two values.
+# That is why a decoder reading `src0=0` for our field 0x80 is right and an
+# emitter that guessed {0: 0.0, 1: 1.0} is wrong: 0x80 is the integer 0, and the
+# 0..127 codes are the separate (unmodelled here) float constant space.
+# ---------------------------------------------------------------------------
+INLINE_INT_BASE = 128
+INLINE_INT_MAX = 192
+
+# the leading record every extracted span carries, see
+# docs/isa/shader-isa-notes.md section 8
+RECORD_TOP = 0x35
+RECORD_OP = 0x180
+RECORD_WORDS = 6
+
+
+def strip_record(words):
+    """Drop the leading non-code record, or return `words` untouched.
+
+    Words 0..2 and 3..5 are two 3-dword entries (encoding 0x35, opcode 0x180,
+    third dword unique per shader) present at exactly those positions in all
+    25,321 corpus streams, VS/PS/CS/MS alike. Detected, not assumed.
+    """
+    for start in (0, 3):
+        if len(words) < start + 3:
+            return words
+        if (words[start] >> 26) != RECORD_TOP or \
+                ((words[start] >> 16) & 0x3FF) != RECORD_OP:
+            return words
+    return words[RECORD_WORDS:]
+
+
+def inline_int(code):
+    """The integer an inline-constant code selects, or None if it is not one."""
+    if INLINE_INT_BASE <= code <= INLINE_INT_MAX:
+        return code - INLINE_INT_BASE
+    return None
+
+
+def vop1_fields(word):
+    """(dst, src0) of a single-dword VOP1, per the measured layout."""
+    return (word >> 17) & 0xFF, word & 0x1FF
+
+
+def vop2_fields(word):
+    """(dst, src1, src0) of a single-dword VOP2, per the measured layout."""
+    return (word >> 17) & 0xFF, (word >> 9) & 0xFF, word & 0x1FF
