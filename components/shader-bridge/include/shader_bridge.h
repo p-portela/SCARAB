@@ -92,6 +92,14 @@ const char* scarab_shader_chain_status(void);
 int scarab_shader_binding_manifest(const void* fssm, size_t fssm_size,
                                    char* out, size_t out_capacity);
 
+// The shader stage, derived from the name prefix carried in the FSSM tail (the
+// FSSM -> ShaderBinary front end sets `stage` this way; docs/shader-abi-notes.md
+// work item 1). Returns SCARAB_SHADER_STAGE_UNKNOWN if it cannot be determined.
+XtlShaderStage scarab_shader_stage_of(const void* fssm, size_t fssm_size);
+
+// Human-readable stage name, for logs and manifests. Never NULL.
+const char* scarab_shader_stage_name(XtlShaderStage stage);
+
 #ifdef __cplusplus
 }
 #endif

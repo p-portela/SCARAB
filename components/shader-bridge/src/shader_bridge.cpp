@@ -227,46 +227,108 @@ extern "C" const char* scarab_shader_chain_status(void) {
 //   +                   name bytes
 // Verified against every FSSM payload in hand and against docs/fssm-analysis.md;
 // tools/fssm_bindings.py is the same extraction in Python.
-extern "C" int scarab_shader_binding_manifest(const void* fssm, std::size_t fssm_size,
-                                              char* out, std::size_t out_capacity) {
-    if (out && out_capacity) out[0] = '\0';
-    if (!out || out_capacity < 16) return 1;
 
-    const std::uint8_t* p = (const std::uint8_t*)fssm;
-    if (!fssm || fssm_size < 0xF8 || rd_u32(p) != kFssmMagic) return 2;
+// Locate the length-prefixed shader name in the tail. 0 on success.
+static int find_shader_name(const std::uint8_t* p, std::size_t fssm_size,
+                            char* out, std::size_t out_capacity) {
+    if (!p || !out || out_capacity == 0 || fssm_size < 0xF8) return 1;
+    if (rd_u32(p) != kFssmMagic) return 1;
     const std::uint64_t code_off = rd_u64(p + 0xC0);
     const std::uint64_t code_end = rd_u64(p + 0xE8);
-    if (code_end > fssm_size || code_end < code_off + kCodeSubHeaderBytes) return 3;
+    if (code_end > fssm_size || code_end < code_off + kCodeSubHeaderBytes) return 2;
 
     const std::uint8_t* tail = p + code_end;
     const std::size_t tail_len = (std::size_t)(fssm_size - code_end);
-
     std::size_t pad = 0;
     while (pad * 4 + 4 <= tail_len && rd_u32(tail + pad * 4) == kCodeEnd) ++pad;
-
     const std::uint8_t* body = tail + pad * 4;
     const std::size_t body_len = tail_len - pad * 4;
 
-    // find the dword-aligned 0xFFFFFFFF marker
     std::size_t marker = (std::size_t)-1;
     for (std::size_t i = 0; i + 4 <= body_len; i += 4) {
         if (rd_u32(body + i) == 0xFFFFFFFFu) { marker = i; break; }
     }
-    if (marker == (std::size_t)-1) return 4;
-    if (marker + 12 > body_len) return 5;
-
+    if (marker == (std::size_t)-1 || marker + 12 > body_len) return 3;
     const std::uint16_t name_len = (std::uint16_t)(body[marker + 10] |
                                                    ((std::uint16_t)body[marker + 11] << 8));
-    if (marker + 12 + name_len > body_len) return 6;
-
-    char name[128];
-    const std::size_t copy = name_len < sizeof(name) - 1 ? name_len : sizeof(name) - 1;
-    std::memcpy(name, body + marker + 12, copy);
-    name[copy] = '\0';
-
-    std::snprintf(out, out_capacity,
-                  "version=0x%x code_words=%zu binding_bytes=%zu name=%s",
-                  rd_u32(p + 4), (std::size_t)((code_end - (code_off + kCodeSubHeaderBytes)) / 4),
-                  marker, name);
+    if (marker + 12 + name_len > body_len) return 4;
+    const std::size_t copy = name_len < out_capacity - 1 ? name_len : out_capacity - 1;
+    std::memcpy(out, body + marker + 12, copy);
+    out[copy] = '\0';
     return 0;
+}
+
+extern "C" int scarab_shader_binding_manifest(const void* fssm, std::size_t fssm_size,
+                                              char* out, std::size_t out_capacity) {
+    if (out && out_capacity) out[0] = '\0';
+    if (!out || out_capacity < 16) return 1;
+    const std::uint8_t* p = (const std::uint8_t*)fssm;
+    char name[128] = {0};
+    const int nr = find_shader_name(p, fssm_size, name, sizeof(name));
+    if (nr != 0) return nr;
+
+    const std::uint64_t code_off = rd_u64(p + 0xC0);
+    const std::uint64_t code_end = rd_u64(p + 0xE8);
+    // The binding byte length is the distance from the end of the trailing pad to
+    // the name marker; recompute it here rather than return it from the helper.
+    std::size_t pad = 0;
+    {
+        const std::uint8_t* tail = p + code_end;
+        const std::size_t tail_len = (std::size_t)(fssm_size - code_end);
+        while (pad * 4 + 4 <= tail_len && rd_u32(tail + pad * 4) == kCodeEnd) ++pad;
+        const std::uint8_t* body = tail + pad * 4;
+        std::size_t marker = (std::size_t)-1;
+        for (std::size_t i = 0; i + 4 <= tail_len - pad * 4; i += 4) {
+            if (rd_u32(body + i) == 0xFFFFFFFFu) { marker = i; break; }
+        }
+        if (marker == (std::size_t)-1) return 5;
+        std::snprintf(out, out_capacity,
+                      "version=0x%x stage=%s code_words=%zu binding_bytes=%zu name=%s",
+                      rd_u32(p + 4), scarab_shader_stage_name(scarab_shader_stage_of(fssm, fssm_size)),
+                      (std::size_t)((code_end - (code_off + kCodeSubHeaderBytes)) / 4),
+                      marker, name);
+    }
+    return 0;
+}
+
+extern "C" const char* scarab_shader_stage_name(XtlShaderStage stage) {
+    switch (stage) {
+    case SCARAB_SHADER_STAGE_VS:  return "vs";
+    case SCARAB_SHADER_STAGE_PS:  return "ps";
+    case SCARAB_SHADER_STAGE_GS:  return "gs";
+    case SCARAB_SHADER_STAGE_HS:  return "hs";
+    case SCARAB_SHADER_STAGE_DS:  return "ds";
+    case SCARAB_SHADER_STAGE_CS:  return "cs";
+    case SCARAB_SHADER_STAGE_MS:  return "ms";
+    case SCARAB_SHADER_STAGE_AS:  return "as";
+    case SCARAB_SHADER_STAGE_RAY: return "ray";
+    default:                      return "unknown";
+    }
+}
+
+extern "C" XtlShaderStage scarab_shader_stage_of(const void* fssm, std::size_t fssm_size) {
+    char name[128] = {0};
+    if (find_shader_name((const std::uint8_t*)fssm, fssm_size, name, sizeof(name)) != 0)
+        return SCARAB_SHADER_STAGE_UNKNOWN;
+
+    // The stage is the name's first '_'-delimited token. Mapping per the corpus
+    // prefixes (docs/shader-library.md); anything unrecognised is UNKNOWN rather
+    // than guessed.
+    char tok[8] = {0};
+    std::size_t i = 0;
+    while (i < sizeof(tok) - 1 && name[i] && name[i] != '_') { tok[i] = name[i]; ++i; }
+    tok[i] = '\0';
+
+    struct { const char* p; XtlShaderStage s; } table[] = {
+        {"VS", SCARAB_SHADER_STAGE_VS}, {"PS", SCARAB_SHADER_STAGE_PS},
+        {"GS", SCARAB_SHADER_STAGE_GS}, {"HS", SCARAB_SHADER_STAGE_HS},
+        {"DS", SCARAB_SHADER_STAGE_DS}, {"CS", SCARAB_SHADER_STAGE_CS},
+        {"MS", SCARAB_SHADER_STAGE_MS}, {"MSNC", SCARAB_SHADER_STAGE_MS},
+        {"MSR", SCARAB_SHADER_STAGE_MS}, {"APS", SCARAB_SHADER_STAGE_AS},
+        {"AMS", SCARAB_SHADER_STAGE_AS}, {"AMSNC", SCARAB_SHADER_STAGE_AS},
+    };
+    for (const auto& e : table) {
+        if (std::strcmp(tok, e.p) == 0) return e.s;
+    }
+    return SCARAB_SHADER_STAGE_UNKNOWN;
 }

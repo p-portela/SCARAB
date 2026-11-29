@@ -180,11 +180,16 @@ static bool shader_seam_selftest() {
               st.instruction_count == 2 && st.decoded == 0 &&
               st.undecoded == st.instruction_count;
 
-    // binding manifest: name + binding byte length recovered
+    // binding manifest: name + binding byte length + derived stage
     char man[256] = {0};
     int mr = scarab_shader_binding_manifest(fssm, sizeof(fssm), man, sizeof(man));
     ok = ok && mr == 0 && strstr(man, "PS_SeamTest_abcdef00_Wrapped") != nullptr &&
-         strstr(man, "binding_bytes=8") != nullptr;
+         strstr(man, "binding_bytes=8") != nullptr && strstr(man, "stage=ps") != nullptr;
+
+    // stage derivation from the name prefix (the FSSM -> ShaderBinary front end
+    // sets `stage` this way)
+    ok = ok && scarab_shader_stage_of(fssm, sizeof(fssm)) == SCARAB_SHADER_STAGE_PS;
+    ok = ok && strcmp(scarab_shader_stage_name(SCARAB_SHADER_STAGE_MS), "ms") == 0;
 
     // translate must refuse with a non-empty, named diagnostic
     char diag[256] = {0};
