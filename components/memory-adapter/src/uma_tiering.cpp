@@ -281,8 +281,15 @@ uint64_t scarab_residency_add(XtlResidencyManager* rm, void* pageable,
     e.pinned = p.pinned;
     e.demotable = p.demotable;
     e.priority = priority_for(p);
+    e.priority_home = e.priority;
     e.resident = 0;
     e.id = rm->next_id++;
+    // The placement loses the REQUIRED/PREFERRED distinction for the standard
+    // band, so record it here: M7's heuristic must not override a title that
+    // explicitly required standard bandwidth. Same flag test as the placement
+    // policy's `required` (XTL_XMEM_BAND_ANY without _PREF).
+    e.band_required = (intent->xmem_flags & XTL_XMEM_BAND_ANY) != 0 &&
+                      (intent->xmem_flags & XTL_XMEM_BAND_PREF) == 0;
     rm->count++;
 
     scarab_band_model_account(&rm->model, (int)p.band, intent->size, 1);
@@ -410,6 +417,104 @@ int scarab_residency_trim(XtlResidencyManager* rm, uint64_t want_bytes) {
     if (released < want_bytes) {
         rm->refusals++;
         log_line("TrimShortfall", XTL_GRADE_REFUSED, 0, XTL_BAND_STANDARD, released, &rm->model);
+    }
+    return (int)rm->decisions - start;
+}
+
+// ---------------------------------------------------------------------------
+// M7: hot-promotion (T04 step 7; memory-strategy risk 3)
+//
+// A STANDARD-band allocation the GPU reads every frame sits in system RAM and
+// costs a PCIe crossing per read. The mitigation the plan calls for is to count
+// those references and move the hot ones into VRAM. Notes on the shape:
+//
+//  - Only entries the placement marked demotable and the title did NOT require
+//    are candidates: an explicit REQUIRED is not ours to override.
+//  - The band model is the cap. Promotion happens only while the optimal band
+//    has room for the whole allocation, so M7 can never push the manager over
+//    budget behind enforce_budget's back.
+//  - Only entries M7 promoted are demoted by M7 (the `promoted` flag), so a
+//    title's own optimal-band allocation is left to enforce_budget.
+// ---------------------------------------------------------------------------
+
+void scarab_residency_set_hot_promotion(XtlResidencyManager* rm, int enabled,
+                                        uint32_t threshold) {
+    if (!rm) return;
+    rm->hot_promotion = enabled ? 1u : 0u;
+    rm->hot_threshold = threshold ? threshold : XTL_HOT_TOUCH_THRESHOLD_DEFAULT;
+    // Whatever the switch does, it must not orphan a promotion it will no
+    // longer maintain: hand anything we promoted back to the system-RAM band.
+    for (uint32_t i = 0; i < rm->count; i++) {
+        XtlResidencyEntry& e = rm->entries[i];
+        e.touches = 0;
+        if (!e.promoted) continue;
+        evict_entry(rm, e);
+        e.promoted = 0;
+        e.priority = e.priority_home;
+        device_set_priority(rm, e.pageable, e.priority);
+    }
+}
+
+int scarab_residency_touch(XtlResidencyManager* rm, uint64_t id) {
+    if (!rm || !rm->hot_promotion) return -1;
+    for (uint32_t i = 0; i < rm->count; i++) {
+        if (rm->entries[i].id != id) continue;
+        rm->entries[i].touches++;
+        return 0;
+    }
+    return -1;
+}
+
+// Move one entry from the system-RAM band into VRAM. Accounting first, so a
+// failed device call cannot leave the bands disagreeing with the entry.
+static int promote_hot(XtlResidencyManager* rm, XtlResidencyEntry& e) {
+    if (rm->device.make_resident && device_make_resident(rm, e.pageable) != 0) {
+        rm->refusals++;
+        log_line("PromoteHotFail", XTL_GRADE_REFUSED, e.id, e.band, e.size, &rm->model);
+        return -1;
+    }
+    if (rm->device.make_resident) {
+        log_line("PromoteHot", XTL_GRADE_REAL, e.id, e.band, e.size, &rm->model);
+    } else {
+        rm->recorded++;
+        log_line("PromoteHot", XTL_GRADE_RECORDED, e.id, e.band, e.size, &rm->model);
+    }
+    scarab_band_model_account(&rm->model, XTL_BAND_STANDARD, e.size, 0);
+    scarab_band_model_account(&rm->model, XTL_BAND_OPTIMAL, e.size, 1);
+    e.band = XTL_BAND_OPTIMAL;
+    e.promoted = 1;
+    e.resident = 1;
+    e.priority = XTL_RESIDENCY_PRIORITY_HIGH;
+    device_set_priority(rm, e.pageable, e.priority);
+    rm->promotions++;
+    rm->decisions++;
+    return 0;
+}
+
+int scarab_residency_end_frame(XtlResidencyManager* rm) {
+    if (!rm) return -1;
+    int start = (int)rm->decisions;
+    for (uint32_t i = 0; i < rm->count; i++) {
+        XtlResidencyEntry& e = rm->entries[i];
+        if (e.promoted) {
+            if (rm->hot_promotion && e.touches == 0) {
+                // Was hot, this frame it was not: give the VRAM back.
+                evict_entry(rm, e);
+                e.promoted = 0;
+                e.priority = e.priority_home;
+                device_set_priority(rm, e.pageable, e.priority);
+            }
+        } else if (rm->hot_promotion && e.band == XTL_BAND_STANDARD &&
+                   !e.band_required && e.touches >= rm->hot_threshold) {
+            if (rm->model.optimal_used + e.size <= rm->model.optimal_limit) {
+                promote_hot(rm, e);
+            } else {
+                rm->refusals++;
+                log_line("PromoteHotNoRoom", XTL_GRADE_REFUSED, e.id, e.band, e.size,
+                         &rm->model);
+            }
+        }
+        e.touches = 0;
     }
     return (int)rm->decisions - start;
 }

@@ -244,6 +244,76 @@ int main() {
               "trim evicted the lowest-priority (LOW) entry first");
     }
 
+    // --- M7: hot-promotion (T04 step 7; memory-strategy risk 3) ---
+    {
+        MockDevice dev; memset(&dev, 0, sizeof(dev));
+        XtlResidencyDevice vd;
+        vd.ctx = &dev;
+        vd.make_resident = mock_make_resident;
+        vd.evict = mock_evict;
+        vd.set_priority = mock_set_priority;
+
+        XtlResidencyManager rh;
+        scarab_residency_init(&rh, &vd);
+        scarab_residency_set_budget(&rh, 8 * kGiB, kNonLocal);  // optimal_limit 6.8 GiB
+
+        XtlAllocIntent pref_std; memset(&pref_std, 0, sizeof(pref_std));
+        pref_std.xmem_flags = 0x180; pref_std.graphics = 1; pref_std.size = 1 * kGiB;
+        XtlAllocIntent req_std; memset(&req_std, 0, sizeof(req_std));
+        req_std.xmem_flags = 0x80; req_std.graphics = 1; req_std.size = 1 * kGiB;
+        XtlAllocIntent big_pref; memset(&big_pref, 0, sizeof(big_pref));
+        big_pref.xmem_flags = 0x180; big_pref.graphics = 1; big_pref.size = 7 * kGiB;
+
+        uint64_t id_hot = scarab_residency_add(&rh, (void*)0x6000, &pref_std);
+        uint64_t id_req = scarab_residency_add(&rh, (void*)0x7000, &req_std);
+        uint64_t id_big = scarab_residency_add(&rh, (void*)0x8000, &big_pref);
+        check(rh.model.standard_used == 9 * kGiB && rh.model.optimal_used == 0,
+              "all three start in the system-RAM band");
+
+        check(rh.hot_promotion == 0 && scarab_residency_touch(&rh, id_hot) == -1,
+              "M7 is off by default and refuses to count references");
+        scarab_residency_set_hot_promotion(&rh, 1, 3);
+        check(rh.hot_threshold == 3, "threshold installed");
+
+        for (int i = 0; i < 3; i++) scarab_residency_touch(&rh, id_hot);
+        check(scarab_residency_end_frame(&rh) == 1 && rh.promotions == 1,
+              "exactly one promotion: touched at threshold, and only that entry");
+        check(rh.entries[0].band == XTL_BAND_OPTIMAL && rh.entries[0].promoted == 1 &&
+              rh.entries[0].priority == XTL_RESIDENCY_PRIORITY_HIGH,
+              "promoted into the optimal band at HIGH priority");
+        check(rh.model.optimal_used == 1 * kGiB && rh.model.standard_used == 8 * kGiB,
+              "the charge moved out of the standard band, not copied");
+        check(dev.make_resident_calls == 1 && dev.set_priority_calls == 1,
+              "promotion went through the device (grade=real)");
+
+        // The band model is the cap: a hot allocation that does not fit is refused.
+        uint64_t refusals_before = rh.refusals;
+        for (int i = 0; i < 3; i++) scarab_residency_touch(&rh, id_big);
+        scarab_residency_end_frame(&rh);
+        check(rh.refusals > refusals_before && rh.entries[2].band == XTL_BAND_STANDARD &&
+              rh.promotions == 1,
+              "hot but no room left in the optimal band: refused, not forced over budget");
+
+        // An explicit REQUIRED is not ours to override, however hot it is.
+        for (int i = 0; i < 5; i++) scarab_residency_touch(&rh, id_req);
+        scarab_residency_end_frame(&rh);
+        check(rh.entries[1].band == XTL_BAND_STANDARD && rh.promotions == 1,
+              "a REQUIRED standard-band entry is never promoted");
+
+        // Idle: the promotion goes back, with the placement's priority restored.
+        scarab_residency_end_frame(&rh);
+        check(rh.entries[0].band == XTL_BAND_STANDARD && rh.entries[0].promoted == 0 &&
+              rh.entries[0].priority == XTL_RESIDENCY_PRIORITY_NORMAL &&
+              rh.model.optimal_used == 0,
+              "an idle promotion is demoted back and its home priority restored");
+
+        scarab_residency_set_hot_promotion(&rh, 0, 0);
+        check(rh.hot_promotion == 0 &&
+              rh.hot_threshold == XTL_HOT_TOUCH_THRESHOLD_DEFAULT &&
+              scarab_residency_touch(&rh, id_hot) == -1,
+              "disabling restores the default threshold and stops counting");
+    }
+
     // --- a headless manager books decisions as recorded ---
     {
         XtlResidencyManager rm;

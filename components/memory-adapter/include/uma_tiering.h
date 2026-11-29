@@ -164,6 +164,10 @@ typedef struct XtlResidencyEntry {
     uint32_t priority;
     uint32_t resident;
     uint64_t id;
+    uint32_t touches;  // GPU references counted this frame (M7)
+    uint32_t promoted; // 1 when M7 moved it into VRAM, so only M7 demotes it
+    uint32_t band_required;  // title asked for REQUIRED: M7 must not override it
+    uint32_t priority_home;  // the placement's priority, restored on demotion
 } XtlResidencyEntry;
 
 typedef struct XtlResidencyManager {
@@ -176,6 +180,9 @@ typedef struct XtlResidencyManager {
     uint64_t evictions;
     uint64_t refusals;
     uint64_t recorded;
+    uint32_t hot_promotion;     // M7 master switch (off by default)
+    uint32_t hot_threshold;     // touches per frame before promotion
+    uint64_t promotions;
 } XtlResidencyManager;
 
 void scarab_residency_init(XtlResidencyManager* rm, const XtlResidencyDevice* device);
@@ -200,6 +207,30 @@ int scarab_residency_enforce_budget(XtlResidencyManager* rm);
 // M6 trimming: evict demotable entries, lowest priority first, until at least
 // `want_bytes` have been released or nothing demotable remains.
 int scarab_residency_trim(XtlResidencyManager* rm, uint64_t want_bytes);
+
+// --- M7: hot-promotion (T04 step 7; the memory strategy's risk 3) ------------
+// A STANDARD-band (system RAM) allocation the GPU reads every frame is slow
+// while it stays there. Count GPU references per frame, promote the hot ones
+// into the optimal band, and demote them back when they go idle.
+//
+// Off unless enabled: which allocations are actually hot is an assumption about
+// the title we cannot check yet (T04 pitfalls), so the policy ships labelled
+// provisional and every decision is logged like any other.
+#define XTL_HOT_TOUCH_THRESHOLD_DEFAULT 8
+
+// Enable/disable the policy and set the per-frame touch threshold. Enabling
+// clears any promotion already made. `threshold` 0 means the default.
+void scarab_residency_set_hot_promotion(XtlResidencyManager* rm, int enabled,
+                                        uint32_t threshold);
+
+// Count one GPU reference to an entry this frame. Returns 0, or -1 for an
+// unknown id or when the policy is off (so a caller can tell the two apart).
+int scarab_residency_touch(XtlResidencyManager* rm, uint64_t id);
+
+// End of frame: promote entries whose touches reached the threshold (only while
+// the optimal band has room), demote promoted entries that went untouched, then
+// clear the per-frame counters. Returns the number of decisions.
+int scarab_residency_end_frame(XtlResidencyManager* rm);
 
 // --- process-wide band model used by the XMem surface (M5) ------------------
 // Install a budget obtained from IDXGIAdapter3::QueryVideoMemoryInfo. `grade`
