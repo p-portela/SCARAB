@@ -823,6 +823,27 @@ int main() {
     for (const std::wstring& m : mounts)
         if (!mount_drive(m)) return 2;
 
+    // The title ships companion DLLs beside itself (its XboxBvhBuilder,
+    // Bink2Scarlett, FidelityFX loader and upscaler, libHttpClient, XCurl). They
+    // are the title's own files rather than console surfaces this layer shims, and
+    // an unloadable module falls back to a stub that returns 0 with no log -- so
+    // searching there is worth ~70 imports. Appended LAST on purpose: a shim this
+    // layer ships must never lose to a vendor copy lying next to the game.
+    {
+        wchar_t full[MAX_PATH];
+        DWORD n = GetFullPathNameW(path.c_str(), MAX_PATH, full, nullptr);
+        if (n && n < MAX_PATH) {
+            std::wstring dir(full);
+            size_t slash = dir.find_last_of(L"\\/");
+            if (slash != std::wstring::npos && slash > 2) {
+                dir.resize(slash);
+                deps.push_back(dir);
+                printf("scarab_launch: also searching the title's own directory %ls\n",
+                       dir.c_str());
+            }
+        }
+    }
+
     Image img;
     if (!read_file(path.c_str(), img.bytes)) {
         fwprintf(stderr, L"scarab_launch: cannot read %s\n", path.c_str());
