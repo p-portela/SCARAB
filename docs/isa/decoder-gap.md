@@ -172,6 +172,12 @@ Both are fixed in the local decoder tree, and the effect is the whole gap:
 | 2 (literal rule) | 25,274 | 47 | `VOP3 perm-lane op_sel bits are not implemented` |
 | 3 (permlane op_sel) | **25,321 (100.0%)** | **0** | — |
 
+**Round 2 is mis-credited** — see docs/isa/shader-isa-notes.md section 8. Most of
+that jump came from the decoder consuming the 6-dword non-code record every
+extracted span begins with, not from the literal rule; the count stands, the
+*reason* does not. Fixing stage 1 to skip the record will move this number again,
+and it must be re-measured then.
+
 100% here means the decoder consumes every extracted stream to its `s_endpgm`
 without refusing. It is not a claim that the emitted IR is correct — that is what
 the IR stages and `tools/sigdiff.py` are for. Reproduce with

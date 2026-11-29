@@ -225,4 +225,37 @@ stream ends". That test is now the gate: `tools/walk_rules.py` (deterministic,
 no capture, no decoder). The vendor capture stays useful for *names*, once
 boundaries agree — not for deciding them.
 
+### 8. Correction: the length rule was never the root cause
+
+The section above credits the structural literal rule with 98.4% vs 80.8%. That
+comparison was **confounded**, and the rule change is not what did the work.
+
+Every extracted code span begins with a **6-dword record that is not code** —
+two 3-dword entries at words 0..2 and 3..5, each `[0xd580xxxx][0x03fe_xxxx][id]`.
+Measured over all 25,321 streams:
+
+- they occur at *exactly* words 0 and 3 — two per stream, no exceptions;
+- the encoding prefix (`0x35`) and the opcode field (`0x180`) are **constant
+  across every stream**, VS/PS/CS/MS alike, which no instruction set does;
+- the third dword is **unique in 25,321 of 25,321** streams, where real literals
+  form a small repeating pool (the known ternary range `0x140..0x17F`: 477
+  distinct values in 51,876 literals — 3.0, π, π/2, 2/255, -65504).
+
+So opcode `0x180` here is not `V_NOP` *and* not a native VOP3 op: it is not an
+instruction. The unconditional rule happened to consume those two records as two
+3-dword instructions, which is why it looked like a 17-point win. Walk the same
+streams from word 6 and the two rules are **identical** — 3,868/4,000 clean and
+3,867/4,000 ending s_endpgm + pad for *both*, against 3,868 vs 3,168 from word 0.
+The entire difference was the record.
+
+Consequences:
+
+- the real fix is in **stage 1 extraction**: the code starts 24 bytes later than
+  `code_off + 0x10` assumes. Not a naming fix, not a length fix.
+- the decoder's 100% coverage is owed to consuming that record, not to the rule;
+  it will need re-measuring once extraction skips it.
+- the unconditional rule is still defensible for genuine 3-dword VOP3s — it is
+  what the reference implements, and the two rules tie on real code — but it is
+  not the cause of the coverage jump and must not be described as such.
+
 

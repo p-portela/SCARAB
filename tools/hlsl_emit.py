@@ -119,8 +119,31 @@ def code_words(container):
     return list(struct.unpack("<%dI" % (len(code) // 4), code[:len(code) // 4 * 4]))
 
 
+RECORD_TOP = 0x35            # encoding prefix of the leading non-code record
+RECORD_OP = 0x180            # opcode field of that record, constant in the corpus
+
+
+def strip_record(words):
+    """Drop the leading non-code record every extracted span begins with.
+
+    Words 0..2 and 3..5 are two 3-dword entries (encoding 0x35 / opcode 0x180
+    with a per-shader-unique third dword) present at exactly those positions in
+    all 25,321 corpus streams, VS/PS/CS/MS alike -- a record, not instructions.
+    See docs/isa/shader-isa-notes.md section 8. Detected rather than assumed:
+    words that do not match are returned untouched.
+    """
+    for start in (0, 3):
+        if len(words) < start + 3:
+            return words
+        if words[start] >> 26 != RECORD_TOP or \
+                ((words[start] >> 16) & 0x3FF) != RECORD_OP:
+            return words
+    return words[6:]
+
+
 def emit_body(words):
     """The body is not modelled yet; name the first opcode that stops us."""
+    words = strip_record(words)
     for i, _, fam in rc.walk(words):
         w = words[i]
         if w in (S_ENDPGM, PAD):
@@ -190,11 +213,15 @@ def selftest():
         raise AssertionError("float64 must be refused")
     # the body is a declared gap: it must refuse and name the opcode
     try:
-        emit_body([0xD5800000, 0, 0, S_ENDPGM])
+        emit_body([0xD5800000, 0, 0, 0xD5800000, 0, 0, 0x35000000, 0, 0, S_ENDPGM])
     except EmitterError as ex:
-        assert "VOP3 opcode 0xd5800000" in str(ex), ex
+        assert "VOP3 opcode 0xd5800000" not in str(ex), ex
+        assert "not modelled" in str(ex), ex
     else:
         raise AssertionError("an unmodelled body must raise EmitterError")
+    # the leading record must be stripped, not walked into
+    assert strip_record([0xD5800000, 5, 6, 0xD5800000, 7, 8, 9, 10]) == [9, 10]
+    assert strip_record([9, 10, 11]) == [9, 10, 11]      # non-matching: untouched
     print("hlsl_emit selftest: ok")
     return 0
 
