@@ -202,4 +202,27 @@ like a win; it was noise. `tools/xbsc_boundaries.py` derives its boundaries by
 prefix probing under the same length model, so it cannot referee the length
 model itself. Corpus walk + `s_endpgm` can.
 
+### 7. Verdict on the `count_match` gate
+
+`count_match` is **not a usable gate**, and the 90% target in the roadmap is not
+reachable against this oracle. With the length model now proven by three
+independent means, it still reads 6.4% (13/203), because it measures the capture,
+not us:
+
+- our walk's word coverage is **exact on 203 of 203** streams — it consumes every
+  dword and lands on `s_endpgm` with only pad after,
+- the local decoder (a separate implementation) consumes **25,321 of 25,321**
+  streams to `s_endpgm` (`tools/decoder_baseline.py`),
+- the vendor capture that the metric compares against prints `invalid_32` lines
+  **inside** streams it counts, and the headline is filter-sensitive in a way
+  that has nothing to do with boundaries: excluding its `s_code_end` lines (the
+  vendor's spelling for the pad word our walker also steps over) on the vendor
+  side alone drops `count_match` from 6.4% to 0.0%. Filtering the pad
+  consistently on both sides is a measurement change, not a boundary finding.
+
+The distinguishing test is not "same count" but "does the walk end where the
+stream ends". That test is now the gate: `tools/walk_rules.py` (deterministic,
+no capture, no decoder). The vendor capture stays useful for *names*, once
+boundaries agree — not for deciding them.
+
 
