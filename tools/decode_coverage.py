@@ -83,8 +83,8 @@ def selftest():
     assert fams["VOP3"] == 1 and total == 1 and dec == 1, r
     assert modspace == 1 and mod == 1 and sdst == 0, r
     assert kinds["neg"] == 1, kinds
-    # a VOP1-in-VOP3 with bits set is an sdst, not a modifier
-    r = scan([(0x35 << 26) | (0x182 << 16) | (86 << 8), 256])
+    # a VOP3B opcode with bits set is an sdst, not a modifier
+    r = scan([(0x35 << 26) | (0x129 << 16) | (86 << 8), 256])
     fams, total, dec, modspace, mod, sdst, sdst_bits, kinds = r
     assert modspace == 0 and mod == 0 and sdst == 1, r
     print("decode_coverage selftest: ok")

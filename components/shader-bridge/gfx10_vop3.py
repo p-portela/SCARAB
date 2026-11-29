@@ -78,8 +78,6 @@ def opcode_name(opcode, is_vop3p):
     if 0x180 <= opcode < 0x200:
         base = opcode - 0x180
         return rc.VOP1_NAMES.get(base, None) or ("VOP1_0x%02x (VOP3)" % base)
-    if 0x140 <= opcode < 0x180:
-        return "VOPC_0x%02x (VOP3)" % (opcode - 0x140)
     return "VOP3_0x%03x" % opcode
 
 
@@ -142,28 +140,36 @@ def decode(words, i):
     return inst
 
 
+# VOP3B: the opcodes whose word0[14:8] is a scalar destination, not abs/opsel.
+# Ids taken from two independent implementations on disk -- the reference gfx10
+# decoder's VOP3/VOP2 tables and the PS5 decoder's isVop3BCarryOutOpcode /
+# isVop3BMadU64Opcode -- which agree on the set. It is a short list, NOT an
+# opcode space: everything else carries abs/opsel in those bits.
+VOP3B_IDS = frozenset({
+    0x128, 0x129, 0x12a,          # v_add_co_ci_u32, v_sub_co_ci_u32, v_subrev_co_ci_u32
+    0x16d, 0x16e,                 # v_div_scale_f32, v_div_scale_f64
+    0x176, 0x177,                 # v_mad_u64_u32, v_mad_i64_i32
+    0x30f, 0x310, 0x319,          # v_add_co_u32, v_sub_co_u32, v_subrev_co_u32
+})
+
+
 def modifier_role(opcode, is_vop3p):
-    """Whether word0[14:8] hold source modifiers or something else.
+    """Whether word0[14:8] hold source modifiers or a scalar destination.
 
-    The ISA spec in-repo says modifier support is opcode-dependent and that an
-    "SDST encoding" exists where those bits are a scalar destination instead
-    ("modifier '%s' not allowed for instructions in the SDST encoding",
-    docs/isa/xbsc-isa-docs.txt). gfx10 puts the scalar-destination and lane
-    forms in the VOPC-in-VOP3 (0x140..0x17F) and VOP1-in-VOP3 (0x180..0x1FF)
-    spaces, so those bits are reported as `sdst` there, not as modifiers.
+    True for every VOP3/VOP3P except the VOP3B set, where the in-repo ISA spec
+    puts a scalar destination there ("modifier '%s' not allowed for instructions
+    in the SDST encoding", docs/isa/xbsc-isa-docs.txt). An earlier version of this
+    function treated whole opcode spaces as sdst; that was wrong -- verified
+    against both decoders on disk -- and the wrong version inflated the
+    scalar-destination share of the census from ~0 to 43%.
 
-    NOT verified by observation: our walk does not align with the vendor
-    disassembler on any stream (no exact boundary agreement even at 44 words),
-    so a field-level cross-check against the vendor is not possible yet -- it
-    waits on the boundary model (docs/isa/shader-isa-notes.md sections 4-5) or on
-    the machine-readable ISA XML. Until then this is the documented layout, used,
-    not a measured fact.
+    Still documented, not observed: our walk does not align with the vendor
+    disassembler on any stream, so the bit roles cannot be cross-checked against
+    the vendor yet (docs/isa/vop3-modifiers.md).
     """
     if is_vop3p:
         return "modifiers"
-    if 0x140 <= opcode < 0x200:
-        return "sdst"
-    return "modifiers"
+    return "sdst" if opcode in VOP3B_IDS else "modifiers"
 
 
 def has_modifier_bits(inst):
@@ -218,11 +224,17 @@ def selftest():
     i = decode([w0_of(0x000, VOP3P_TOP), w1_of([256, 257, 258])], 0)
     assert i["family"] == "VOP3P" and "opsel_hi" in i, i
 
-    # VOP1-in-VOP3 (0x180..0x1FF): word0[14:8] is a scalar destination / lane
-    # index, so it must NOT be reported as abs/opsel. The field is 7 bits.
-    i = decode([w0_of(0x182) | (86 << 8), w1_of([256, 257])], 0)
+    # VOP3B (a short opcode list, not a space): word0[14:8] is a scalar
+    # destination, so it must NOT be reported as abs/opsel. The field is 7 bits.
+    i = decode([w0_of(0x129) | (86 << 8), w1_of([256, 257])], 0)
     assert i["modifier_role"] == "sdst" and i["abs"] == 0 and i["opsel"] == 0, i
     assert i["sdst"] == 86 and not uses_modifiers(i), i
+
+    # a non-VOP3B opcode in the same space keeps its abs/opsel fields
+    i = decode([w0_of(0x101) | (1 << 8), w1_of([256, 257])], 0)
+    assert i["modifier_role"] == "modifiers" and i["abs"] == 1, i
+    i = decode([w0_of(0x182) | (1 << 8), w1_of([256, 257])], 0)
+    assert i["modifier_role"] == "modifiers" and i["abs"] == 1, i
 
     # a non-VOP3 word is not claimed
     assert decode([0xBF810000, 0], 0) is None

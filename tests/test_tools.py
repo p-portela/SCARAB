@@ -577,11 +577,14 @@ def test_gfx10_vop3_selftest_and_modifier_role():
     sys.path.insert(0, os.path.join(ROOT, "components", "shader-bridge"))
     import gfx10_vop3 as v
     assert v.selftest() == 0
-    # VOP2-in-VOP3 (0x100..0x13F) -> modifier space
+    # VOP3B is a short opcode list: sdst, not a modifier
+    assert v.modifier_role(0x129, False) == "sdst"      # v_sub_co_ci_u32
+    assert v.modifier_role(0x16d, False) == "sdst"      # v_div_scale_f32
+    assert v.modifier_role(0x30f, False) == "sdst"      # v_add_co_u32
+    # everything else carries abs/opsel, including the spaces once wrongly sdst
     assert v.modifier_role(0x101, False) == "modifiers"
-    # VOPC-in-VOP3 and VOP1-in-VOP3 -> the bits are a scalar destination
-    assert v.modifier_role(0x150, False) == "sdst"
-    assert v.modifier_role(0x182, False) == "sdst"
+    assert v.modifier_role(0x150, False) == "modifiers"
+    assert v.modifier_role(0x182, False) == "modifiers"
     # VOP3P always uses its own modifier layout
     assert v.modifier_role(0x000, True) == "modifiers"
 

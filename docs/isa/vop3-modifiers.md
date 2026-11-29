@@ -31,9 +31,15 @@ model `gfx10_vop3.py` follows.
 
 Decodes a VOP3/VOP3P pair to opcode, name, sources, destination, length (2 or 3
 with a literal) and the modifier fields, and **never refuses**. `word0[14:8]` is
-reported as `abs`/`opsel` only when the opcode space says those bits are modifiers;
-in the VOPC-in-VOP3 (0x140..0x17F) and VOP1-in-VOP3 (0x180..0x1FF) spaces they are
-reported as `sdst` instead.
+reported as `abs`/`opsel` for every VOP3/VOP3P **except the VOP3B opcode set** — ten
+ids (the `*_co_*` carry-out trio, `v_div_scale_f32/64`, `v_mad_u64_u32`,
+`v_mad_i64_i32`) — where it is reported as `sdst`. Two independent decoders on disk
+agree on that set, and it is a *short list, not an opcode space*.
+
+An earlier version of the rule treated whole opcode spaces (VOPC-in-VOP3,
+VOP1-in-VOP3) as sdst. That was wrong: it inflated the scalar-destination share of
+the census from 0.2% to 43.8% and hid the modifier bits. Corrected against both
+decoders.
 
 ## Measured (400-stream sample, `tools/decode_coverage.py`)
 
@@ -41,13 +47,14 @@ reported as `sdst` instead.
 |---|---|
 | VOP3/VOP3P instructions | 123,771 — **17.0%** of all instructions |
 | decoded by `gfx10_vop3` | **100%** |
-| in a modifier-field space | 56.2%; of those, **bits set 25.6%** of all VOP3/VOP3P |
-| in a scalar-dest space | 43.8% (bits are sdst/lane) |
-| modifier kinds | neg 25,475 · clamp 12,465 · omod 8,958 · abs 5,366 · opsel 2,420 |
-| streams with ≥1 VOP3 whose modifier bits are set | **72.5%** |
+| in a modifier-field space | 99.8% (all but VOP3B) |
+| modifier bits set there | 51,237 — **41.4%** of all VOP3/VOP3P |
+| VOP3B (bits are a scalar destination) | 238 — 0.2%, none with bits set |
+| modifier kinds | neg 25,475 · clamp 12,465 · omod 8,958 · abs 7,706 · opsel 3,044 |
+| streams with ≥1 VOP3 whose modifier bits are set | **400/400 — 100%** |
 
-72.5% of streams carry a genuine modified VOP3 — consistent with the decoder
-stopping at the first one in almost every shader.
+Every stream carries at least one genuine modified VOP3 — which is exactly why the
+decoder, which stops at the first one, decodes 99.8% of the corpus to nothing.
 
 ## What is NOT verified
 
