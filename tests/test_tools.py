@@ -621,6 +621,22 @@ def test_decode_coverage_selftest():
     assert decode_coverage.selftest() == 0
 
 
+# ----------------------------------------------------------- decoder_blockers --
+def test_decoder_blockers_names_the_failing_opcode():
+    """The decoder's messages carry no opcode, so the blocker ranking must read
+    it back: from the word at the reported pc, or the raw word in the message."""
+    sys.path.insert(0, TOOLS)
+    import decoder_blockers as db
+    # VOP2 encoding 0x24 sits in bits [30:25]; message names the family only
+    words = [0, 0, 0x24 << 25]
+    r = db.reason_of("x.rdna2: FAIL VOP2 opcode is not implemented at pc 0x8", words)
+    assert "opcode=0x24" in r, r
+    # an unknown family is named from the raw word the message already carries
+    r = db.reason_of("FAIL unknown RDNA instruction family raw word 0x%08x"
+                     % ((0x39 << 26) | 1), [])
+    assert "family=0x39" in r, r
+
+
 # ------------------------------------------------------------------- runner --
 def _dxbc_container(chunks):
     """Build a minimal DXBC container from [(fourcc, payload)]."""
