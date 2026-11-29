@@ -6,11 +6,14 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "memory_adapter.h"
 #include "xmem.h"
 #include "uma_tiering.h"
+#include "uma_ring.h"
+#include "uma_access.h"
 
 static int fails = 0;
 static void check(bool ok, const char* what) {
@@ -45,6 +48,68 @@ static int mock_set_priority(void* ctx, void* pageable, uint32_t prio) {
     d->set_priority_calls++;
     d->last_priority = prio;
     d->last_pageable = pageable;
+    return 0;
+}
+
+// --- a mocked upload ring: one allocation, reused every frame (item 2) ------
+struct MockRingDevice {
+    int creates;
+    int releases;
+    int cpu_writes;
+    uint64_t fence_next;
+    void* buffer;
+};
+static int mock_ring_create(void* ctx, uint64_t bytes, void** out_cpu, void** out_resource) {
+    MockRingDevice* d = (MockRingDevice*)ctx;
+    d->creates++;
+    if (!d->buffer) d->buffer = malloc((size_t)bytes);
+    if (!d->buffer) return -1;
+    memset(d->buffer, 0, (size_t)bytes);
+    *out_cpu = d->buffer;
+    *out_resource = d->buffer;   // the mock resource is the mapping itself
+    return 0;
+}
+static void mock_ring_release(void* ctx, void* resource) {
+    (void)resource;
+    ((MockRingDevice*)ctx)->releases++;
+}
+static int mock_ring_fence_value(void* ctx, uint64_t* out_fence) {
+    *out_fence = ((MockRingDevice*)ctx)->fence_next;
+    return 0;
+}
+static int mock_ring_cpu_write(void* ctx, void* resource, uint64_t offset,
+                               uint64_t bytes, uint64_t* out_fence) {
+    MockRingDevice* d = (MockRingDevice*)ctx;
+    (void)resource; (void)offset; (void)bytes;
+    d->cpu_writes++;
+    d->fence_next++;
+    *out_fence = d->fence_next;
+    return 0;
+}
+
+// --- a mocked GPU page mapper: reserved resource + UpdateTileMappings (M4) ---
+struct MockMapper {
+    int created;
+    int mapped;
+    int released;
+};
+static int mock_mapper_create(void* ctx, uint64_t bytes, void** out_resource) {
+    MockMapper* m = (MockMapper*)ctx;
+    (void)bytes;
+    m->created++;
+    *out_resource = (void*)0x9000;
+    return 0;
+}
+static int mock_mapper_update(void* ctx, void* resource, uint64_t first_page,
+                              uint32_t page_count, const uint64_t* page_numbers) {
+    MockMapper* m = (MockMapper*)ctx;
+    (void)resource; (void)first_page; (void)page_numbers;
+    m->mapped += (int)page_count;
+    return 0;
+}
+static int mock_mapper_release(void* ctx, void* resource) {
+    (void)resource;
+    ((MockMapper*)ctx)->released++;
     return 0;
 }
 
@@ -600,6 +665,355 @@ int main() {
 
     // tools memory: honest negative
     check(XMemIsToolsMemAvailable() == 0, "XMemIsToolsMemAvailable is honestly negative");
+
+    // =======================================================================
+    // uma-plan: the four items that were missing (the plan doc ranks them
+    // item 1 producer, item 2 rings, item 3 dirty ranges, item 4 the counter,
+    // plus the ReBAR/tiled half of M4 as item 5). Each block asserts the
+    // behaviour the plan's "done when" names, through the machinery itself
+    // rather than by calling the policy functions directly.
+    // =======================================================================
+
+    // --- item 1: the M7 producer drives the promotion -----------------------
+    {
+        MockDevice dev; memset(&dev, 0, sizeof(dev));
+        XtlResidencyDevice vd;
+        vd.ctx = &dev;
+        vd.make_resident = mock_make_resident;
+        vd.evict = mock_evict;
+        vd.set_priority = mock_set_priority;
+
+        XtlResidencyManager rp;
+        scarab_residency_init(&rp, &vd);
+        scarab_residency_set_budget(&rp, 8 * kGiB, kNonLocal);  // optimal_limit 6.8 GiB
+
+        // 256 MiB, Standard-band *preferred* (0x180): demotable, and not a
+        // REQUIRED the title owns -- so it is a promotion candidate.
+        XtlAllocIntent hot; memset(&hot, 0, sizeof(hot));
+        hot.xmem_flags = 0x180; hot.graphics = 1; hot.size = 256 * 1024 * 1024;
+        uint64_t id_hot = scarab_residency_add(&rp, (void*)0xA000, &hot);
+        check(id_hot != 0 && rp.entries[0].band == XTL_BAND_STANDARD,
+              "producer: the candidate starts in the system-RAM band");
+
+        XtlFrameAccess fa;
+        scarab_frame_access_init(&fa, &rp);
+        check(fa.rm == &rp && fa.signal == XTL_SIGNAL_DESCRIPTOR,
+              "producer: bound to the manager, sourcing descriptor/barrier tracking");
+        scarab_residency_set_hot_promotion(&rp, 1, 3);
+
+        // A synthetic frame: the command-list layer reports three bindings of
+        // the same resource, 16 MiB each. Nothing calls touch() directly.
+        for (int i = 0; i < 3; i++) scarab_frame_reference(&fa, id_hot, 0, 16ull << 20, 0);
+        check(fa.count == 1 && fa.entries[0].touches == 3 &&
+              fa.entries[0].bytes_touched == (48ull << 20),
+              "producer: three references collapse into one entry, extents with them");
+        check(fa.routed == 3 && fa.unrouted == 0,
+              "producer: every reference resolved to a residency id");
+        check(fa.bytes_crossed == (48ull << 20) && scarab_frame_over_budget(&fa) == 0,
+              "producer: only the system-RAM allocation's bytes crossed, inside the budget");
+
+        int decisions = scarab_frame_end(&fa);
+        check(decisions == 1 && rp.promotions == 1,
+              "producer: exactly one promotion, driven through the producer");
+        check(rp.entries[0].band == XTL_BAND_OPTIMAL && rp.entries[0].promoted == 1 &&
+              rp.entries[0].priority == XTL_RESIDENCY_PRIORITY_HIGH,
+              "producer: into the optimal band, at HIGH priority");
+        check(dev.make_resident_calls == 1 && dev.set_priority_calls == 1,
+              "producer: the promotion went through the device (grade=real)");
+        check(fa.count == 0 && fa.bytes_crossed == 0 && fa.routed == 0,
+              "producer: the frame's counters are cleared for the next frame");
+
+        // An id the manager does not know is refused by name, not counted.
+        uint64_t unrouted_before = fa.unrouted;
+        check(scarab_frame_reference(&fa, 999999, 0, 4096, 0) == -1 &&
+              fa.unrouted == unrouted_before + 1 && fa.count == 0,
+              "producer: an unknown id is refused (unrouted), never silently counted");
+    }
+
+    // --- item 6: the promotion decision is rate-aware, not count-aware ------
+    {
+        MockDevice dev; memset(&dev, 0, sizeof(dev));
+        XtlResidencyDevice vd;
+        vd.ctx = &dev; vd.make_resident = mock_make_resident;
+        vd.evict = mock_evict; vd.set_priority = mock_set_priority;
+
+        XtlResidencyManager rr;
+        scarab_residency_init(&rr, &vd);
+        scarab_residency_set_budget(&rr, 8 * kGiB, kNonLocal);
+        scarab_residency_set_hot_promotion(&rr, 1, 3);
+
+        // A 4 GiB atlas referenced 3 GiB in one frame: past the rate cap, so a
+        // residency move cannot pay for itself.
+        XtlAllocIntent atlas; memset(&atlas, 0, sizeof(atlas));
+        atlas.xmem_flags = 0x180; atlas.graphics = 1; atlas.size = 4 * kGiB;
+        uint64_t id_atlas = scarab_residency_add(&rr, (void*)0xB000, &atlas);
+        // A 4 GiB atlas referenced 3 MiB: touched often, but a sliver of it.
+        XtlAllocIntent sliver; memset(&sliver, 0, sizeof(sliver));
+        sliver.xmem_flags = 0x180; sliver.graphics = 1; sliver.size = 4 * kGiB;
+        uint64_t id_sliver = scarab_residency_add(&rr, (void*)0xC000, &sliver);
+
+        XtlFrameAccess fr;
+        scarab_frame_access_init(&fr, &rr);
+        for (int i = 0; i < 3; i++) scarab_frame_reference(&fr, id_atlas, 0, 1ull << 30, 0);
+        for (int i = 0; i < 3; i++) scarab_frame_reference(&fr, id_sliver, 0, 1ull << 20, 0);
+        scarab_frame_end(&fr);
+
+        check(rr.rate_refusals == 1 && rr.entries[0].band == XTL_BAND_STANDARD &&
+              rr.promotions == 0,
+              "item 6: referenced faster than a residency move can pay -> refused");
+        check(rr.coverage_refusals == 1 && rr.entries[1].band == XTL_BAND_STANDARD,
+              "item 6: touched often but covering <10% of the allocation -> refused");
+        check(dev.make_resident_calls == 0,
+              "item 6: neither refusal touched the device");
+
+        // The same rate-aware path still promotes what it should: a small
+        // allocation referenced broadly.
+        XtlAllocIntent small; memset(&small, 0, sizeof(small));
+        small.xmem_flags = 0x180; small.graphics = 1; small.size = 1 * 1024 * 1024;
+        uint64_t id_small = scarab_residency_add(&rr, (void*)0xD000, &small);
+        for (int i = 0; i < 3; i++)
+            scarab_frame_reference(&fr, id_small, 0, 256 * 1024, 0);  // 75% of it
+        scarab_frame_end(&fr);
+        check(rr.promotions == 1 && rr.entries[2].band == XTL_BAND_OPTIMAL,
+              "item 6: a small allocation referenced broadly is still promoted");
+    }
+
+    // --- item 3: flush only the dirty range, skip a clean transition --------
+    {
+        XtlResidencyManager rd;
+        scarab_residency_init(&rd, nullptr);
+        scarab_residency_set_budget(&rd, 64 * kGiB, 64 * kGiB);
+
+        XtlAllocIntent a1; memset(&a1, 0, sizeof(a1));
+        a1.xmem_flags = 0x1; a1.size = 1 * kGiB;
+        XtlAllocIntent a2; memset(&a2, 0, sizeof(a2));
+        a2.xmem_flags = 0x1; a2.size = 1 * kGiB;
+        uint64_t i1 = scarab_residency_add(&rd, (void*)0xE000, &a1);
+        uint64_t i2 = scarab_residency_add(&rd, (void*)0xF000, &a2);
+
+        XtlFrameAccess fd;
+        scarab_frame_access_init(&fd, &rd);
+        scarab_frame_reference(&fd, i1, 0x1000, 0x100, 0);    // a read
+        scarab_frame_reference(&fd, i1, 0x1000, 0x4000, 1);   // a write
+        scarab_frame_reference(&fd, i1, 0x6000, 0x1000, 1);   // a second, disjoint write
+        XtlDirtyPlan dp;
+        check(scarab_frame_flush_plan(&fd, i1, &dp) == 0 && dp.lo == 0x1000 &&
+              dp.bytes == 0x6000 && dp.needs_transition == 1,
+              "item 3: the flush plan is the union of the written extents, and nothing else");
+
+        scarab_frame_reference(&fd, i2, 0, 0x1000, 0);        // read only
+        check(scarab_frame_flush_plan(&fd, i2, &dp) == 0 && dp.needs_transition == 0 &&
+              dp.bytes == 0,
+              "item 3: a resource nothing wrote has no transition to pay for");
+        check(scarab_frame_flush_plan(&fd, 4242, &dp) == -1 && dp.grade == XTL_GRADE_REFUSED,
+              "item 3: an id with no recorded reference is refused by name");
+    }
+
+    // --- item 4: bytes crossed per frame, and the budget assertion ----------
+    {
+        XtlResidencyManager rx;
+        scarab_residency_init(&rx, nullptr);
+        scarab_residency_set_budget(&rx, 64 * kGiB, 64 * kGiB);
+
+        XtlAllocIntent sband; memset(&sband, 0, sizeof(sband));
+        sband.xmem_flags = 0x80; sband.graphics = 1; sband.size = 8 * kGiB;   // Standard REQUIRED
+        XtlAllocIntent oband; memset(&oband, 0, sizeof(oband));
+        oband.xmem_flags = 0x280; oband.graphics = 1; oband.size = 8 * kGiB;  // VRAM REQUIRED
+        uint64_t sid = scarab_residency_add(&rx, (void*)0x11000, &sband);
+        uint64_t oid = scarab_residency_add(&rx, (void*)0x12000, &oband);
+
+        MockRingDevice md; memset(&md, 0, sizeof(md));
+        XtlRingDevice rv;
+        rv.ctx = &md; rv.create = mock_ring_create; rv.release = mock_ring_release;
+        rv.fence_value = mock_ring_fence_value; rv.cpu_write = mock_ring_cpu_write;
+        XtlUploadRing ring;
+        scarab_ring_init(&ring, &rv, 4 * 64 * 1024, 4);
+
+        XtlFrameAccess fc;
+        scarab_frame_access_init(&fc, &rx);
+        scarab_frame_access_attach_ring(&fc, &ring);
+        XtlRingSlice slice;
+        check(scarab_ring_alloc(&ring, 8192, 64, &slice) == 0 && slice.cpu != nullptr,
+              "item 4: the ring hands out a slice of its one mapping");
+
+        scarab_frame_reference(&fc, sid, 0, 1ull << 20, 0);   // system RAM: crosses
+        scarab_frame_reference(&fc, oid, 0, 1ull << 20, 0);   // VRAM: does not
+        check(scarab_frame_bytes_crossed(&fc) == (1ull << 20),
+              "item 4: only the system-RAM reference crossed PCIe");
+        check(scarab_frame_over_budget(&fc) == 0,
+              "item 4: a frame inside the crossing budget is not refused");
+
+        scarab_frame_end(&fc);
+        const uint64_t expected = (1ull << 20) + 8192;
+        check(fc.bytes_crossed_total == expected &&
+              scarab_uma_bytes_crossed_per_frame() == expected,
+              "item 4: the ring's uploads are folded into the frame's crossing count");
+
+        XMEM_WORKING_SET_STATISTICS st;
+        memset(&st, 0, sizeof(st));
+        check(XMemGetWorkingSetStatistics(XMEM_WORKING_SET_ALL, &st) != 0 &&
+              st.reserved1[0] == expected,
+              "item 4: the crossing number is visible in the working-set statistics");
+
+        // A frame that breaks the budget is refused loudly, not waved through.
+        uint64_t over_before = scarab_uma_frames_crossed_over_budget();
+        XtlFrameAccess fg;
+        scarab_frame_access_init(&fg, &rx);
+        scarab_frame_reference(&fg, sid, 0, 128ull << 20, 0);  // 128 MiB > 64 MiB
+        check(scarab_frame_over_budget(&fg) == 1 && fg.over_budget_frames == 1,
+              "item 4: a frame over the crossing budget is refused, and counted");
+        check(scarab_uma_frames_crossed_over_budget() == over_before,
+              "item 4: the refusal is counted when the frame ends, not mid-frame");
+        scarab_frame_end(&fg);
+        check(scarab_uma_frames_crossed_over_budget() == over_before + 1,
+              "item 4: the over-budget frame is visible process-wide");
+    }
+
+    // --- item 2: the ring is allocated once, reused, and fence-ordered ------
+    {
+        MockRingDevice md; memset(&md, 0, sizeof(md));
+        XtlRingDevice rv;
+        rv.ctx = &md; rv.create = mock_ring_create; rv.release = mock_ring_release;
+        rv.fence_value = mock_ring_fence_value; rv.cpu_write = mock_ring_cpu_write;
+
+        XtlUploadRing ring;
+        scarab_ring_init(&ring, &rv, 4 * 64 * 1024, 4);
+        check(md.creates == 1 && ring.creates == 1 && ring.cpu != nullptr,
+              "item 2: the ring is created once, through the device");
+
+        XtlRingSlice s0, s1, s2, s3, s4;
+        check(scarab_ring_alloc(&ring, 4096, 64, &s0) == 0 && s0.cpu != nullptr &&
+              s0.slot == 0,
+              "item 2: the first slice comes from slot 0 of the persistent mapping");
+        check(scarab_ring_submit(&ring, s0.slot, 0) == 0 && md.cpu_writes == 1,
+              "item 2: a slice is submitted for copy with a fence");
+        check(scarab_ring_alloc(&ring, 4096, 64, &s1) == 0 && s1.slot == 1 &&
+              s1.cpu != s0.cpu,
+              "item 2: the next slice comes from the next slot");
+        check(scarab_ring_alloc(&ring, 4096, 64, &s2) == 0 && s2.slot == 2 &&
+              scarab_ring_alloc(&ring, 4096, 64, &s3) == 0 && s3.slot == 3,
+              "item 2: every slot is usable");
+
+        // Every slot is now awaiting its fence: nothing may be handed out twice.
+        uint64_t fb = ring.copy_fallbacks;
+        check(scarab_ring_alloc(&ring, 4096, 64, &s4) == -1 &&
+              ring.copy_fallbacks == fb + 1 && s4.cpu == nullptr,
+              "item 2: a slot still awaiting its fence is refused (LockCopyFallback)");
+        check(scarab_ring_alloc(&ring, 128 * 1024, 64, &s4) == -1 &&
+              ring.copy_fallbacks == fb + 2,
+              "item 2: one allocation larger than a slot is refused by name");
+
+        // The GPU finishes slot 0 and 1's work only.
+        scarab_ring_submit(&ring, s1.slot, 0);
+        scarab_ring_submit(&ring, s2.slot, 0);
+        scarab_ring_submit(&ring, s3.slot, 0);
+        check(scarab_ring_advance(&ring, 2) == 2 && ring.slot[0].in_use == 0 &&
+              ring.slot[1].in_use == 0 && ring.slot[2].in_use == 1,
+              "item 2: only the slots the GPU finished with are released");
+
+        XtlRingSlice again;
+        check(scarab_ring_alloc(&ring, 4096, 64, &again) == 0 && again.slot == 0 &&
+              again.cpu == s0.cpu && md.creates == 1,
+              "item 2: a released slot is reused in place -- no second allocation");
+        check(ring.reuses == 1, "item 2: the reuse is counted");
+
+        uint64_t uploaded = scarab_ring_frame_upload(&ring);
+        check(uploaded == 4096ull * 5 && scarab_ring_frame_upload(&ring) == 0,
+              "item 2: the per-frame upload counter returns and clears");
+
+        uint64_t fence_now = 0;
+        check(mock_ring_fence_value(&md, &fence_now) == 0 && fence_now == 4,
+              "item 2: the host asks the device for the completed fence value");
+
+        // No device at all: the ring records its shape and refuses to pretend.
+        XtlUploadRing headless;
+        scarab_ring_init(&headless, nullptr, 4 * 64 * 1024, 4);
+        check(headless.cpu == nullptr && headless.recorded == 1,
+              "item 2: with no device the ring's shape is recorded, not allocated");
+        XtlRingSlice hs;
+        check(scarab_ring_alloc(&headless, 4096, 64, &hs) == 0 &&
+              hs.grade == XTL_GRADE_RECORDED,
+              "item 2: a recorded-only ring still accounts what it would have done");
+    }
+
+    // --- item 5: ReBAR placement, an honest probe, and the tiled M4 path ----
+    {
+        XtlAllocIntent std_g; memset(&std_g, 0, sizeof(std_g));
+        std_g.xmem_flags = 0x80; std_g.graphics = 1; std_g.size = 1 * kGiB;
+
+        XtlAdapterCaps caps; memset(&caps, 0, sizeof(caps));
+        XtlPlacement p;
+        caps.rebar = 1; caps.rebar_window = 1 * kGiB; caps.grade = XTL_GRADE_REAL;
+        check(scarab_placement_for_intent_caps(&std_g, &caps, &p) == 0 &&
+              p.heap_type == XTL_HEAP_TYPE_CUSTOM && p.memory_pool == XTL_MEMORY_POOL_L1 &&
+              p.cpu_page_property == XTL_CPU_PAGE_WRITE_COMBINE &&
+              p.grade == XTL_GRADE_REAL,
+              "item 5: with ReBAR a Standard allocation is CPU-writable VRAM in place");
+
+        memset(&caps, 0, sizeof(caps)); caps.grade = XTL_GRADE_REAL;
+        check(scarab_placement_for_intent_caps(&std_g, &caps, &p) == 0 &&
+              p.memory_pool == XTL_MEMORY_POOL_L0 &&
+              p.cpu_page_property == XTL_CPU_PAGE_WRITE_BACK,
+              "item 5: without ReBAR it stays a system-RAM heap (the existing policy)");
+
+        memset(&caps, 0, sizeof(caps));
+        caps.uma = 1; caps.rebar = 1; caps.grade = XTL_GRADE_REAL;
+        check(scarab_placement_for_intent_caps(&std_g, &caps, &p) == 0 &&
+              p.memory_pool == XTL_MEMORY_POOL_L0,
+              "item 5: on a UMA adapter the BAR window is not the mechanism");
+
+        memset(&caps, 0, sizeof(caps));
+        caps.rebar = 1; caps.grade = XTL_GRADE_RECORDED;
+        check(scarab_placement_for_intent_caps(&std_g, &caps, &p) == 0 &&
+              p.grade == XTL_GRADE_RECORDED,
+              "item 5: an unproven capability is reported recorded, never real");
+
+        // The process-wide caps are what the plain policy entry point uses, and
+        // clearing them restores the original policy exactly.
+        XtlAdapterCaps installed; memset(&installed, 0, sizeof(installed));
+        installed.rebar = 1; installed.grade = XTL_GRADE_REAL;
+        scarab_adapter_caps_set(&installed);
+        check(scarab_adapter_caps().rebar == 1 &&
+              scarab_placement_for_intent(&std_g, &p) == 0 &&
+              p.memory_pool == XTL_MEMORY_POOL_L1,
+              "item 5: installed caps are what the runtime policy actually uses");
+        scarab_adapter_caps_set(nullptr);
+        check(scarab_adapter_caps().rebar == 0 &&
+              scarab_placement_for_intent(&std_g, &p) == 0 &&
+              p.memory_pool == XTL_MEMORY_POOL_L0,
+              "item 5: clearing the caps restores the plan's original placement");
+
+        // The probe proves what it can and invents nothing. A BAR window is not
+        // publicly queryable, so it is reported unprovable rather than guessed.
+        XtlAdapterCaps probed;
+        memset(&probed, 0, sizeof(probed));
+        int prc = scarab_adapter_caps_probe(&probed);
+        printf("    adapter probe: rc=%d local_budget=%llu\n", prc,
+               (unsigned long long)probed.local_budget);
+        fflush(stdout);
+        check((prc == 0 || prc == -1) && probed.rebar == 0 && probed.rebar_window == 0,
+              "item 5: the probe reports the BAR window as unprovable, not invented");
+
+        // The tiled half of M4: reserved resource + UpdateTileMappings, through
+        // the one seam the design doc requires.
+        MockMapper mm; memset(&mm, 0, sizeof(mm));
+        XtlGpuPageMapper mapper;
+        mapper.ctx = &mm;
+        mapper.create_reserved = mock_mapper_create;
+        mapper.update_tile_mappings = mock_mapper_update;
+        mapper.release = mock_mapper_release;
+        uint64_t pages[2] = { 1, 2 };
+        XtlTiledMapResult tr;
+        check(scarab_uma_map_gpu_pages(&mapper, 128 * 1024, 1, 2, pages, 2ull << 20,
+                                       &tr) == 0 &&
+              tr.grade == XTL_GRADE_REAL && tr.pages == 2 &&
+              tr.granularity == XTL_PC_TILE_BYTES && mm.created == 1 && mm.mapped == 2,
+              "item 5: GPU-visible pages map through the seam (2 MiB console pages reported)");
+        check(scarab_uma_map_gpu_pages(nullptr, 128 * 1024, 0, 0, nullptr,
+                                       64ull * 1024, &tr) == -1 &&
+              tr.grade == XTL_GRADE_REFUSED,
+              "item 5: with no mapper bound the GPU-visible path is refused, never faked");
+    }
 
     printf(fails == 0 ? "RESULT: PASS\n" : "RESULT: FAIL\n");
     return fails;

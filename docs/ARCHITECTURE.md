@@ -91,7 +91,7 @@ Two consequences worth stating:
 | `runtime-bridge` | `d3d12_xs.dll` | the console runtime's 116 exports; forward the standard API, emulate the console-only free functions | built; contract byte-exact; runs under Wine |
 | `extension-wrapper` | `d3d12_xs_wrap.dll` | appended `X` methods, console command-list types/IIDs, `CreateCommandList` interception, QI audit | built; self-test 19/19; integrated end-to-end |
 | `shader-bridge` | (library + tooling) | FSSM → RDNA2 → **DXIL** (the target both backends accept); root-signature → bindings | extraction done for all 25,321 shaders; recompiler in progress |
-| `memory-adapter` | (library) | console resource/heap flags, DCC and HTILE compression, tiling → PC heaps | seam only |
+| `memory-adapter` | (library) | console resource/heap flags, DCC and HTILE compression, tiling → PC heaps; the two-band budget model, the residency manager, and the per-frame reference producer that drives hot promotion | seam + policy; gate G8 |
 | `present-adapter` | (library) | `DXGIXPresentArray`, vblank/frame notifications → PC DXGI | seam only |
 
 ### 3.1 Why two DLLs instead of one
@@ -156,6 +156,7 @@ corruption.
 | G5 tooling | `python3 tests/test_tools.py` | PE parser, header generator, IID extraction, catalogue completeness |
 | G6 shader emitter | `wine dxc_emit_test.exe <dxcompiler.dll>` | HLSL → DXC → a container whose DXIL part holds LLVM bitcode, verified part-by-part (exits 77 = SKIP when the vendor DXC is absent) |
 | G7 backend identity | `python3 tests/test_backend_identity.py <launcher> integration_test.exe` | on Linux the resolved backend is vkd3d (not Microsoft), `SCARAB_BACKEND` and the resolved runtime agree (no warning), and a real device came back through it |
+| G8 memory adapter | `wine memory_adapter_selftest.exe` | the placement table over every XMem flag combination, the band model and residency manager, hot promotion *driven through the per-frame reference producer* (rate-aware: coverage and rate refusals), the upload ring's reuse and fence ordering, dirty-range flush plans, the bytes-crossed-per-frame counter and its budget assertion, ReBAR-aware placement and the tiled M4 seam — all with no GPU. G9–G11 exist for the xg oracle, the launcher and the present adapter. |
 
 `tests/run_tests.sh` runs all of them and exits non-zero on any failure.
 

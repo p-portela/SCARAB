@@ -133,6 +133,46 @@ typedef struct XtlAllocIntent {
 // know whether the title passes band flags (design doc risk #1).
 int scarab_placement_for_intent(const XtlAllocIntent* intent, XtlPlacement* out);
 
+// --- adapter capabilities: the ReBAR/SAM question (uma-plan item 5) ----------
+// Whether a sizeable BAR window makes VRAM CPU-writable *in place* decides
+// whether a System-RAM home is even the right answer for a GPU-visible Standard
+// allocation: with ReBAR, the console's "one pool, CPU writes into the GPU's
+// memory" shape is partly recoverable.
+//
+// Honesty: **no public API reports the BAR window.** DXGI's adapter description
+// carries dedicated/shared memory, IDXGIAdapter3 carries the budget, and
+// D3D12_FEATURE_ARCHITECTURE1 carries the UMA flag -- none of them the BAR size.
+// So the probe reports what it can prove, leaves `rebar` zero and returns
+// non-zero ("not provable") rather than deriving a number it made up; a host
+// that knows installs the caps. Never invent a BAR size.
+typedef struct XtlAdapterCaps {
+    uint32_t uma;           // 1 = unified-memory adapter (the console's own case)
+    uint32_t rebar;         // 1 = a sizeable BAR window covers VRAM
+    uint64_t rebar_window;  // bytes of VRAM reachable by a CPU write (0 = unknown)
+    uint64_t local_budget;  // VRAM/LOCAL budget (0 = unqueried)
+    uint32_t grade;         // XTL_GRADE_* of where these came from
+} XtlAdapterCaps;
+
+// Install the caps (NULL clears them, returning to the lazy probe).
+void scarab_adapter_caps_set(const XtlAdapterCaps* caps);
+
+// The process-wide caps, probing once on first call.
+XtlAdapterCaps scarab_adapter_caps(void);
+
+// Best-effort real query. Returns 0 when an adapter answered for the budget,
+// non-zero when nothing could be proved; either way `rebar` stays 0 unless a
+// host installed it. Provisional and unverified on a host with no discrete
+// adapter (or under Wine) -- never assumed to succeed.
+int scarab_adapter_caps_probe(XtlAdapterCaps* out);
+
+// The M1 policy, aware of the adapter. `caps` NULL means "use the process-wide
+// caps". With no caps this is bit-for-bit the policy above; with ReBAR, a
+// Standard-band GPU-visible allocation becomes CPU-writable VRAM in place
+// (`CUSTOM` + `MEMORY_POOL_L1` + `WRITE_COMBINE`) instead of System RAM, which
+// is the PC closest to the console's single pool.
+int scarab_placement_for_intent_caps(const XtlAllocIntent* intent,
+                                     const XtlAdapterCaps* caps, XtlPlacement* out);
+
 // --- M2: residency manager --------------------------------------------------
 #define XTL_RESIDENCY_MAX 256
 
@@ -168,6 +208,7 @@ typedef struct XtlResidencyEntry {
     uint32_t promoted; // 1 when M7 moved it into VRAM, so only M7 demotes it
     uint32_t band_required;  // title asked for REQUIRED: M7 must not override it
     uint32_t priority_home;  // the placement's priority, restored on demotion
+    uint64_t bytes_touched;  // bytes referenced this frame (item 6: rate awareness)
 } XtlResidencyEntry;
 
 typedef struct XtlResidencyManager {
@@ -183,6 +224,8 @@ typedef struct XtlResidencyManager {
     uint32_t hot_promotion;     // M7 master switch (off by default)
     uint32_t hot_threshold;     // touches per frame before promotion
     uint64_t promotions;
+    uint64_t coverage_refusals; // touched, but too little of the allocation
+    uint64_t rate_refusals;     // referenced faster than a residency move can pay
 } XtlResidencyManager;
 
 void scarab_residency_init(XtlResidencyManager* rm, const XtlResidencyDevice* device);
@@ -216,6 +259,22 @@ int scarab_residency_trim(XtlResidencyManager* rm, uint64_t want_bytes);
 // Off unless enabled: which allocations are actually hot is an assumption about
 // the title we cannot check yet (T04 pitfalls), so the policy ships labelled
 // provisional and every decision is logged like any other.
+// --- item 6: the promotion decision is rate-aware, not count-aware ----------
+// A 4 GiB atlas touched 8 times and a 1 KiB constant buffer touched 8 times are
+// not the same thing, and a count-only threshold cannot tell them apart. So a
+// promotion also requires the referenced bytes to cover
+// XTL_HOT_COVERAGE_PERCENT of the allocation this frame, and a *rate* guard
+// refuses what promotion cannot pay for -- an allocation the title references
+// faster than one residency move can return.
+#define XTL_HOT_COVERAGE_PERCENT 10
+#define XTL_HOT_RATE_CAP_BYTES   (1ull << 30)   // ~1 GiB of references in one frame
+
+// --- M4 tiling: the PC's fixed granularity --------------------------------
+// D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES. The console chooses between 4K, 64K
+// and 2M pages per allocation; a PC tiled resource has one size, so a mismatch
+// is reported (TilingGranularityLoss) rather than rounded away.
+#define XTL_PC_TILE_BYTES        (64ull * 1024ull)
+
 #define XTL_HOT_TOUCH_THRESHOLD_DEFAULT 8
 
 // Enable/disable the policy and set the per-frame touch threshold. Enabling
@@ -226,6 +285,18 @@ void scarab_residency_set_hot_promotion(XtlResidencyManager* rm, int enabled,
 // Count one GPU reference to an entry this frame. Returns 0, or -1 for an
 // unknown id or when the policy is off (so a caller can tell the two apart).
 int scarab_residency_touch(XtlResidencyManager* rm, uint64_t id);
+
+// Count one GPU reference *and the byte extent it touched*. Same return contract
+// as scarab_residency_touch. This is the producer's entry point (uma-plan item
+// 1): with an extent the promotion decision is rate-aware (item 6) -- a 4 GiB
+// atlas touched eight times is not a 1 KiB constant buffer touched eight times.
+int scarab_residency_touch_bytes(XtlResidencyManager* rm, uint64_t id,
+                                 uint64_t bytes);
+
+// Look up an entry by id. Returns 0 and copies it, or -1 when unknown. The
+// frame-access producer uses it to learn the band of the resource it observed.
+int scarab_residency_lookup(const XtlResidencyManager* rm, uint64_t id,
+                            XtlResidencyEntry* out);
 
 // End of frame: promote entries whose touches reached the threshold (only while
 // the optimal band has room), demote promoted entries that went untouched, then
@@ -299,6 +370,29 @@ typedef struct XtlGpuPageMapper {
 void scarab_uma_physical_layout(uint64_t page_size, uint64_t section_bytes,
                                 uint64_t* out_lowest_page,
                                 uint64_t* out_lowest_optimal);
+
+// The tiled half of M4 (uma-plan item 5): map GPU-visible physical pages through
+// the seam above -- reserved resource + UpdateTileMappings -- instead of only
+// reporting a synthetic layout. Returns 0 when the mapper honoured it; -1 with
+// `out->reason` naming the refusal (no mapper bound, or the device refused).
+//
+// `console_page_size` is the page unit the title asked for (4K/64K/2M). PC
+// tiling granularity is fixed at XTL_PC_TILE_BYTES (64 KiB, in uma_ring.h), so a
+// console request that cannot be matched is *reported* -- TilingGranularityLoss,
+// grade=recorded -- and never silently rounded to something the title did not
+// ask for (design doc risk #5: translate and log the loss).
+typedef struct XtlTiledMapResult {
+    uint32_t    grade;        // XTL_GRADE_*
+    uint64_t    bytes;
+    uint32_t    pages;
+    uint64_t    granularity;  // the granularity actually used
+    const char* reason;       // static, never NULL
+} XtlTiledMapResult;
+
+int scarab_uma_map_gpu_pages(const XtlGpuPageMapper* mapper, uint64_t bytes,
+                             uint64_t first_page, uint32_t page_count,
+                             const uint64_t* page_numbers,
+                             uint64_t console_page_size, XtlTiledMapResult* out);
 
 #ifdef __cplusplus
 }

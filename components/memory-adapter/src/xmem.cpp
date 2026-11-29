@@ -107,6 +107,7 @@ static const ULONG x_mp_heap_allocation_types[] = {
 // ---------------------------------------------------------------------------
 
 #include "uma_tiering.h"
+#include "uma_access.h"
 
 // Which band an allocation is charged to. An explicit XMem band flag wins; a
 // graphics allocation with no hint is charged to the optimal band (the same
@@ -876,6 +877,14 @@ BOOL WINAPI XMemGetWorkingSetStatistics(DWORD working_set_flags, PXMEM_WORKING_S
     // mode, so we report our policy's estimate rather than a fake hardware one.
     statistics->GpuPageTableSize = synthetic_page_table(optimal_used);
     statistics->CpuPageTableSize = synthetic_page_table(total_used);
+
+    // uma-plan item 4: how many bytes actually crossed PCIe in the last completed
+    // frame of the active reference tracker, and over the process's lifetime. The
+    // console struct has no field for it, so the two numbers go in the reserved
+    // words -- the field is the contract's own spare space, and putting the value
+    // there makes the CI number visible rather than only a log line.
+    statistics->reserved1[0] = (SIZE_T)scarab_uma_bytes_crossed_per_frame();
+    statistics->reserved1[1] = (SIZE_T)scarab_uma_bytes_crossed_total();
 
     // Tools / kernel pool / stack / DirectStorage are not tracked on this path
     // (the fields stay zero); XMemIsToolsMemAvailable() reports the tools

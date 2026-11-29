@@ -112,9 +112,17 @@ int scarab_band_model_account(XtlBandModel* m, int band, uint64_t bytes, int add
 // | XMEM_TOOL                                    | no PC partition: refused    |
 // ---------------------------------------------------------------------------
 
-int scarab_placement_for_intent(const XtlAllocIntent* intent, XtlPlacement* out) {
+int scarab_placement_for_intent_caps(const XtlAllocIntent* intent,
+                                     const XtlAdapterCaps* caps, XtlPlacement* out) {
     if (!intent || !out) return -1;
     memset(out, 0, sizeof(*out));
+
+    // No caps passed means "whatever this process knows about its adapter".
+    XtlAdapterCaps local;
+    if (!caps) {
+        local = scarab_adapter_caps();
+        caps = &local;
+    }
 
     const uint64_t f = intent->xmem_flags;
     const bool band_present = (f & XTL_XMEM_BAND_ANY) != 0;
@@ -186,8 +194,23 @@ int scarab_placement_for_intent(const XtlAllocIntent* intent, XtlPlacement* out)
         return 0;
     }
 
-    // 5. STANDARD band (required or preferred): CUSTOM heap over system RAM.
+    // 5. STANDARD band (required or preferred): a system-RAM CUSTOM heap -- unless
+    //    a sizeable BAR makes VRAM CPU-writable in place, which is the console's
+    //    "one pool" shape recovered as far as a PC can (uma-plan item 5). The
+    //    grade follows the caps: only a host-installed, proven capability is
+    //    reported real.
     if (band_present) {
+        if (caps->rebar && !caps->uma && graphics) {
+            out->heap_type = XTL_HEAP_TYPE_CUSTOM;
+            out->memory_pool = XTL_MEMORY_POOL_L1;
+            out->cpu_page_property = XTL_CPU_PAGE_WRITE_COMBINE;
+            out->pinned = 0;
+            out->demotable = 1;
+            out->band = XTL_BAND_STANDARD;
+            out->grade = caps->grade == XTL_GRADE_REAL ? XTL_GRADE_REAL : XTL_GRADE_RECORDED;
+            out->reason = "STANDARD + ReBAR: CUSTOM + MEMORY_POOL_L1, CPU-writable VRAM in place";
+            return 0;
+        }
         out->heap_type = XTL_HEAP_TYPE_CUSTOM;
         out->memory_pool = XTL_MEMORY_POOL_L0;
         out->cpu_page_property = XTL_CPU_PAGE_WRITE_BACK;
@@ -222,6 +245,12 @@ int scarab_placement_for_intent(const XtlAllocIntent* intent, XtlPlacement* out)
     out->grade = XTL_GRADE_REAL;
     out->reason = "XMEM_CPU -> ordinary committed memory";
     return 0;
+}
+
+// The plain policy entry point: the process-wide adapter caps apply, and with no
+// caps installed this is exactly the table above.
+int scarab_placement_for_intent(const XtlAllocIntent* intent, XtlPlacement* out) {
+    return scarab_placement_for_intent_caps(intent, nullptr, out);
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +476,7 @@ void scarab_residency_set_hot_promotion(XtlResidencyManager* rm, int enabled,
     for (uint32_t i = 0; i < rm->count; i++) {
         XtlResidencyEntry& e = rm->entries[i];
         e.touches = 0;
+        e.bytes_touched = 0;
         if (!e.promoted) continue;
         evict_entry(rm, e);
         e.promoted = 0;
@@ -460,6 +490,29 @@ int scarab_residency_touch(XtlResidencyManager* rm, uint64_t id) {
     for (uint32_t i = 0; i < rm->count; i++) {
         if (rm->entries[i].id != id) continue;
         rm->entries[i].touches++;
+        return 0;
+    }
+    return -1;
+}
+
+int scarab_residency_touch_bytes(XtlResidencyManager* rm, uint64_t id,
+                                 uint64_t bytes) {
+    if (!rm || !rm->hot_promotion) return -1;
+    for (uint32_t i = 0; i < rm->count; i++) {
+        if (rm->entries[i].id != id) continue;
+        rm->entries[i].touches++;
+        rm->entries[i].bytes_touched += bytes;
+        return 0;
+    }
+    return -1;
+}
+
+int scarab_residency_lookup(const XtlResidencyManager* rm, uint64_t id,
+                            XtlResidencyEntry* out) {
+    if (!rm || !out) return -1;
+    for (uint32_t i = 0; i < rm->count; i++) {
+        if (rm->entries[i].id != id) continue;
+        *out = rm->entries[i];
         return 0;
     }
     return -1;
@@ -506,7 +559,23 @@ int scarab_residency_end_frame(XtlResidencyManager* rm) {
             }
         } else if (rm->hot_promotion && e.band == XTL_BAND_STANDARD &&
                    !e.band_required && e.touches >= rm->hot_threshold) {
-            if (rm->model.optimal_used + e.size <= rm->model.optimal_limit) {
+            // Item 6: the decision is rate-aware. A count-only threshold would
+            // promote a 4 GiB atlas on a sniff of use, and an allocation the
+            // title references faster than a residency move can return would be
+            // promoted only to be demoted again: thrash. Both are refused by
+            // name rather than "promoted" into churn.
+            if (e.bytes_touched > XTL_HOT_RATE_CAP_BYTES) {
+                rm->rate_refusals++;
+                rm->refusals++;
+                log_line("PromoteHotRateRefused", XTL_GRADE_REFUSED, e.id, e.band,
+                         e.size, &rm->model);
+            } else if (e.bytes_touched != 0 &&
+                       e.bytes_touched * 100ull < e.size * XTL_HOT_COVERAGE_PERCENT) {
+                rm->coverage_refusals++;
+                rm->refusals++;
+                log_line("PromoteHotTooNarrow", XTL_GRADE_REFUSED, e.id, e.band,
+                         e.size, &rm->model);
+            } else if (rm->model.optimal_used + e.size <= rm->model.optimal_limit) {
                 promote_hot(rm, e);
             } else {
                 rm->refusals++;
@@ -515,6 +584,7 @@ int scarab_residency_end_frame(XtlResidencyManager* rm) {
             }
         }
         e.touches = 0;
+        e.bytes_touched = 0;
     }
     return (int)rm->decisions - start;
 }
@@ -758,4 +828,120 @@ void scarab_uma_physical_layout(uint64_t page_size, uint64_t section_bytes,
     uint64_t boundary = total_pages - optimal_pages;
     if (out_lowest_page) *out_lowest_page = 1;  // page 0 means "none"
     if (out_lowest_optimal) *out_lowest_optimal = 1 + boundary;
+}
+
+// ---------------------------------------------------------------------------
+// Adapter capabilities: the ReBAR/SAM question (uma-plan item 5)
+//
+// The query is *not provable here*, and this file says so instead of inventing
+// a BAR size. DXGI's adapter description reports dedicated/shared memory,
+// IDXGIAdapter3 reports the budget, D3D12_FEATURE_ARCHITECTURE1 reports the UMA
+// flag -- none of them reports the sizeable-BAR window. So the probe reports
+// what an adapter did answer (the budget) and leaves `rebar` zero, which is a
+// "we cannot prove this on this host" rather than a claim either way. A host
+// that knows installs the caps with scarab_adapter_caps_set(); the M1 policy
+// then uses them, and the grade it reports follows the caps' own grade.
+// ---------------------------------------------------------------------------
+
+static std::mutex g_caps_lock;
+static XtlAdapterCaps g_caps;
+static int g_caps_source = 0;   // 0 = lazy, 1 = host-installed, -1 = probed
+
+int scarab_adapter_caps_probe(XtlAdapterCaps* out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->grade = XTL_GRADE_RECORDED;
+
+    uint64_t lb = 0, nb = 0, lu = 0, nu = 0;
+    const int rc = scarab_uma_query_dxgi(&lb, &nb, &lu, &nu);
+    if (rc == 0 && lb != 0) out->local_budget = lb;
+
+    // Deliberately left unclaimed: see the block comment above.
+    out->uma = 0;
+    out->rebar = 0;
+    out->rebar_window = 0;
+
+    printf("[memory-adapter] uma action=AdapterCapsProbe grade=recorded local_budget=%llu "
+           "uma=unprovable rebar=unprovable (no public BAR-window query; a host must "
+           "install the caps)\n",
+           (unsigned long long)out->local_budget);
+    fflush(stdout);
+    return (rc == 0 && lb != 0) ? 0 : -1;
+}
+
+void scarab_adapter_caps_set(const XtlAdapterCaps* caps) {
+    std::lock_guard<std::mutex> g(g_caps_lock);
+    if (!caps) {
+        memset(&g_caps, 0, sizeof(g_caps));
+        g_caps_source = 0;
+        return;
+    }
+    g_caps = *caps;
+    g_caps_source = 1;
+}
+
+XtlAdapterCaps scarab_adapter_caps(void) {
+    std::lock_guard<std::mutex> g(g_caps_lock);
+    if (g_caps_source == 0) {
+        XtlAdapterCaps probed;
+        scarab_adapter_caps_probe(&probed);   // writes `probed`, takes no lock
+        g_caps = probed;
+        g_caps_source = -1;
+    }
+    return g_caps;
+}
+
+// ---------------------------------------------------------------------------
+// M4: the tiled / GPU-visible physical-page path (uma-plan item 5)
+//
+// The reserved-resource + UpdateTileMappings half of M4, behind the one seam the
+// design doc requires (risk #4: one seam, not a parallel allocation path). With
+// no mapper bound it is refused by name -- the same honesty as the CPU-visible
+// placeholder path it sits beside, never a fake resource.
+// ---------------------------------------------------------------------------
+
+int scarab_uma_map_gpu_pages(const XtlGpuPageMapper* mapper, uint64_t bytes,
+                             uint64_t first_page, uint32_t page_count,
+                             const uint64_t* page_numbers,
+                             uint64_t console_page_size, XtlTiledMapResult* out) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->grade = XTL_GRADE_REFUSED;
+    out->granularity = XTL_PC_TILE_BYTES;
+    out->reason = "refused";
+
+    if (!mapper || !mapper->create_reserved || !mapper->update_tile_mappings) {
+        out->reason = "no GPU page mapper bound: M4 GPU-visible path refused";
+        log_line("MapGpuPagesNoSeam", XTL_GRADE_REFUSED, 0, XTL_BAND_OPTIMAL, bytes, nullptr);
+        return -1;
+    }
+
+    // The console picks 4K/64K/2M pages per allocation; a PC tiled resource has
+    // one granularity. Report the mismatch instead of rounding it silently.
+    if (console_page_size != 0 && console_page_size != XTL_PC_TILE_BYTES) {
+        log_line("TilingGranularityLoss", XTL_GRADE_RECORDED, 0, XTL_BAND_OPTIMAL,
+                 console_page_size, nullptr);
+    }
+
+    void* resource = nullptr;
+    if (mapper->create_reserved(mapper->ctx, bytes, &resource) != 0 || !resource) {
+        out->reason = "device refused the reserved resource";
+        log_line("MapGpuPagesRefused", XTL_GRADE_REFUSED, 0, XTL_BAND_OPTIMAL, bytes, nullptr);
+        return -1;
+    }
+    if (page_count != 0 &&
+        mapper->update_tile_mappings(mapper->ctx, resource, first_page, page_count,
+                                     page_numbers) != 0) {
+        if (mapper->release) mapper->release(mapper->ctx, resource);
+        out->reason = "UpdateTileMappings refused the page list";
+        log_line("MapGpuPagesRefused", XTL_GRADE_REFUSED, 0, XTL_BAND_OPTIMAL, bytes, nullptr);
+        return -1;
+    }
+
+    out->grade = XTL_GRADE_REAL;
+    out->bytes = bytes;
+    out->pages = page_count;
+    out->reason = "reserved resource + UpdateTileMappings";
+    log_line("MapGpuPages", XTL_GRADE_REAL, 0, XTL_BAND_OPTIMAL, bytes, nullptr);
+    return 0;
 }
