@@ -16,10 +16,11 @@ it; if it is absent the tool SKIPs (77) rather than guessing.
 Measured 2026-11 on the full 25,321-stream corpus, in two rounds. Round 1,
 before any fix: **0/120** on the first sample, all `VOP3 source modifiers are not
 implemented` -- RDNA2 (gfx10.3) added native abs/neg/omod modifiers the gfx1013
-(PS5) decoder rejected, so no real console shader decoded at all. Round 2, after
-the source-modifier relaxation and the structural VOP3 literal rule: **25,274
-decoded (99.8%)**; the 47 left are all `VOP3 perm-lane op_sel bits are not
-implemented`. docs/isa/decoder-gap.md has the detail.
+(PS5) decoder rejected, so no real console shader decoded at all. Round 2 added
+the structural VOP3 literal rule; round 3 relaxed the perm-lane op_sel check
+(FETCH_INACTIVE / BOUND_CTRL live in those fields). Final: **25,321 decoded
+(100.0%)**, 0 refusals. docs/isa/decoder-gap.md has the detail. The rate is
+coverage, not correctness -- tools/sigdiff.py is the correctness oracle.
 
 Stdlib only. Part of SCARAB (GPL-3.0-only).
 """

@@ -169,9 +169,12 @@ Both are fixed in the local decoder tree, and the effect is the whole gap:
 | round | decoded OK | failed | reason |
 |---|---|---|---|
 | 1 (source modifiers) | 6,384 | 18,937 | `unknown instruction family` 3,625 · `SOP2 opcode` 3,353 · `scalar source operand code` 2,533 |
-| 2 (literal rule) | **25,274 (99.8%)** | **47** | `VOP3 perm-lane op_sel bits are not implemented` |
+| 2 (literal rule) | 25,274 | 47 | `VOP3 perm-lane op_sel bits are not implemented` |
+| 3 (permlane op_sel) | **25,321 (100.0%)** | **0** | — |
 
-The 47 that remain are one cause, not a tail: perm-lane `op_sel`. Reproduce with
+100% here means the decoder consumes every extracted stream to its `s_endpgm`
+without refusing. It is not a claim that the emitted IR is correct — that is what
+the IR stages and `tools/sigdiff.py` are for. Reproduce with
 `python3 tools/decoder_baseline.py`.
 
 The measurement behind the rule is `tools/walk_rules.py` (no decoder needed,
