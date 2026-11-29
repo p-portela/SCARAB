@@ -94,13 +94,43 @@ The vendor cannot arbitrate on the sampled stream: its own output for
 (`v_readlane_b32 s255, v152, s210`, `SOPP_invalid_32`), so it is not ground truth
 there.
 
-**Test that settles it** — run, and inconclusive so far. Over the 203-stream
-vendor sample, 34 streams fail with `unknown family`; the failing word appears as
-a printed operand in **1** of them and is absent in **33**. Absent would mean the
-word is not a literal, favouring "the family list is short". But 5 of the 6
-streams checked also produce `invalid` lines in the vendor's own output, so the
-vendor is not authoritative for them, and an alignment shift in its text is as
-likely an explanation for "absent" as a real opcode. The bucket stays open.
+**Test that settles it** — run over 250 failing streams, and the two halves
+disagree:
+
+- Vendor side: the failing word is printed as an operand in **0** of 250 (0 of 4
+  whose vendor text is clean, 0 of 246 with `invalid` lines). Not a literal, which
+  argues for a short family list.
+- Reference side: the working gfx10 → DXIL recompiler, which renders this title,
+  has **no case for those six values either** (`gfx10/mod.rs`: its dispatch knows
+  0x32/0x33/0x35/0x36/0x37/0x38/0x3A/0x3C/0x3D/0x3E and otherwise errors). So the
+  decoder is not short by six values the reference has — neither implements them.
+
+That contradiction has a third reading, and the code data points at it: every
+sampled code span *opens* with the repeating shape
+
+```
+0xd580XXXX   VOP3, opcode in 0x180..0x1FF
+0x03feXXXX   second dword whose src2 field == 0xFF   (the literal sentinel)
+<value>      a word whose family varies per shader (0x3b, 0x0a, 0x24, 0x13, ...)
+0xd580XXXX   next VOP3
+```
+
+If that VOP3 carries a literal the instruction is three dwords, the value is not an
+opcode, and the six "families" are that value's top bits — a *word-length* bug
+shared by our walker, the PS5 decoder and the reference, not a family gap. The
+vendor failing to print it as an operand then means the vendor's own decode of
+those streams is not aligned with ours, which the 246 `invalid` streams already
+suggest.
+
+Also measured while checking: one container yields **many** streams (the
+`AMSNC_VS_MirrorReflection*` container produced six with different code sizes), so
+stream↔container is not one-to-one and any per-container analysis must group by
+payload, not by file.
+
+**Next decisive step**: take one of the 4 clean-vendor streams, align our
+walk to the vendor's line list, and read the mnemonic the vendor prints at the
+failing index. That names the instruction and its true length, and settles
+operand count for the 0x180 space in one observation.
 
 ## Reproduce
 
