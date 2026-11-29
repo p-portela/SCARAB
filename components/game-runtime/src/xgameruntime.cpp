@@ -117,8 +117,64 @@ static const Method kAsyncMethods[] = {
     {26, "XTaskQueueSetCurrentProcessQueue"}, {29, "XTaskQueueIsCurrentThread"},
 };
 
-// Every family answers IUnknown and nothing else until its table exists. The
-// count is derived, never written down.
+// XUSER: 32 named slots, 3..34. Names are the GDK's own API functions, checked
+// against XUser.h; slots VIctory records as unimplemented (6, 16-18, 26-32) keep
+// their names so a refusal says which call it was.
+static const Method kUserMethods[] = {
+    {3, "XUserDuplicateHandle"},   {4, "XUserCloseHandle"},
+    {5, "XUserCompare"},           {6, "XUserGetMaxUsers"},
+    {7, "XUserAddAsync"},          {8, "XUserAddResult"},
+    {9, "XUserGetLocalId"},        {10, "XUserFindUserByLocalId"},
+    {11, "XUserGetId"},            {12, "XUserFindUserById"},
+    {13, "XUserGetIsGuest"},       {14, "XUserGetState"},
+    {15, "XUserGetGamertag"},      {16, "XUserGetGamerPictureAsync"},
+    {17, "XUserGetGamerPictureResultSize"}, {18, "XUserGetGamerPictureResult"},
+    {19, "XUserGetAgeGroup"},      {20, "XUserCheckPrivilege"},
+    {21, "XUserResolvePrivilegeWithUiAsync"}, {22, "XUserResolvePrivilegeWithUiResult"},
+    {23, "XUserGetTokenAndSignatureAsync"},   {24, "XUserGetTokenAndSignatureResultSize"},
+    {25, "XUserGetTokenAndSignatureResult"},
+    {26, "XUserGetTokenAndSignatureUtf16Async"},
+    {27, "XUserGetTokenAndSignatureUtf16ResultSize"},
+    {28, "XUserGetTokenAndSignatureUtf16Result"},
+    {29, "XUserResolveIssueWithUiAsync"},     {30, "XUserResolveIssueWithUiResult"},
+    {31, "XUserResolveIssueWithUiUtf16Async"}, {32, "XUserResolveIssueWithUiUtf16Result"},
+    {33, "XUserRegisterForChangeEvent"},      {34, "XUserUnregisterForChangeEvent"},
+};
+
+// XSYSTEM: 3 slots. The console ID is what titles actually ask for.
+static const Method kSystemMethods[] = {
+    {3, "XSystemGetConsoleId"},
+    {4, "XSystemGetXboxLiveSandboxId"},
+    {5, "XSystemGetAppSpecificDeviceId"},
+};
+
+// XGAME: the title interface, 2 slots.
+static const Method kGameMethods[] = {
+    {3, "XGameGetXboxTitleId"},
+    {4, "XLaunchNewGame"},
+};
+
+// XNETWORKING: 15 slots -- the local UDP multiplayer port, then the security
+// information pair, then the connectivity hint.
+static const Method kNetworkingMethods[] = {
+    {3, "XNetworkingQueryPreferredLocalUdpMultiplayerPort"},
+    {4, "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync"},
+    {5, "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult"},
+    {6, "XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged"},
+    {7, "XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged"},
+    {8, "XNetworkingQuerySecurityInformationForUrlAsync"},
+    {9, "XNetworkingQuerySecurityInformationForUrlAsyncResultSize"},
+    {10, "XNetworkingQuerySecurityInformationForUrlAsyncResult"},
+    {11, "XNetworkingQuerySecurityInformationForUrlUtf16Async"},
+    {12, "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize"},
+    {13, "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult"},
+    {14, "XNetworkingVerifyServerCertificate"},
+    {15, "XNetworkingGetConnectivityHint"},
+    {16, "XNetworkingRegisterConnectivityHintChanged"},
+    {17, "XNetworkingUnregisterConnectivityHintChanged"},
+};
+
+// The count is derived, never written down.
 template <size_t N>
 static constexpr int method_count(const Method (&)[N]) { return static_cast<int>(N); }
 
@@ -299,6 +355,18 @@ static void init_families() {
             f.object.methods = kAsyncMethods;
             f.object.n_methods = method_count(kAsyncMethods);
             f.object.is_async = true;
+        } else if (std::strcmp(f.name, "XUSER") == 0) {
+            f.object.methods = kUserMethods;
+            f.object.n_methods = method_count(kUserMethods);
+        } else if (std::strcmp(f.name, "XSYSTEM") == 0) {
+            f.object.methods = kSystemMethods;
+            f.object.n_methods = method_count(kSystemMethods);
+        } else if (std::strcmp(f.name, "XGAME") == 0) {
+            f.object.methods = kGameMethods;
+            f.object.n_methods = method_count(kGameMethods);
+        } else if (std::strcmp(f.name, "XNETWORKING") == 0) {
+            f.object.methods = kNetworkingMethods;
+            f.object.n_methods = method_count(kNetworkingMethods);
         }
     }
 }
