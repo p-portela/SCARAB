@@ -8,5 +8,5 @@
 
 add_executable(scarab_launch src/main.cpp)
 scarab_strict_warnings(scarab_launch)
-target_link_libraries(scarab_launch PRIVATE kernel32 user32 shell32)
+target_link_libraries(scarab_launch PRIVATE kernel32 user32 shell32 scarab_console_mount)
 scarab_configure_exe(scarab_launch)

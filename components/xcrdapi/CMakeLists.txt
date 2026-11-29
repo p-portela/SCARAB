@@ -7,6 +7,6 @@
 # layer's own shim over the real host.
 
 add_library(xcrdapi SHARED src/xcrdapi.cpp)
-target_link_libraries(xcrdapi PRIVATE kernel32)
+target_link_libraries(xcrdapi PRIVATE kernel32 scarab_console_mount)
 scarab_configure_shared(xcrdapi "${CMAKE_CURRENT_SOURCE_DIR}/xcrdapi.def")
 scarab_strict_warnings(xcrdapi)

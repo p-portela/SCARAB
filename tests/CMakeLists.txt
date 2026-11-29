@@ -212,3 +212,37 @@ set_tests_properties(G12_game_runtime PROPERTIES
   SKIP_RETURN_CODE 77
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:game_runtime_selftest>")
 
+# ---------------------------------------------------------------------------
+# G13: xcrdapi. The console's DirectStorage, driven through the exported ABI:
+# DStorageGetFactory by name, then the returned IDStorageFactoryX2's slots by
+# index. Slot order is asserted behaviourally against the console header's own
+# declaration (slot 4 opens a file, slot 8 takes the staging-buffer enum), the
+# refused slots must refuse by name with the out pointer nulled, and OpenFile /
+# GetHandle are checked against a real file's real bytes. Needs no GPU and no
+# console. SKIPs (77) when the shim DLL is not built.
+# ---------------------------------------------------------------------------
+add_executable(xcrdapi_selftest "${_t}/xcrdapi_selftest.cpp")
+scarab_configure_exe(xcrdapi_selftest)
+
+add_test(NAME G13_xcrdapi
+  COMMAND ${_launch} "$<TARGET_FILE:xcrdapi_selftest>" "$<TARGET_FILE:xcrdapi>")
+set_tests_properties(G13_xcrdapi PROPERTIES
+  SKIP_RETURN_CODE 77
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:xcrdapi_selftest>")
+
+# ---------------------------------------------------------------------------
+# G14: console-mount. The console drive letters onto host directories. A path
+# must be rewritten only when it names a mounted console letter, and handed on
+# untouched otherwise: a host path silently rewritten opens the wrong file, and
+# a console path silently passed through is what made the title's own assert
+# unattributable in the first place.
+# ---------------------------------------------------------------------------
+add_executable(console_mount_selftest "${_t}/console_mount_selftest.cpp")
+target_link_libraries(console_mount_selftest PRIVATE scarab_console_mount kernel32)
+scarab_configure_exe(console_mount_selftest)
+
+add_test(NAME G14_console_mount
+  COMMAND ${_launch} "$<TARGET_FILE:console_mount_selftest>")
+set_tests_properties(G14_console_mount PROPERTIES
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:console_mount_selftest>")
+

@@ -41,6 +41,8 @@
 #include <string>
 #include <vector>
 
+#include "console_mount.h"
+
 namespace {
 
 struct Section {
@@ -72,10 +74,116 @@ struct Image {
 };
 
 int usage() {
-    fputs("usage: scarab_launch <image.exe> [--list] [--deps <dir>]...\n"
+    fputs("usage: scarab_launch <image.exe> [--list] [--deps <dir>]... [--mount X:=<dir>]...\n"
           "  --list       parse and bind, but run nothing\n"
-          "  --deps <dir> extra directory to resolve import modules from\n", stderr);
+          "  --deps <dir> extra directory to resolve import modules from\n"
+          "  --mount X:=<dir> map console drive letter X: onto a host directory\n"
+          "               (the title reads its content from G:\\, which no PC has)\n",
+          stderr);
     return 1;
+}
+
+// A console title looks for its content on the game partition (G:\), a drive a
+// PC does not have. A drive letter cannot be created for a running process
+// (see console_mount.h), so the letter is translated where the path is used:
+// the table goes into the environment for every part of the layer to read, and
+// this process' own file overrides rewrite the title's paths. The mapping is
+// printed, so a run never depends on the machine by accident.
+bool mount_drive(const std::wstring& spec) {
+    size_t eq = spec.find(L'=');
+    if (eq == std::wstring::npos || eq < 2 || spec[1] != L':') {
+        fwprintf(stderr, L"scarab_launch: --mount %s: expected X:=<dir>\n", spec.c_str());
+        return false;
+    }
+    std::wstring target = spec.substr(eq + 1);
+    wchar_t full[MAX_PATH];
+    DWORD n = GetFullPathNameW(target.c_str(), MAX_PATH, full, nullptr);
+    if (!n || n >= MAX_PATH) {
+        fwprintf(stderr, L"scarab_launch: --mount %s: unusable target (error %lu)\n",
+                 spec.c_str(), GetLastError());
+        return false;
+    }
+    if (GetFileAttributesW(full) == INVALID_FILE_ATTRIBUTES) {
+        fwprintf(stderr, L"scarab_launch: --mount %s: %ls does not exist -- mounting a "
+                         L"directory that is not there would fail later, unnamed\n",
+                 spec.c_str(), full);
+        return false;
+    }
+    std::vector<scarab::Mount> mounts = scarab::current_mounts();
+    std::wstring letter = spec.substr(0, 2);
+    for (wchar_t& c : letter)
+        if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+    bool replaced = false;
+    for (scarab::Mount& m : mounts) {
+        if (_wcsicmp(m.letter.c_str(), letter.c_str()) == 0) {
+            m.root = full;
+            replaced = true;
+        }
+    }
+    if (!replaced) mounts.push_back(scarab::Mount{letter, full});
+    std::wstring table = scarab::format_mounts(mounts);
+    if (!SetEnvironmentVariableW(scarab::kMountEnv, table.c_str())) {
+        fwprintf(stderr, L"scarab_launch: --mount %s: cannot publish the table (error %lu)\n",
+                 spec.c_str(), GetLastError());
+        return false;
+    }
+    printf("scarab_launch: mount %ls -> %ls [real] (translated at the file APIs)\n",
+           letter.c_str(), full);
+    return true;
+}
+
+// The title's own file calls must see the mount too. Only the two the console
+// image actually uses are overridden -- GetFileAttributesW for its existence
+// probe and CreateFileW for its reads -- and an unmounted console letter is
+// named rather than passed through as a silent "file not found".
+unsigned g_logged_file_calls = 0;
+constexpr unsigned kFileLogCap = 8;
+
+void report_path(const char* api, const wchar_t* original, const wchar_t* used) {
+    if (g_logged_file_calls >= kFileLogCap) return;
+    ++g_logged_file_calls;
+    if (used) {
+        printf("scarab_launch: %s %ls -> %ls [mounted]\n", api, original, used);
+    } else {
+        wprintf(L"scarab_launch: %s %ls [refused] -- no mount for that drive letter; "
+                L"pass --mount X:=<dir>\n",
+                api && api[0] ? api : "file call", original);
+    }
+    fflush(stdout);
+}
+
+using GetFileAttributesWFn = DWORD(WINAPI*)(LPCWSTR);
+using CreateFileWFn = HANDLE(WINAPI*)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD,
+                                      DWORD, HANDLE);
+
+template <typename Fn>
+Fn real_of(const char* name) {
+    static HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    return reinterpret_cast<Fn>(GetProcAddress(k, name));
+}
+
+const wchar_t* maybe_translate(const wchar_t* path, wchar_t* buf, size_t cap, const char* api) {
+    if (scarab::translate_path(path, buf, cap)) {
+        report_path(api, path, buf);
+        return buf;
+    }
+    if (scarab::is_unmounted_drive_path(path)) report_path(api, path, nullptr);
+    return path;
+}
+
+DWORD WINAPI host_GetFileAttributesW(LPCWSTR path) {
+    wchar_t buf[32768];
+    return real_of<GetFileAttributesWFn>("GetFileAttributesW")(
+        maybe_translate(path, buf, 32768, "GetFileAttributesW"));
+}
+
+HANDLE WINAPI host_CreateFileW(LPCWSTR path, DWORD access, DWORD share,
+                               LPSECURITY_ATTRIBUTES sa, DWORD disposition, DWORD flags,
+                               HANDLE tmpl) {
+    wchar_t buf[32768];
+    return real_of<CreateFileWFn>("CreateFileW")(
+        maybe_translate(path, buf, 32768, "CreateFileW"), access, share, sa, disposition, flags,
+        tmpl);
 }
 
 bool read_file(const wchar_t* path, std::vector<BYTE>& out) {
@@ -449,6 +557,16 @@ FARPROC override_for(const std::string& module, const std::string& name) {
         return reinterpret_cast<FARPROC>(&host_CreateThread);
     if (name == "LoadLibraryExW" && loader_api)
         return reinterpret_cast<FARPROC>(&host_LoadLibraryExW);
+    // The title's content lives on a console drive letter; these two are where
+    // it asks for it (the console image's own probe and reads).
+    bool file_api = m == "kernel32.dll" || m == "kernelbase.dll" ||
+                    m.compare(0, 23, "api-ms-win-core-file-l1") == 0 ||
+                    m.compare(0, 26, "api-ms-win-core-file-l2") == 0;
+    if (file_api) {
+        if (name == "GetFileAttributesW")
+            return reinterpret_cast<FARPROC>(&host_GetFileAttributesW);
+        if (name == "CreateFileW") return reinterpret_cast<FARPROC>(&host_CreateFileW);
+    }
     return nullptr;
 }
 
@@ -645,11 +763,14 @@ int main() {
     std::wstring path;
     bool list = false;
     std::vector<std::wstring> deps;
+    std::vector<std::wstring> mounts;
     for (int i = 1; i < argc; i++) {
         if (!wcscmp(argv[i], L"--list")) {
             list = true;
         } else if (!wcscmp(argv[i], L"--deps") && i + 1 < argc) {
             deps.emplace_back(argv[++i]);
+        } else if (!wcscmp(argv[i], L"--mount") && i + 1 < argc) {
+            mounts.emplace_back(argv[++i]);
         } else if (path.empty() && argv[i][0] != L'-') {
             path = argv[i];
         } else {
@@ -657,6 +778,12 @@ int main() {
         }
     }
     if (path.empty()) return usage();
+
+    // Before anything reads a path: the title's drive letters must already
+    // resolve. A mount that fails is fatal -- running on with an unmapped G:\
+    // would fail later, somewhere that names nothing.
+    for (const std::wstring& m : mounts)
+        if (!mount_drive(m)) return 2;
 
     Image img;
     if (!read_file(path.c_str(), img.bytes)) {

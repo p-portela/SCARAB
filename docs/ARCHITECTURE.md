@@ -93,6 +93,8 @@ Two consequences worth stating:
 | `shader-bridge` | (library + tooling) | FSSM → RDNA2 → **DXIL** (the target both backends accept); root-signature → bindings | extraction done for all 25,321 shaders; recompiler in progress |
 | `memory-adapter` | (library) | console resource/heap flags, DCC and HTILE compression, tiling → PC heaps; the two-band budget model, the residency manager, and the per-frame reference producer that drives hot promotion | seam + policy; gate G8 |
 | `present-adapter` | (library) | `DXGIXPresentArray`, vblank/frame notifications → PC DXGI | seam only |
+| `console-mount` | (library) | the console's drive letters onto host directories: the mount table, the path rewrite, and the unmounted-letter report — linked by the launcher's Win32 overrides and by each shim's own file calls | built; gate G14 |
+| `xcrdapi` | `xcrdapi.dll` | the console's DirectStorage surface the title imports: `DStorageGetFactory` → `IDStorageFactoryX2`, with a real `OpenFile`/`IDStorageFileX` over real host handles and named refusals for the queue surface | built; gate G13 |
 
 ### 3.1 Why two DLLs instead of one
 
@@ -157,6 +159,9 @@ corruption.
 | G6 shader emitter | `wine dxc_emit_test.exe <dxcompiler.dll>` | HLSL → DXC → a container whose DXIL part holds LLVM bitcode, verified part-by-part (exits 77 = SKIP when the vendor DXC is absent) |
 | G7 backend identity | `python3 tests/test_backend_identity.py <launcher> integration_test.exe` | on Linux the resolved backend is vkd3d (not Microsoft), `SCARAB_BACKEND` and the resolved runtime agree (no warning), and a real device came back through it |
 | G8 memory adapter | `wine memory_adapter_selftest.exe` | the placement table over every XMem flag combination, the band model and residency manager, hot promotion *driven through the per-frame reference producer* (rate-aware: coverage and rate refusals), the upload ring's reuse and fence ordering, dirty-range flush plans, the bytes-crossed-per-frame counter and its budget assertion, ReBAR-aware placement and the tiled M4 seam — all with no GPU. G9–G11 exist for the xg oracle, the launcher and the present adapter. |
+| G12 game runtime | `wine game_runtime_selftest.exe` | the GDK family surface the title calls through `QueryApiImpl`, driven through the exported ABI by slot index: the XASYNC task queue (manual dispatch, FIFO order, delayed submission, termination) and the XAsync block lifecycle (run, status, bounded wait, cancel, completion routine, carried failure) |
+| G13 xcrdapi | `wine xcrdapi_selftest.exe <xcrdapi.dll>` | `DStorageGetFactory` by name and the returned `IDStorageFactoryX2`'s slots by index, with the order asserted behaviourally against the console header: slot 4 opens a real file whose bytes read back through `IDStorageFileX::GetHandle`, slot 8 takes the 32 MB staging enum, an unknown IID is `E_NOINTERFACE` with the out pointer nulled, a missing path is a real OS failure, and the refused slots refuse by name |
+| G14 console mount | `wine console_mount_selftest.exe` | a console drive letter is rewritten onto its host root (case-insensitively, either separator) and *everything else* — host paths, UNC names, device paths, relative paths — is handed on untouched, with an unmounted console letter reported rather than passed through |
 
 `tests/run_tests.sh` runs all of them and exits non-zero on any failure.
 

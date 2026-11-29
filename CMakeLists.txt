@@ -52,6 +52,7 @@ endif()
 # Targets
 # ---------------------------------------------------------------------------
 add_subdirectory(components/runtime-bridge)
+add_subdirectory(components/console-mount)
 add_subdirectory(components/extension-wrapper)
 add_subdirectory(components/shader-bridge)
 add_subdirectory(components/memory-adapter)
