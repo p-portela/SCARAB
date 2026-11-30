@@ -99,16 +99,20 @@ them and our emulation remains the only implementation.
 
 ## 4. The one dangerous assumption, and how it is defused
 
-Method *order* in the appended block is not recovered. If it is wrong, a call
-lands in the wrong function — normally the one failure mode that corrupts state
-silently.
+Method *order* inside the appended block was not recovered when this wrapper was
+written; the console header has since settled it (39 device slots at absolute
+44–82, 45 list slots at 62–106, 10 DMA slots at 24–33 —
+`docs/console-vtable-layout.md`). What the header also settles is that the block
+belongs to the **base** interface version, not after the last PC version — so the
+order is known but the wrapper's layout is still the wrong shape. That gap is the
+open item in the layout doc, not a missing fact.
 
-Every appended slot therefore **logs its own name and raw arguments**. If the
-order is wrong the log shows a method name that does not match the call the title
-made, which is a diagnosable symptom rather than silent corruption. Unknown slots
-(`XSlot_Device`, `XSlot_CommandList`) log slot index plus all four register
-arguments and return `E_NOTIMPL`, so a console method we have not placed yet is
-*recorded* instead of landing in an unrelated PC method.
+Every appended slot **still logs its own absolute index and raw arguments**. If a
+call arrives at the wrong position the log names the position and the method, which
+makes the misalignment a diagnosable symptom rather than silent corruption.
+Unknown slots (`XSlot_Device`, `XSlot_CommandList`) log slot index plus all four
+register arguments and return `E_NOTIMPL`, so a console method we have not placed
+yet is *recorded* instead of landing in an unrelated PC method.
 
 The same principle applies to IIDs: unknown `QueryInterface` calls are logged
 with their full GUID, and when the PC object can serve one the wrapper says so
@@ -215,7 +219,7 @@ and the wrapper's log, showing the console semantics doing real work:
 ```
 CreateCommandList(nodeMask=0, type=6 [CONSOLE DMA], alloc=..., riid=30bc77b9-8379) -> DMA wrapper
 FillRawBuffer: SizeBytes 6 is not DWORD aligned -> rejected (matches UMD)
-FillRawBuffer(res=..., off=0, size=8, value=0x0) -> E_NOTIMPL (needs compute-shader emulation)
+FillRawBuffer(res=..., off=0, size=8, value=0x0) -> real: 8-byte upload, 1 CopyBufferRegion, COMMON->COPY_DEST->COMMON
 OMSetFrontAndBackStencilRef(front=1, back=2) -> front forwarded, back recorded
 ```
 
@@ -241,17 +245,27 @@ the object really does implement it.
 | method | implementation |
 |---|---|
 | `OMSetFrontAndBackStencilRef(front, back)` | **real** — front forwarded to `OMSetStencilRef`, back recorded (PC has only a front reference) |
-| `RSSetDepthBiasX` | recorded only — D3D12 moved depth bias into the PSO, so there is no command-list state to set |
+| `RSSetDepthBiasX(depthBias, clamp, slope, depthClip)` | recorded only — D3D12 moved depth bias into the PSO, so there is no command-list state to set (the fourth argument comes from the console header) |
 | `OMSetSampleMaskX` | recorded only — PC sample mask is a PSO field |
-| `FillRawBuffer` | **UMD rule enforced** (DWORD alignment), then `E_NOTIMPL` — no PC pattern-fill exists |
-| `FillMemoryWithPattern` | `E_NOTIMPL` — needs a compute-shader or staging-buffer emulation |
+| `FillRawBuffer` | **real** — UMD DWORD-alignment rule enforced, then a 64 KiB mapped UPLOAD buffer copied across the range by the copy engine (`COMMON → COPY_DEST → COMMON`); verified byte-for-byte in G4 |
+| `FillMemoryWithPattern` | **real** — same mechanism with the pattern as the 4-byte value; refuses a size that is not a multiple of 4 |
 | `CopyResource` (DMA) | **real** — falls through to the generated forward, which is correct for a DMA engine copy |
 | `CreateCommandList` | **real** — maps the console DMA type onto the PC copy engine and returns the right wrapper |
-| `GetFrameStatisticsX` | zeroed |
-| `ScheduleFrameEventX`, `SetFrameIntervalX` | recorded |
+| `CreateCommandQueue` (PC method, hand-written) | **real** — wraps the queue so `ExecuteCommandLists` can swap a wrapper list for the PC list the runtime accepts |
+| `GetFrameStatisticsX(token, typeSet, count, stats)` | `E_NOTIMPL` — PC has no console frame-pipeline statistics; reporting zeros with `S_OK` was a fabricated success |
+| `ScheduleFrameEventX(type, offsetUs, list, flags)`, `SetFrameIntervalX(output, lengthUs, period, flags)` | recorded — PC presentation timing and frame events are DXGI's |
 | `SetDebugErrorFilterX` | mirrors the UMD's own validation, including the rejection |
-| `CreateCommandQueueX` | `E_NOTIMPL` — PC has no shader-based command queue |
+| `CreateCommandQueueX(pDesc, riid, ppQueue)` | `E_NOTIMPL` — PC has no shader-based command queue |
 | `XSlot_Device`, `XSlot_CommandList` | log slot index + raw arguments, `E_NOTIMPL` |
+
+**The positions are wrong, and that is not a per-method problem.** This table
+describes behaviour; where each method *sits* is a separate issue, settled by the
+console header: the block belongs at absolute 44 on the device (not after
+`ID3D12Device4`), 62 on the graphics list, 24 on the DMA list. The wrapper's
+inherited layout puts them elsewhere. `docs/console-vtable-layout.md` has the
+evidence, the retail title's measured slots that confirm it, and what the fix
+requires. Until that lands, a title reaching slot 44 gets a PC method, not
+`CreatePlacedResourceX`.
 
 Nothing here pretends to work. Methods with no PC equivalent fail loudly and say
 why; methods with an equivalent are real.

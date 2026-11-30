@@ -30,7 +30,7 @@
           "slot": 4,
           "name": "CreateCommandQueueX",
           "ret": "HRESULT",
-          "signature": "const void* pDesc, const void* pShaderQueueParams, REFIID riid, void** ppCommandQueue"
+          "signature": "const void* pDesc, REFIID riid, void** ppCommandQueue"
         },
         {
           "slot": 5,
@@ -175,33 +175,39 @@
         },
         {
           "slot": 33,
-          "name": "SetFrameIntervalX",
-          "ret": "HRESULT",
-          "signature": "UINT Interval, UINT Flags"
+          "name": "CreateComponentPlacedResourceX1",
+          "ret": "HRESULT"
         },
         {
           "slot": 34,
-          "name": "ScheduleFrameEventX",
+          "name": "SetFrameIntervalX",
           "ret": "HRESULT",
-          "signature": "UINT Id, UINT Flags"
+          "signature": "void* pOutputSyncTarget, UINT LengthInMicroseconds, UINT PeriodInIntervals, UINT Flags"
         },
         {
           "slot": 35,
+          "name": "ScheduleFrameEventX",
+          "ret": "HRESULT",
+          "signature": "UINT Type, UINT IntervalOffsetInMicroseconds, void* pAncillarySignalList, UINT Flags"
+        },
+        {
+          "slot": 36,
           "name": "WaitFrameEventX",
           "ret": "HRESULT"
         },
         {
-          "slot": 36,
+          "slot": 37,
           "name": "GetFrameStatisticsX",
           "ret": "HRESULT",
-          "signature": "void* pStatistics"
+          "signature": "UINT64 Token, UINT TypeSet, UINT* pCount, void* pStatistics"
         },
         {
-          "slot": 37,
+          "slot": 38,
           "name": "CreateCounterSetX",
           "ret": "HRESULT"
         }
-      ]
+      ],
+      "abs_base": 44
     },
     {
       "repo_struct": "ID3D12GraphicsCommandListX",
@@ -382,7 +388,7 @@
           "slot": 34,
           "name": "RSSetDepthBiasX",
           "ret": "void",
-          "signature": "INT DepthBias, FLOAT DepthBiasClamp, FLOAT SlopeScaledDepthBias"
+          "signature": "INT DepthBias, FLOAT DepthBiasClamp, FLOAT SlopeScaledDepthBias, BOOL DepthClipEnable"
         },
         {
           "slot": 35,
@@ -434,7 +440,8 @@
           "name": "DeferredPrimitiveBreakBatchX",
           "ret": "void"
         }
-      ]
+      ],
+      "abs_base": 62
     },
     {
       "repo_struct": "ID3D12ConsDmaCommandList",
@@ -491,7 +498,8 @@
           "name": "KickoffX",
           "ret": "void"
         }
-      ]
+      ],
+      "abs_base": 24
     }
   ]
 }

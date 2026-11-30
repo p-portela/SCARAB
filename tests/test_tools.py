@@ -808,8 +808,8 @@ def test_notimpl_census_matches_this_doc():
 
     # Never vacuous: every interface and every module that has refusals must be
     # seen, so a scanner that silently stops matching fails here.
-    assert con["total"] == 93, con["total"]
-    assert con["refused"] == 82, con["refused"]
+    assert con["total"] == 94, con["total"]
+    assert con["refused"] == 83, con["refused"]
     for iface in con["interfaces"]:
         assert iface["refused"] > 0, iface["struct"]
         assert len(iface["names"]) == iface["refused"]
@@ -822,12 +822,53 @@ def test_notimpl_census_matches_this_doc():
     total = (con["refused"]
              + sum(len(m["exports"]) + len(m["direct"]) + len(m["named"])
                    for m in mods.values()))
-    assert total == 156, total
+    assert total == 158, total
 
     doc = open(os.path.join(ROOT, "docs", "notimpl-census.md")).read()
     for line in notimpl_census.render(c).splitlines():
         if line.startswith("|"):
             assert line in doc, "census row not in docs/notimpl-census.md: " + line
+
+
+def test_console_slot_layout_matches_the_header_record():
+    """G5: the committed slot order is the console header's order, and the
+    absolute positions agree with a retail title's measured call sites.
+
+    This is the check that would have caught the missing
+    CreateComponentPlacedResourceX1: with it absent, every slot after 77 was one
+    position early and the measured 78/79/80 matched nothing.
+    """
+    import json
+    tsv = os.path.join(ROOT, "docs", "console-vtable-layout.tsv")
+    text = open(tsv).read()
+    # the column line is itself a comment (it starts with '#'), so it is not data
+    assert "# interface\tabs_slot\tblock_index\tname\tret" in text
+    rows = [ln.rstrip("\n").split("\t") for ln in text.splitlines()
+            if ln.strip() and not ln.startswith("#")]
+    data = json.load(open(os.path.join(ROOT, "components", "extension-wrapper",
+                                       "console_slots.json")))
+    cat = ("ID3D12Device", "ID3D12GraphicsCommandList", "ID3D12XboxDmaCommandList")
+
+    seen = {}
+    for iface, catname in zip(data["interfaces"], cat):
+        base = iface["abs_base"]
+        # columns: interface, abs_slot, block_index, name, ret
+        mine = [r for r in rows if r[0] == catname]
+        assert len(mine) == len(iface["slots"]), (catname, len(mine), len(iface["slots"]))
+        for i, s in enumerate(iface["slots"]):
+            r = mine[i]
+            assert r[3] == s["name"], (catname, i, r[3], s["name"])
+            assert int(r[1]) == base + i, (catname, i, r[1], base + i)
+            assert int(r[2]) == i
+            seen[s["name"]] = int(r[1])
+
+    # the three a retail title was measured calling, from its own dispatch
+    assert seen["SetFrameIntervalX"] == 78, seen["SetFrameIntervalX"]
+    assert seen["ScheduleFrameEventX"] == 79, seen["ScheduleFrameEventX"]
+    assert seen["WaitFrameEventX"] == 80, seen["WaitFrameEventX"]
+    # and the one that was missing from the committed data
+    assert seen["CreateComponentPlacedResourceX1"] == 77
+    assert seen["CreatePlacedResourceX"] == 44
 
 
 def main():

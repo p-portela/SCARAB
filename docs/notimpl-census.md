@@ -19,35 +19,45 @@ updated in the same commit.
 
 | Module | Refused entry points | Form |
 |---|---:|---|
-| extension-wrapper: ID3D12DeviceX | 33 | generated slot stubs (38 slots) |
+| extension-wrapper: ID3D12DeviceX | 34 | generated slot stubs (39 slots) |
 | extension-wrapper: ID3D12GraphicsCommandListX | 44 | generated slot stubs (45 slots) |
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
 | components/audio-shim | 23 | 23 exported stub, 1 log-only |
-| components/extension-wrapper | 1 | 1 return, 2 log-only, 2 gate assertion |
+| components/extension-wrapper | 2 | 2 return, 3 log-only, 3 gate assertion |
 | components/game-input | 23 | 23 return |
 | components/game-runtime | 5 | 5 return, 2 log-only |
 | components/memory-adapter | 16 | 16 exported stub, 1 log-only |
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 3 | 3 named refusal, 1 log-only |
 | tests | 0 | 13 gate assertion |
-| **total** | **156** | 82 slots, 39 exports, 32 returns, 3 named refusals |
+| **total** | **158** | 83 slots, 39 exports, 33 returns, 3 named refusals |
 
-Not entry points: 8 log-only refusals (void methods — the log *is* the only
-signal), 15 gate assertions that **require** a refusal.
+Not entry points: 9 log-only refusals (void methods — the log *is* the only
+signal), 16 gate assertions that **require** a refusal.
 
 Reading the units:
 
-- **82 slots** — of the 93 console extension positions in `console_slots.json`,
-  82 are emitted as `refuse_slot(n)` stubs. 11 are implemented (5 device
-  methods, `RSSetDepthBiasX`, and 5 DMA-list methods whose declarations are
-  covered by a base override). The share of the console surface this layer
-  actually serves is therefore **11/93**, not "most of it".
+- **83 slots** — of the 94 console extension positions the console header
+  declares, 83 are emitted as `refuse_slot(n)` stubs. 11 are implemented (5
+  device methods, `RSSetDepthBiasX`, and 5 DMA-list methods whose declarations are
+  covered by a base override). **But see the layout warning below: those positions
+  are not yet the positions a title calls.**
 - **39 exports** — 23 audio (`chad`/`xapu`/`AcpHal`) and 16 `xg_xs`. `xg_xs`
   implements 11 of its 27 exports; audio implements none, by construction.
-- **32 returns** — 23 `IGameInput*`, 5 game-runtime, 3 d3d12_xs free functions,
-  1 `CreateCommandQueueX`.
+- **33 returns** — 23 `IGameInput*`, 5 game-runtime, 3 d3d12_xs free functions,
+  1 `CreateCommandQueueX`, 1 `GetFrameStatisticsX`.
 - **3 named** — `xcrdapi`'s `CreateQueue`, `CreateQueue1`, `CreateStatusArray`
   through the shared `refused()` helper.
+
+## The 83 slots are not yet a work queue
+
+The console appends its extension block to the **base** interface version, before
+the later PC versions' methods; the wrapper inherits the last PC version and
+appends after it. From absolute slot 44 the device vtable is therefore
+misaligned, and adding an implementation at a position a title never reads buys
+nothing. `docs/console-vtable-layout.md` has the header evidence, the retail
+title's measured call sites that confirm it, and what the fix requires. Fix the
+layout first; then the slot list becomes a work queue.
 
 Not in this census, same grading: `shader-bridge` refuses the whole RDNA2 → DXIL
 chain with internal codes 10 (no decoder for native VOP3 modifiers) and 11 (no
@@ -59,7 +69,9 @@ synthesised binding record), not with `E_NOTIMPL`.
 
 Keep refusing, keep naming. This is 23 audio exports (SHAPE unit, XMA decoder,
 XDSP: hardware that has no PC equivalent), `CreateCommandQueueX` (shader-based
-command queue), `InternalDriverCallX` (private runtime↔UMD channel), 20 of the
+command queue), `GetFrameStatisticsX` (no console frame-pipeline statistics;
+returning zeros with `S_OK` was a fabricated success and is now `E_NOTIMPL`),
+`InternalDriverCallX` (private runtime↔UMD channel), 20 of the
 23 game-input methods (raw device reports/IOCTL, aggregate devices, dispatcher),
 `XGameUiShowPlayerProfileCardAsync` / `XGameUiShowTextEntryAsync` (no platform
 UI), and the console tiling/DCC/BVH layout math in `xg_xs`, which depends on
@@ -77,13 +89,17 @@ implemented `xg_xs` entries got (vendor DLL + oracle, or the shipped header).
 
 **Cheapest item in the whole census:** the five game-input reading methods
 (`GetCurrentReading`, `GetNextReading`, `GetPreviousReading`,
-`GetTemporalReading`, `RegisterReadingCallback`). Their blocker is only the
-`IGameInputReading` layout, and that interface is not console-specific —
-Microsoft ships GameInput on PC as a redistributable using the same header. An
-XInput-backed reading would replace a dead phantom pad with live input, which is
-the largest gameplay-visible gap in this list. It is **not implemented here**:
-doing it properly means reconstructing the `IGameInput`/`IGameInputDevice`/
-`IGameInputReading` vtables from that header, which is a milestone, not a patch.
+`GetTemporalReading`, `RegisterReadingCallback`). The header *is* available: the
+GDK ships `xbox/include/GameInput.h`, byte-identical to the PC
+`windows/include/GameInput.h`, and it carries one `IGameInput_<Method>(This, …)`
+macro per method in vtable order plus the input-state structs. What it does not
+carry is the C interface structs themselves, so the three vtables
+(`IGameInput`, `IGameInputDevice`, `IGameInputReading`) have to be rebuilt from
+the macro order before a reading object can be handed out. With that done the
+readings are real: the title's pad state comes from XInput, and the phantom pad
+stops being dead. It is **not implemented here** because rebuilding three vtables
+is a milestone, and a partially populated one is exactly the half-implementation
+`AGENTS.md` §10 forbids.
 
 ### C. Implemented, and what it took
 

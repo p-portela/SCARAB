@@ -6,147 +6,134 @@ extension method is therefore part of the ABI. This table is generated from
 Microsoft's own console header by `tools/dump_console_interfaces.py` and replaces
 the ordering assumption recorded in `console_extensions.h` ("assumption #1").
 
+**The block is appended to the *base* interface version, not to the last PC
+version.** That is why `abs slot` is the number that matters: on the console, the
+extension methods sit between `ID3D12Device`'s own methods and the ones
+`ID3D12Device1`.. add. `docs/console-vtable-layout.md` has the evidence and what it
+means for the wrapper's inheritance; `docs/console-vtable-layout.tsv` is the
+machine-readable copy of this table.
+
 The PC part of each vtable is compiler-verified (the wrapper derives from the real
 Agility interfaces and marks every forwarded method `override`). Only the appended
-block is listed here: `X-slot` is the index **within the appended block**, which is
-also the offset past the end of the PC vtable.
+block is listed here: `X-slot` is the index within the appended block, `abs slot`
+its position in the interface's own vtable.
 
-## ID3D12Device (Device)
+## ID3D12Device (ID3D12DeviceX)
 
-PC vtable `45` slots; `38` appended extension methods; total `83`.
+PC methods before the block `44`; appended extension methods `39`; interface vtable `83` slots.
 
-| X-slot | method | implemented in wrapper |
-|---:|---|---|
-| 0 | `CreatePlacedResourceX` | - |
-| 1 | `CreateComponentPlacedResourceX` | - |
-| 2 | `CreatePlacedShaderResourceViewX` | - |
-| 3 | `CreatePlacedUnorderedAccessViewX` | - |
-| 4 | `CreateCommandQueueX` | yes |
-| 5 | `SetDriverHintX` | - |
-| 6 | `SetHangCallbacksX` | - |
-| 7 | `ReportGpuHangX` | - |
-| 8 | `SetDebugFlagsX` | - |
-| 9 | `GetDebugFlagsX` | - |
-| 10 | `SetDebugCallbackX` | - |
-| 11 | `CreateDerivedGraphicsPipelineStateX` | - |
-| 12 | `SerializeGraphicsPipelineStateX` | - |
-| 13 | `DeserializeGraphicsPipelineStateX` | - |
-| 14 | `EnableManualGraphicsTLBInvalidationX` | - |
-| 15 | `GetDefaultMSAAParametersX` | - |
-| 16 | `CreateGraphicsPipelineStateX` | - |
-| 17 | `CreateSamplerX` | - |
-| 18 | `CreateComputePipelineStateX` | - |
-| 19 | `CreateDerivedComputePipelineStateX` | - |
-| 20 | `RegisterCustomFenceLocationX` | - |
-| 21 | `UnregisterCustomFenceLocationX` | - |
-| 22 | `SerializeComputePipelineStateX` | - |
-| 23 | `DeserializeComputePipelineStateX` | - |
-| 24 | `GetGpuHardwareConfigurationX` | - |
-| 25 | `SetDebugErrorFilterX` | yes |
-| 26 | `CreatePlacedRawShaderResourceViewX` | - |
-| 27 | `CreatePlacedRawUnorderedAccessViewX` | - |
-| 28 | `SetGpuMemoryPriorityX` | - |
-| 29 | `CreateCommandListX` | - |
-| 30 | `RegisterPagePoolX` | - |
-| 31 | `UnregisterPagePoolX` | - |
-| 32 | `CreateCommittedResourceX` | - |
-| 33 | `SetFrameIntervalX` | yes |
-| 34 | `ScheduleFrameEventX` | yes |
-| 35 | `WaitFrameEventX` | - |
-| 36 | `GetFrameStatisticsX` | yes |
-| 37 | `CreateCounterSetX` | - |
+| X-slot | abs slot | method | implemented in wrapper |
+|---:|---:|---|---|
+| 0 | 44 | `CreatePlacedResourceX` | - |
+| 1 | 45 | `CreateComponentPlacedResourceX` | - |
+| 2 | 46 | `CreatePlacedShaderResourceViewX` | - |
+| 3 | 47 | `CreatePlacedUnorderedAccessViewX` | - |
+| 4 | 48 | `CreateCommandQueueX` | yes |
+| 5 | 49 | `SetDriverHintX` | - |
+| 6 | 50 | `SetHangCallbacksX` | - |
+| 7 | 51 | `ReportGpuHangX` | - |
+| 8 | 52 | `SetDebugFlagsX` | - |
+| 9 | 53 | `GetDebugFlagsX` | - |
+| 10 | 54 | `SetDebugCallbackX` | - |
+| 11 | 55 | `CreateDerivedGraphicsPipelineStateX` | - |
+| 12 | 56 | `SerializeGraphicsPipelineStateX` | - |
+| 13 | 57 | `DeserializeGraphicsPipelineStateX` | - |
+| 14 | 58 | `EnableManualGraphicsTLBInvalidationX` | - |
+| 15 | 59 | `GetDefaultMSAAParametersX` | - |
+| 16 | 60 | `CreateGraphicsPipelineStateX` | - |
+| 17 | 61 | `CreateSamplerX` | - |
+| 18 | 62 | `CreateComputePipelineStateX` | - |
+| 19 | 63 | `CreateDerivedComputePipelineStateX` | - |
+| 20 | 64 | `RegisterCustomFenceLocationX` | - |
+| 21 | 65 | `UnregisterCustomFenceLocationX` | - |
+| 22 | 66 | `SerializeComputePipelineStateX` | - |
+| 23 | 67 | `DeserializeComputePipelineStateX` | - |
+| 24 | 68 | `GetGpuHardwareConfigurationX` | - |
+| 25 | 69 | `SetDebugErrorFilterX` | yes |
+| 26 | 70 | `CreatePlacedRawShaderResourceViewX` | - |
+| 27 | 71 | `CreatePlacedRawUnorderedAccessViewX` | - |
+| 28 | 72 | `SetGpuMemoryPriorityX` | - |
+| 29 | 73 | `CreateCommandListX` | - |
+| 30 | 74 | `RegisterPagePoolX` | - |
+| 31 | 75 | `UnregisterPagePoolX` | - |
+| 32 | 76 | `CreateCommittedResourceX` | - |
+| 33 | 77 | `CreateComponentPlacedResourceX1` | - |
+| 34 | 78 | `SetFrameIntervalX` | yes |
+| 35 | 79 | `ScheduleFrameEventX` | yes |
+| 36 | 80 | `WaitFrameEventX` | - |
+| 37 | 81 | `GetFrameStatisticsX` | yes |
+| 38 | 82 | `CreateCounterSetX` | - |
 
-Declared by the wrapper but absent from the header: `XSlot_Device` — these are repo-invented helpers or inherited PC methods, not console extensions.
+## ID3D12GraphicsCommandList (ID3D12GraphicsCommandListX)
 
-## ID3D12GraphicsCommandList (CommandList)
+PC methods before the block `62`; appended extension methods `45`; interface vtable `107` slots.
 
-PC vtable `62` slots; `45` appended extension methods; total `107`.
+| X-slot | abs slot | method | implemented in wrapper |
+|---:|---:|---|---|
+| 0 | 62 | `CopyMemoryToMemoryX` | - |
+| 1 | 63 | `FillMemoryWith32BitValueX` | - |
+| 2 | 64 | `FillMemoryWith64BitValueX` | - |
+| 3 | 65 | `FillMemoryWith128BitValueX` | - |
+| 4 | 66 | `SetOcclusionQueryControlX` | - |
+| 5 | 67 | `SetPerfectOcclusionQueriesX` | - |
+| 6 | 68 | `SetHiStencilControlX` | - |
+| 7 | 69 | `FlushPipelineX` | - |
+| 8 | 70 | `OMSetDepthBoundsX` | - |
+| 9 | 71 | `Write32BitValueBottomOfPipeX` | - |
+| 10 | 72 | `Write64BitValueBottomOfPipeX` | - |
+| 11 | 73 | `Wait32BitValueX` | - |
+| 12 | 74 | `Wait64BitValueX` | - |
+| 13 | 75 | `SetPixelShaderDepthForceZOrderX` | - |
+| 14 | 76 | `ExecuteIndirectBundleX` | - |
+| 15 | 77 | `SetupOrderedAppendCounterX` | - |
+| 16 | 78 | `WriteGDSX` | - |
+| 17 | 79 | `ReadGDSX` | - |
+| 18 | 80 | `DispatchX` | - |
+| 19 | 81 | `SetHiStencilStateX` | - |
+| 20 | 82 | `RSSetMSAAParametersX` | - |
+| 21 | 83 | `DrawIndexedX` | - |
+| 22 | 84 | `NopX` | - |
+| 23 | 85 | `CopyTextureRegionX` | - |
+| 24 | 86 | `CopyResourceX` | - |
+| 25 | 87 | `Deprecated_SetPredicationBufferX` | - |
+| 26 | 88 | `Deprecated_AdvancePredicationX` | - |
+| 27 | 89 | `ExecuteCommandListsX` | - |
+| 28 | 90 | `Write32BitValueTopOfPipeX` | - |
+| 29 | 91 | `Write64BitValueTopOfPipeX` | - |
+| 30 | 92 | `Write32BitValueBottomOfShaderX` | - |
+| 31 | 93 | `GetExecutionCommandSizeX` | - |
+| 32 | 94 | `CloseBundleX` | - |
+| 33 | 95 | `KickoffX` | - |
+| 34 | 96 | `RSSetDepthBiasX` | yes |
+| 35 | 97 | `SetGraphicsShaderLimitsX` | - |
+| 36 | 98 | `SetComputeShaderLimitsX` | - |
+| 37 | 99 | `SetResourceCompressionStateX` | - |
+| 38 | 100 | `DispatchMeshX` | - |
+| 39 | 101 | `DriverHintX` | - |
+| 40 | 102 | `StartCountersX` | - |
+| 41 | 103 | `SampleCountersX` | - |
+| 42 | 104 | `StopCountersX` | - |
+| 43 | 105 | `SetDeferredPrimitiveBatchBinningX` | - |
+| 44 | 106 | `DeferredPrimitiveBreakBatchX` | - |
 
-| X-slot | method | implemented in wrapper |
-|---:|---|---|
-| 0 | `CopyMemoryToMemoryX` | - |
-| 1 | `FillMemoryWith32BitValueX` | - |
-| 2 | `FillMemoryWith64BitValueX` | - |
-| 3 | `FillMemoryWith128BitValueX` | - |
-| 4 | `SetOcclusionQueryControlX` | - |
-| 5 | `SetPerfectOcclusionQueriesX` | - |
-| 6 | `SetHiStencilControlX` | - |
-| 7 | `FlushPipelineX` | - |
-| 8 | `OMSetDepthBoundsX` | - |
-| 9 | `Write32BitValueBottomOfPipeX` | - |
-| 10 | `Write64BitValueBottomOfPipeX` | - |
-| 11 | `Wait32BitValueX` | - |
-| 12 | `Wait64BitValueX` | - |
-| 13 | `SetPixelShaderDepthForceZOrderX` | - |
-| 14 | `ExecuteIndirectBundleX` | - |
-| 15 | `SetupOrderedAppendCounterX` | - |
-| 16 | `WriteGDSX` | - |
-| 17 | `ReadGDSX` | - |
-| 18 | `DispatchX` | - |
-| 19 | `SetHiStencilStateX` | - |
-| 20 | `RSSetMSAAParametersX` | - |
-| 21 | `DrawIndexedX` | - |
-| 22 | `NopX` | - |
-| 23 | `CopyTextureRegionX` | - |
-| 24 | `CopyResourceX` | - |
-| 25 | `Deprecated_SetPredicationBufferX` | - |
-| 26 | `Deprecated_AdvancePredicationX` | - |
-| 27 | `ExecuteCommandListsX` | - |
-| 28 | `Write32BitValueTopOfPipeX` | - |
-| 29 | `Write64BitValueTopOfPipeX` | - |
-| 30 | `Write32BitValueBottomOfShaderX` | - |
-| 31 | `GetExecutionCommandSizeX` | - |
-| 32 | `CloseBundleX` | - |
-| 33 | `KickoffX` | - |
-| 34 | `RSSetDepthBiasX` | yes |
-| 35 | `SetGraphicsShaderLimitsX` | - |
-| 36 | `SetComputeShaderLimitsX` | - |
-| 37 | `SetResourceCompressionStateX` | - |
-| 38 | `DispatchMeshX` | - |
-| 39 | `DriverHintX` | - |
-| 40 | `StartCountersX` | - |
-| 41 | `SampleCountersX` | - |
-| 42 | `StopCountersX` | - |
-| 43 | `SetDeferredPrimitiveBatchBinningX` | - |
-| 44 | `DeferredPrimitiveBreakBatchX` | - |
+## ID3D12XboxDmaCommandList (ID3D12ConsDmaCommandList)
 
-Declared by the wrapper but absent from the header: `FillMemoryWithPattern`, `OMSetSampleMaskX`, `OMSetFrontAndBackStencilRef`, `XSlot_CommandList` — these are repo-invented helpers or inherited PC methods, not console extensions.
+PC methods before the block `24`; appended extension methods `10`; interface vtable `34` slots.
 
-## Known structural gaps
+| X-slot | abs slot | method | implemented in wrapper |
+|---:|---:|---|---|
+| 0 | 24 | `CopyMemoryToMemoryX` | - |
+| 1 | 25 | `FillMemoryWith32BitValueX` | - |
+| 2 | 26 | `Write64BitValueBottomOfPipeX` | - |
+| 3 | 27 | `Wait64BitValueX` | - |
+| 4 | 28 | `CopyLastErrorCodeToMemoryX` | - |
+| 5 | 29 | `LZDecompressMemoryX` | - |
+| 6 | 30 | `LZCompressMemoryX` | - |
+| 7 | 31 | `JPEGDecodeMemoryX` | - |
+| 8 | 32 | `EnqueueDwordsX` | - |
+| 9 | 33 | `KickoffX` | - |
 
-Two are visible in the table and are **not** fixed by it:
-
-1. **Appended-block misalignment.** `wrap.cpp` declares its extension methods in
-   its own order, so the five device methods it implements sit at X-slots 0-4
-   instead of 4, 25, 33, 34, 36. The PC part of the vtable is compiler-verified
-   (`override` against the real interfaces); only this appended block is
-   assumed. Aligning it means declaring all 38 / 45 / 10 methods in header order
-   and refusing the unimplemented ones by name, which is mechanical but touches
-   the whole wrapper surface and its self-test.
-2. **DMA list base interface.** The console DMA command list derives from
-   `ID3D12CommandList` (24 PC slots + 10 = 34). The wrapper's
-   `ID3D12ConsDmaCommandList` derives from `ID3D12GraphicsCommandListX`
-   instead, so the vtable served for `IID_ID3D12ConsDmaCommandList` is far
-   longer than the real one. It has zero implemented extension methods today, so
-   nothing is lost yet, but serving that IID from the graphics-list object is
-   wrong in principle and needs its own wrapper class.
-
-## ID3D12XboxDmaCommandList (DmaCommandList)
-
-PC vtable `24` slots; `10` appended extension methods; total `34`.
-
-| X-slot | method | implemented in wrapper |
-|---:|---|---|
-| 0 | `CopyMemoryToMemoryX` | - |
-| 1 | `FillMemoryWith32BitValueX` | - |
-| 2 | `Write64BitValueBottomOfPipeX` | - |
-| 3 | `Wait64BitValueX` | - |
-| 4 | `CopyLastErrorCodeToMemoryX` | - |
-| 5 | `LZDecompressMemoryX` | - |
-| 6 | `LZCompressMemoryX` | - |
-| 7 | `JPEGDecodeMemoryX` | - |
-| 8 | `EnqueueDwordsX` | - |
-| 9 | `KickoffX` | - |
-
-Declared by the wrapper but absent from the header: `FillRawBuffer`, `CopyResource` — these are repo-invented helpers or inherited PC methods, not console extensions.
-
+`FillRawBuffer` and `FillMemoryWithPattern` are declared by the wrapper but are
+absent from the console header's function table: they are attested only by the UMD's
+validation strings, so their signatures are inferred (see `console_extensions.h`).
+`CopyResource` is an inherited PC method, not a console extension.

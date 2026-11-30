@@ -81,6 +81,7 @@ def classify(data):
     canonical = canonical_owner(ifaces)
     out = []
     for iface in ifaces:
+        base = iface.get("abs_base")
         rows = []
         for s in iface["slots"]:
             if "signature" in s:
@@ -91,6 +92,10 @@ def classify(data):
                 kind = "refused"
             rows.append({
                 "slot": s["slot"],
+                # Absolute vtable position, which is what a title's call site
+                # shows and what a crash report quotes. Falls back to the block
+                # index when the base has not been recorded.
+                "abs_slot": (base + s["slot"]) if base is not None else s["slot"],
                 "name": s["name"],
                 "ret": RET_MAP.get(s["ret"], s["ret"]),
                 "params": s.get("signature", "..."),
@@ -99,6 +104,7 @@ def classify(data):
             })
         out.append({"repo_struct": iface["repo_struct"],
                     "pc_base": iface["pc_base"],
+                    "abs_base": base,
                     "slots": rows})
     return out
 
@@ -131,18 +137,18 @@ def main():
             # The console's own enum types are not shippable here; this one is a
             # 4-byte flags value, so UINT carries it with the same width.
             if s["comment"]:
-                decl.append(f"    // slot {s['slot']}: {s['comment']}")
+                decl.append(f"    // slot {s['abs_slot']}: {s['comment']}")
             decl.append(f"    virtual {ret} STDMETHODCALLTYPE {s['name']}({params}) = 0;")
             if s["kind"] != "refused":
                 continue
             refused += 1
             if ret == "HRESULT":
-                body = f"        return refuse_slot({s['slot']});"
+                body = f"        return refuse_slot({s['abs_slot']});"
             elif ret == "void":
-                body = f"        refuse_slot({s['slot']});"
+                body = f"        refuse_slot({s['abs_slot']});"
             else:
-                body = f"        refuse_slot({s['slot']});\n        return 0;"
-            impl += ["", f"    // slot {s['slot']}",
+                body = f"        refuse_slot({s['abs_slot']});\n        return 0;"
+            impl += ["", f"    // slot {s['abs_slot']} (block +{s['slot']})",
                      f"    {ret} STDMETHODCALLTYPE {s['name']}(...) override {{",
                      body, "    }"]
 

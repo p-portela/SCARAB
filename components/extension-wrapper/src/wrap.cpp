@@ -319,14 +319,18 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObj
     }
 
     // ---- console extensions: graphics list ---------------------------------
+    // Header signature: (DepthBias, DepthBiasClamp, SlopeScaledDepthBias,
+    // DepthClipEnable). The clip-enable argument was missing from the earlier
+    // inferred form.
     void STDMETHODCALLTYPE RSSetDepthBiasX(INT DepthBias, FLOAT DepthBiasClamp,
-                                           FLOAT SlopeScaledDepthBias) override {
+                                           FLOAT SlopeScaledDepthBias,
+                                           BOOL DepthClipEnable) override {
         // No PC forward exists: D3D12 moved depth bias into the PSO
         // (D3D12_RASTERIZER_DESC::DepthBias/DepthBiasClamp/SlopeScaledDepthBias),
         // so unlike D3D11 there is no rasterizer bias command-list state to set.
         // Recorded with values so a future PSO-patching pass can honour it.
-        wlog("RSSetDepthBiasX(%d, %f, %f) -> recorded only (PC depth bias lives in the PSO)",
-             DepthBias, DepthBiasClamp, SlopeScaledDepthBias);
+        wlog("RSSetDepthBiasX(%d, %f, %f, clip=%d) -> recorded only (PC depth bias lives in the PSO)",
+             DepthBias, DepthBiasClamp, SlopeScaledDepthBias, DepthClipEnable ? 1 : 0);
     }
 
     void STDMETHODCALLTYPE FillMemoryWithPattern(ID3D12Resource* pResource, UINT64 Offset,
@@ -613,32 +617,52 @@ struct DeviceWrapper : public ID3D12DeviceX {
     }
 
     // ---- console device extensions -----------------------------------------
-    HRESULT STDMETHODCALLTYPE CreateCommandQueueX(const void* pDesc, const void* pShaderQueueParams,
-                                                 REFIID riid, void** ppCommandQueue) override {
+    // Signature from the console header: (pDesc, riid, ppCommandQueue). The
+    // earlier two-extra-argument form was inferred from the UMD's message and was
+    // wrong -- the header is the contract.
+    HRESULT STDMETHODCALLTYPE CreateCommandQueueX(const void* pDesc, REFIID riid,
+                                                 void** ppCommandQueue) override {
         // UMD: "shader-based command queues only support
         // D3D12_COMMAND_LIST_TYPE_COMPUTE." PC has no shader-based queue concept,
         // so this cannot be forwarded 1:1.
-        wlog("CreateCommandQueueX(desc=%p, params=%p, riid=%08lx) -> E_NOTIMPL "
-             "(PC has no shader-based command queue)", pDesc, pShaderQueueParams, riid.Data1);
+        wlog("CreateCommandQueueX(desc=%p, riid=%08lx) -> E_NOTIMPL "
+             "(PC has no shader-based command queue)", pDesc, riid.Data1);
         if (ppCommandQueue) *ppCommandQueue = nullptr;
         return E_NOTIMPL;
     }
 
-    HRESULT STDMETHODCALLTYPE GetFrameStatisticsX(void* pStatistics) override {
-        if (pStatistics) memset(pStatistics, 0, 64);
-        wlog("GetFrameStatisticsX -> zeroed (PC has no console frame statistics)");
+    // The console reports frame pipeline statistics through this call; a PC
+    // runtime has no equivalent numbers. Reporting zeros with S_OK would be the
+    // silent success AGENTS.md §4 forbids, so it refuses and says why.
+    HRESULT STDMETHODCALLTYPE GetFrameStatisticsX(UINT64 Token, UINT TypeSet, UINT* pCount,
+                                                  void* pStatistics) override {
+        if (pCount) *pCount = 0;
+        wlog("GetFrameStatisticsX(token=0x%llx, typeSet=0x%x) -> E_NOTIMPL "
+             "(PC has no console frame-pipeline statistics)", (unsigned long long)Token, TypeSet);
+        return E_NOTIMPL;
+    }
+
+    // Header signature: (Type, IntervalOffsetInMicroseconds, pAncillarySignalList,
+    // Flags). The earlier two-argument form came from the UMD message, not the API.
+    HRESULT STDMETHODCALLTYPE ScheduleFrameEventX(UINT Type, UINT IntervalOffsetInMicroseconds,
+                                                  void* pAncillarySignalList, UINT Flags) override {
+        wlog("ScheduleFrameEventX(type=%u, offsetUs=%u, list=%p, flags=0x%x) -> recorded "
+             "(PC has no frame-event scheduler; a title waiting on it will not be woken)",
+             Type, IntervalOffsetInMicroseconds, pAncillarySignalList, Flags);
         return S_OK;
     }
 
-    HRESULT STDMETHODCALLTYPE ScheduleFrameEventX(UINT Id, UINT Flags) override {
-        wlog("ScheduleFrameEventX(id=%u, flags=0x%x) -> recorded", Id, Flags);
-        return S_OK;
-    }
-
-    HRESULT STDMETHODCALLTYPE SetFrameIntervalX(UINT Interval, UINT Flags) override {
-        m_frameInterval = Interval; m_frameIntervalFlags = Flags;
-        wlog("SetFrameIntervalX(interval=%u, flags=0x%x) -> recorded (PC presentation timing is "
-             "DXGI's)", Interval, Flags);
+    // Header signature: (pOutputSyncTarget, LengthInMicroseconds, PeriodInIntervals,
+    // Flags). The console declares the first argument as IDXGIOutput*; it is
+    // carried as void* because this translation unit does not include dxgi.h and
+    // the pointer is opaque here -- same width, same ABI.
+    HRESULT STDMETHODCALLTYPE SetFrameIntervalX(void* pOutputSyncTarget,
+                                                UINT LengthInMicroseconds, UINT PeriodInIntervals,
+                                                UINT Flags) override {
+        m_frameInterval = LengthInMicroseconds; m_frameIntervalFlags = Flags;
+        wlog("SetFrameIntervalX(output=%p, lengthUs=%u, period=%u, flags=0x%x) -> recorded "
+             "(PC presentation timing is DXGI's)", pOutputSyncTarget, LengthInMicroseconds,
+             PeriodInIntervals, Flags);
         return S_OK;
     }
 
@@ -750,31 +774,35 @@ extern "C" int scarab_wrapper_selftest(void) {
 
     // 4. console-only device methods must be callable and must not touch a null PC
     checks++;
-    if (d->SetFrameIntervalX(2, 0) != S_OK) { wlog("FAIL SetFrameIntervalX"); fails++; }
+    if (d->SetFrameIntervalX(nullptr, 2, 1, 0) != S_OK) { wlog("FAIL SetFrameIntervalX"); fails++; }
     checks++;
-    if (d->GetFrameStatisticsX(nullptr) != S_OK) { wlog("FAIL GetFrameStatisticsX"); fails++; }
+    // no PC frame-pipeline statistics exist, so the honest answer is a refusal --
+    // zeros with S_OK would be a fabricated success.
+    UINT statCount = 7;
+    if (d->GetFrameStatisticsX(0, 0, &statCount, nullptr) != E_NOTIMPL || statCount != 0) {
+        wlog("FAIL GetFrameStatisticsX should refuse and report zero statistics"); fails++; }
     checks++;
     if (d->SetDebugErrorFilterX(0, 0) != E_INVALIDARG) {
         wlog("FAIL SetDebugErrorFilterX should reject ErrorIdentifier 0"); fails++; }
     checks++;
     if (d->SetDebugErrorFilterX(1, 0) != S_OK) { wlog("FAIL SetDebugErrorFilterX valid"); fails++; }
     checks++;
-    if (d->CreateCommandQueueX(nullptr, nullptr, IID_ID3D12Device, &pv) != E_NOTIMPL) {
+    if (d->CreateCommandQueueX(nullptr, IID_ID3D12Device, &pv) != E_NOTIMPL) {
         wlog("FAIL CreateCommandQueueX should refuse"); fails++; }
 
     // 5. an unimplemented console slot must refuse by index, not crash.
-    // CreateCounterSetX is device slot 37 -- the last one, which is exactly the
-    // case the old invented order could not address at all.
+    // CreateCounterSetX is the last device slot (absolute 82) -- exactly the case
+    // the old invented order could not address at all.
     checks++;
     if (d->CreateCounterSetX(nullptr, 0, 0, nullptr) != E_NOTIMPL) {
-        wlog("FAIL CreateCounterSetX (slot 37) should refuse"); fails++; }
+        wlog("FAIL CreateCounterSetX (slot 82) should refuse"); fails++; }
 
     // 6. console list methods must not touch a null PC and must honour UMD rules
     checks++;
     CommandListWrapper* l2 = new CommandListWrapper(nullptr, d, false);
     l2->OMSetFrontAndBackStencilRef(3, 5);      // front forwarded, back recorded
     l2->OMSetSampleMaskX(0xffffffff);           // recorded only
-    l2->RSSetDepthBiasX(10, 1.0f, 2.0f);        // recorded only
+    l2->RSSetDepthBiasX(10, 1.0f, 2.0f, TRUE);  // recorded only
     l2->FillMemoryWithPattern(nullptr, 0, 16, 0xdeadbeef);
     l2->FillRawBuffer(nullptr, 0, 6, 0);        // 6 is not DWORD aligned -> rejected
     l2->FillRawBuffer(nullptr, 0, 8, 0);        // aligned, but no PC list -> refused, no crash
