@@ -23,7 +23,7 @@ updated in the same commit.
 | extension-wrapper: ID3D12GraphicsCommandListX | 44 | generated slot stubs (45 slots) |
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
 | extension-wrapper: ID3D12GraphicsCommandListX (console-only slots) | 21 | generated slot stubs (21 slots) |
-| components/audio-shim | 16 | 16 exported stub, 1 log-only |
+| components/audio-shim | 10 | 10 exported stub, 1 log-only |
 | components/extension-wrapper | 2 | 2 return, 4 log-only, 4 gate assertion |
 | components/game-input | 22 | 22 return, 2 log-only |
 | components/game-runtime | 4 | 4 return, 1 log-only |
@@ -31,7 +31,7 @@ updated in the same commit.
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 2 | 2 return, 3 log-only |
 | tests | 0 | 9 gate assertion |
-| **total** | **169** | 104 slots, 32 exports, 33 returns, 0 named refusals |
+| **total** | **163** | 104 slots, 26 exports, 33 returns, 0 named refusals |
 
 Not entry points: 13 log-only refusals (void methods), 14 gate assertions that *require* a refusal.
 signal), 18 gate assertions that **require** a refusal.
@@ -44,10 +44,11 @@ Reading the units:
   graphics-list positions the PC header has no method for at all (`DispatchRaysX`,
   `SyncTopOfPipeX`, `PrefetchMemoryX`, ...), emitted as generated refusal thunks
   from `docs/console-graphics-list.tsv`.
-- **32 exports** — 16 audio and 16 `xg_xs`. `xg_xs` implements 11 of its 27
-  exports. Audio: `chad` (XDSP) is implemented now (connect/activate/submit/
-  deactivate/disconnect, with the transform recorded as silence); `xapu` and
-  `AcpHal` still refuse every export.
+- **26 exports** — 10 audio (`AcpHal`) and 16 `xg_xs`. `xg_xs` implements 11 of
+  its 27 exports. Audio: `chad` (XDSP) and `xapu` (XAPU) are implemented — session,
+  streams, command/result rings, counters and every documented refusal — with the
+  DSP transform and the Opus decode recorded (silence / no frames) rather than
+  faked. `AcpHal` still refuses every export.
 - **31 returns** — 22 `IGameInput*`, 4 game-runtime, 3 d3d12_xs free functions,
   1 `CreateCommandQueueX`, 1 `GetFrameStatisticsX`.
 - **3 named** — `xcrdapi`'s `CreateQueue`, `CreateQueue1`, `CreateStatusArray`
@@ -128,8 +129,22 @@ is a milestone, and a partially populated one is exactly the half-implementation
   the pending-results and "no active streams" rules. Handles are checked against
   a registry, so a stale one is refused instead of dereferenced.
   **Recorded divergence:** the DSP transform is not modelled, so the output block
-  is written as silence and the log says so once per stream. G19 (31 checks)
-  drives all of it, including every documented refusal path.
+  is written as silence and the log says so once per stream.
+
+- **xapu (XAPU), the whole session surface** — `real` for everything except the
+  decode. `XApuConnect` validates every documented parameter (process type, 1..500
+  streams, 1..16 queued per stream, the per-type frame counts), allocates the base
+  data block the title partitions, and creates the result-ready event when asked;
+  `XApuEnqueueCommand` runs the documented state machine (activate on a live stream
+  is `XAPU_E_ALREADY_ACTIVE`, process/reset on a dead one is
+  `XAPU_E_INVALID_STREAM_INDEX`) and the per-stream queue depth
+  (`XAPU_E_QUEUE_FULL`); `XApuDequeueResult` / `XApuGetResultCount` are the FIFO
+  and its counters; `XApuGetUtilization` reports this layer's pool. Disconnect with
+  results uncollected reports `XAPU_E_PENDING_RESULTS` and releases the block and
+  event, as the header says it must.
+  **Recorded divergence:** there is no Opus decoder here, so a Process result
+  carries no frames (`NeedMoreInput`, zero lengths) instead of invented PCM.
+  G19 (61 checks) covers both surfaces and every refusal path in them.
 
 - **`FillRawBuffer`, `FillMemoryWithPattern`** — `real`. A 64 KiB mapped UPLOAD
   buffer holds the value once; `CopyBufferRegion` writes it across the range with
@@ -219,4 +234,4 @@ it:
 | G12 `game_runtime_selftest` | the composite queue over shared ports (both directions, and after the original handle closes); unmapped XASYNC slots still refuse |
 | G13 `xcrdapi_selftest` | `CreateQueue`, `CreateQueue1`, `CreateStatusArray` refuse and null the out pointer |
 | G18 `gameinput_selftest` | the reading vtables by index: shape, state round-trip, history direction, callback delivery and stop, and a non-gamepad kind refusing |
-| G19 `audio_selftest` | chad/XDSP: every documented invalid parameter refused, buffer rules (inside the registered memory, 16-byte aligned) enforced, sequence/status advancing, silence written as the stated divergence, stale handles refused |
+| G19 `audio_selftest` | chad/XDSP and xapu/XAPU: every documented invalid parameter refused, chad's buffer rules (inside the registered memory, 16-byte aligned), sequence/status advancing, xapu's rings/state machine/counters and result event, the recorded silence and zero-frame divergences, stale handles refused |

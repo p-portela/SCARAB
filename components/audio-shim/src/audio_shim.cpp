@@ -49,11 +49,6 @@ static HRESULT refuse(const char* name) {
     return E_NOTIMPL;
 }
 
-static uint32_t refuse_u32(const char* name) {
-    refuse(name);
-    return 0;
-}
-
 // --- chad.dll: XDSP --------------------------------------------------------
 // Declarations, struct layouts and error codes transcribed from the GDK's
 // mf_x/xdspaudio.h. The header is not shippable with this repository, so the
@@ -418,17 +413,386 @@ extern "C" HRESULT WINAPI XDspDeactivate(XDspStreamHandle s) {
 }
 
 // --- xapu.dll: XAPU --------------------------------------------------------
-#define REFUSE_HR(name) extern "C" HRESULT WINAPI name(...) { return refuse(#name); }
+// Declarations, struct layouts and error codes from the GDK's mf_x/xapu.h
+// (pack(1)). What is real: the session (memory and result event), the per-stream
+// command/result rings with their documented limits, the stream state machine
+// (activate/deactivate/reset), the counters, and every documented refusal.
+// What is recorded: the Opus decode / sample-rate convert itself. This layer has
+// no decoder, so a Process command completes with a result that carries no frames
+// (NeedMoreInput) and the log says so once -- inventing PCM would be worse than
+// silence, and a fake PROCESSING_ERROR would blame the title's packet.
+static constexpr HRESULT XAPU_E_QUEUE_FULL = static_cast<HRESULT>(0x8AC81000u);
+static constexpr HRESULT XAPU_E_PENDING_RESULTS = static_cast<HRESULT>(0x8AC81001u);
+static constexpr HRESULT XAPU_E_INVALID_COMMAND = static_cast<HRESULT>(0x8AC81002u);
+static constexpr HRESULT XAPU_E_INVALID_STREAM_INDEX = static_cast<HRESULT>(0x8AC81003u);
+static constexpr HRESULT XAPU_E_NO_DEVICE_RESOURCES = static_cast<HRESULT>(0x8AC81004u);
+static constexpr HRESULT XAPU_E_ALREADY_ACTIVE = static_cast<HRESULT>(0x8AC81005u);
 
-REFUSE_HR(XApuConnect)
-REFUSE_HR(XApuDisconnect)
-REFUSE_HR(XApuEnqueueCommand)
-REFUSE_HR(XApuDequeueResult)
-REFUSE_HR(XApuGetUtilization)
+enum : uint32_t {
+    XAPU_DECODE_OPUS = 1,
+    XAPU_DECODE_CONVERT_OPUS = 2,
+    XAPU_CONVERT_PCM = 3,
+};
+enum : uint32_t {
+    XAPU_CMD_NONE = 0,
+    XAPU_CMD_ACTIVATE = 1,
+    XAPU_CMD_DEACTIVATE = 2,
+    XAPU_CMD_PROCESS = 3,
+    XAPU_CMD_NOTIFY = 4,
+    XAPU_CMD_RESET = 5,
+};
+enum : uint32_t { XAPU_OPT_SIGNAL_ON_COMPLETION = 1, XAPU_OPT_FLUSH = 2, XAPU_OPT_DECODER = 4 };
+enum : uint32_t { XAPU_STATE_OUTPUT_READY = 1, XAPU_STATE_NEED_MORE_INPUT = 2 };
+enum : uint32_t { XAPU_CONNECT_ENABLE_RESULT_EVENT = 8 };
 
-extern "C" uint32_t WINAPI XApuGetResultCount(...) { return refuse_u32("XApuGetResultCount"); }
+constexpr uint32_t XAPU_MAX_STREAMS = 500;      // documented per client
+constexpr uint32_t XAPU_MAX_QUEUED = 16;        // documented per stream
+
+#pragma pack(push, 1)
+struct XApuConnectInputParameters {
+    uint32_t processType;
+    uint32_t maxStreamCount;
+    uint32_t maxQueuedCommandsPerStream;
+    uint32_t baseDataLength;
+    uint32_t maxFrameCountPerOutput;
+    uint32_t options;
+};
+
+struct XApuConnectOutputParameters {
+    void* baseData;
+    HANDLE resultReadyEvent;
+};
+
+struct XApuCommandId {
+    uint32_t type;
+    uint32_t streamIndex;
+    uint32_t sequence;
+    uint32_t options;
+    void* context;
+};
+
+struct XApuResult {
+    XApuCommandId id;
+    uint32_t state;
+    uint64_t stateData;
+    uint64_t totalExecutionTime;
+    HRESULT errorCode;
+    uint32_t outputFrameCount;
+    uint32_t outputDataLength;
+    void* outputData;
+    float currentPitch;
+    uint32_t inputDataLength;
+    void* inputData;
+};
+
+struct XApuUtilization {
+    uint32_t availableStreamCount;
+    uint32_t maximumStreamCount;
+};
+#pragma pack(pop)
+
+typedef struct XAPU* XApuHandle;
+
+struct XAPU {
+    uint32_t process_type;
+    uint32_t max_streams;
+    uint32_t max_queued;
+    uint32_t max_frames_per_output;
+    void* base;
+    uint32_t base_len;
+    HANDLE event;
+    uint32_t total_commands;
+    uint32_t total_results;          // dequeued, per the header's counter
+    uint32_t *stream_queued;         // one counter per stream
+    bool *stream_active;             // one flag per stream
+    XApuResult* ring;                // results, in command order
+    uint32_t ring_cap;
+    uint32_t ring_head;
+    uint32_t ring_count;
+    bool said_no_decode;
+};
+
+static constexpr unsigned kMaxXapu = 8;
+static XAPU* g_xapu[kMaxXapu];
+
+static bool xapu_live(XAPU* h) {
+    if (!h) return false;
+    lock();
+    bool found = false;
+    for (XAPU* x : g_xapu) if (x == h) { found = true; break; }
+    unlock();
+    return found;
+}
+
+static uint32_t xapu_active_total() {
+    uint32_t n = 0;
+    for (XAPU* x : g_xapu) {
+        if (!x || !x->stream_active) continue;
+        for (uint32_t i = 0; i < x->max_streams; i++)
+            if (x->stream_active[i]) n++;
+    }
+    return n;
+}
+
+extern "C" HRESULT WINAPI XApuConnect(XApuConnectInputParameters* params,
+                                      XApuConnectOutputParameters* out, XApuHandle* handle) {
+    if (handle) *handle = nullptr;
+    if (out) {
+        out->baseData = nullptr;
+        out->resultReadyEvent = nullptr;
+    }
+    if (!params || !out || !handle) return E_POINTER;
+    const uint32_t type = params->processType;
+    if (type != XAPU_DECODE_OPUS && type != XAPU_DECODE_CONVERT_OPUS &&
+        type != XAPU_CONVERT_PCM) {
+        printf("audio: XApuConnect: process type %u is not one of the three documented "
+               "types -> E_INVALIDARG\n", type);
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    if (params->maxStreamCount < 1 || params->maxStreamCount > XAPU_MAX_STREAMS) {
+        printf("audio: XApuConnect: maxStreamCount %u outside 1..%u -> E_INVALIDARG\n",
+               params->maxStreamCount, XAPU_MAX_STREAMS);
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    if (params->maxQueuedCommandsPerStream < 1 ||
+        params->maxQueuedCommandsPerStream > XAPU_MAX_QUEUED) {
+        printf("audio: XApuConnect: maxQueuedCommandsPerStream %u outside 1..%u -> "
+               "E_INVALIDARG\n", params->maxQueuedCommandsPerStream, XAPU_MAX_QUEUED);
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    if (params->baseDataLength == 0) {
+        printf("audio: XApuConnect: baseDataLength 0 -> E_INVALIDARG\n");
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    if (type == XAPU_DECODE_OPUS) {
+        if (params->maxFrameCountPerOutput != 0) {
+            printf("audio: XApuConnect: DecodeOpus takes maxFrameCountPerOutput 0, not %u -> "
+                   "E_INVALIDARG\n", params->maxFrameCountPerOutput);
+            fflush(stdout);
+            return E_INVALIDARG;
+        }
+    } else {
+        const uint32_t f = params->maxFrameCountPerOutput;
+        if (f != 512 && f != 1024 && f != 256 && f != 480 && f != 960) {
+            printf("audio: XApuConnect: maxFrameCountPerOutput %u is not one of "
+                   "256/480/512/960/1024 -> E_INVALIDARG\n", f);
+            fflush(stdout);
+            return E_INVALIDARG;
+        }
+    }
+
+    XAPU* h = static_cast<XAPU*>(calloc(1, sizeof(XAPU)));
+    if (!h) return E_OUTOFMEMORY;
+    h->process_type = type;
+    h->max_streams = params->maxStreamCount;
+    h->max_queued = params->maxQueuedCommandsPerStream;
+    h->max_frames_per_output = params->maxFrameCountPerOutput;
+    h->base_len = params->baseDataLength;
+    h->base = VirtualAlloc(nullptr, params->baseDataLength, MEM_COMMIT | MEM_RESERVE,
+                           PAGE_READWRITE);
+    if (!h->base) {
+        const DWORD e = GetLastError();
+        free(h);
+        printf("audio: XApuConnect: baseData allocation of %u bytes failed: %lu -> the OS "
+               "error, not a size we did not reserve\n", params->baseDataLength,
+               static_cast<unsigned long>(e));
+        fflush(stdout);
+        return HRESULT_FROM_WIN32(e);
+    }
+    h->ring_cap = h->max_streams * h->max_queued;
+    h->stream_queued = static_cast<uint32_t*>(calloc(h->max_streams, sizeof(uint32_t)));
+    h->stream_active = static_cast<bool*>(calloc(h->max_streams, sizeof(bool)));
+    h->ring = static_cast<XApuResult*>(calloc(h->ring_cap, sizeof(XApuResult)));
+    if (!h->stream_queued || !h->stream_active || !h->ring) {
+        VirtualFree(h->base, 0, MEM_RELEASE);
+        free(h->stream_queued);
+        free(h->stream_active);
+        free(h->ring);
+        free(h);
+        return E_OUTOFMEMORY;
+    }
+    if (params->options & XAPU_CONNECT_ENABLE_RESULT_EVENT) {
+        h->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!h->event) {
+            const DWORD e = GetLastError();
+            printf("audio: XApuConnect: CreateEvent failed: %lu\n",
+                   static_cast<unsigned long>(e));
+            fflush(stdout);
+        }
+    }
+    uint32_t slot = kMaxXapu;
+    lock();
+    for (unsigned i = 0; i < kMaxXapu; i++)
+        if (!g_xapu[i]) { g_xapu[i] = h; slot = i; break; }
+    unlock();
+    if (slot == kMaxXapu) {
+        if (h->event) CloseHandle(h->event);
+        VirtualFree(h->base, 0, MEM_RELEASE);
+        free(h->stream_queued);
+        free(h->stream_active);
+        free(h->ring);
+        free(h);
+        printf("audio: XApuConnect -> XAPU_E_NO_DEVICE_RESOURCES (no client slots left)\n");
+        fflush(stdout);
+        return XAPU_E_NO_DEVICE_RESOURCES;
+    }
+    out->baseData = h->base;   // page-aligned, so 16-byte aligned as documented
+    out->resultReadyEvent = h->event;
+    *handle = h;
+    printf("audio: XApuConnect(type=%u, streams=%u, queued=%u, base=%u bytes) -> %p "
+           "[real: memory, rings, event; the decode itself is not modelled]\n",
+           type, h->max_streams, h->max_queued, h->base_len, static_cast<void*>(h));
+    fflush(stdout);
+    return S_OK;
+}
+
+extern "C" HRESULT WINAPI XApuDisconnect(XApuHandle h) {
+    if (!xapu_live(h)) return E_INVALIDARG;
+    // Every result still in the ring is a command the caller has not collected.
+    const uint32_t pending = h->ring_count;
+    lock();
+    for (XAPU*& slot : g_xapu) if (slot == h) { slot = nullptr; break; }
+    unlock();
+    if (h->event) CloseHandle(h->event);
+    if (h->base) VirtualFree(h->base, 0, MEM_RELEASE);
+    free(h->stream_queued);
+    free(h->stream_active);
+    free(h->ring);
+    const HRESULT hr = pending ? XAPU_E_PENDING_RESULTS : S_OK;
+    printf("audio: XApuDisconnect(%p) -> 0x%08lx%s\n", static_cast<void*>(h),
+           static_cast<unsigned long>(hr),
+           pending ? " (results were still queued; resources released as documented)" : "");
+    fflush(stdout);
+    free(h);
+    return hr;
+}
+
+static HRESULT xapu_push_result(XAPU* h, const XApuResult& r) {
+    if (h->ring_count >= h->ring_cap) return XAPU_E_QUEUE_FULL;
+    const uint32_t idx = (h->ring_head + h->ring_count) % h->ring_cap;
+    h->ring[idx] = r;
+    h->ring_count++;
+    return S_OK;
+}
+
+extern "C" HRESULT WINAPI XApuEnqueueCommand(XApuHandle h, XApuCommandId* command,
+                                             uint32_t* total_command_count) {
+    if (total_command_count) *total_command_count = 0;
+    if (!xapu_live(h)) return E_INVALIDARG;
+    if (!command) return E_POINTER;
+    if (command->type < XAPU_CMD_ACTIVATE || command->type > XAPU_CMD_RESET) {
+        printf("audio: XApuEnqueueCommand: command type %u is not documented -> "
+               "XAPU_E_INVALID_COMMAND\n", command->type);
+        fflush(stdout);
+        return XAPU_E_INVALID_COMMAND;
+    }
+    if (command->streamIndex >= h->max_streams) {
+        printf("audio: XApuEnqueueCommand: stream index %u outside 0..%u -> "
+               "XAPU_E_INVALID_STREAM_INDEX\n", command->streamIndex, h->max_streams - 1);
+        fflush(stdout);
+        return XAPU_E_INVALID_STREAM_INDEX;
+    }
+    const uint32_t s = command->streamIndex;
+    if (h->stream_queued[s] >= h->max_queued) {
+        printf("audio: XApuEnqueueCommand: stream %u already has %u command(s) queued -> "
+               "XAPU_E_QUEUE_FULL\n", s, h->stream_queued[s]);
+        fflush(stdout);
+        return XAPU_E_QUEUE_FULL;
+    }
+
+    // The state machine the header describes: an activate on a live stream is an
+    // error, and process/reset on a stream that is not active is one too.
+    if (command->type == XAPU_CMD_ACTIVATE) {
+        if (h->stream_active[s]) return XAPU_E_ALREADY_ACTIVE;
+        h->stream_active[s] = true;
+    } else if (command->type == XAPU_CMD_DEACTIVATE) {
+        if (!h->stream_active[s]) return XAPU_E_INVALID_STREAM_INDEX;
+        h->stream_active[s] = false;
+    } else if (command->type == XAPU_CMD_PROCESS || command->type == XAPU_CMD_RESET) {
+        if (!h->stream_active[s]) {
+            printf("audio: XApuEnqueueCommand: stream %u is not active -> "
+                   "XAPU_E_INVALID_STREAM_INDEX\n", s);
+            fflush(stdout);
+            return XAPU_E_INVALID_STREAM_INDEX;
+        }
+    }
+
+    XApuResult r{};
+    r.id = *command;
+    r.errorCode = S_OK;
+    r.totalExecutionTime = 0;
+    if (command->type == XAPU_CMD_PROCESS) {
+        // No decoder here: no frames are produced. NeedMoreInput is a real state
+        // a decoder reports, and carries no false claim about the packet.
+        r.state = XAPU_STATE_NEED_MORE_INPUT;
+        r.stateData = 0;
+        r.outputFrameCount = 0;
+        r.outputDataLength = 0;
+        if (!h->said_no_decode) {
+            h->said_no_decode = true;
+            printf("audio: XAPU Process -> results carry no frames [recorded: the Opus "
+                   "decode / sample-rate convert is not modelled; the command and its "
+                   "bookkeeping are]\n");
+            fflush(stdout);
+        }
+    } else {
+        r.state = XAPU_STATE_OUTPUT_READY;
+    }
+    const HRESULT hr = xapu_push_result(h, r);
+    if (FAILED(hr)) return hr;
+    h->stream_queued[s]++;
+    h->total_commands++;
+    if (h->event && (command->options & XAPU_OPT_SIGNAL_ON_COMPLETION)) SetEvent(h->event);
+    if (total_command_count) *total_command_count = h->total_commands;
+    return S_OK;
+}
+
+extern "C" HRESULT WINAPI XApuDequeueResult(XApuHandle h, XApuResult* out) {
+    if (!xapu_live(h)) return E_INVALIDARG;
+    if (!out) return E_POINTER;
+    if (h->ring_count == 0) return XAPU_E_PENDING_RESULTS;
+    // The result struct is pack(1): copy it, do not assign through a typed
+    // pointer that assumes the caller's alignment.
+    const XApuResult& r = h->ring[h->ring_head];
+    memcpy(out, &r, sizeof(XApuResult));
+    h->ring_head = (h->ring_head + 1) % h->ring_cap;
+    h->ring_count--;
+    if (r.id.streamIndex < h->max_streams && h->stream_queued[r.id.streamIndex] > 0)
+        h->stream_queued[r.id.streamIndex]--;
+    h->total_results++;
+    return S_OK;
+}
+
+extern "C" uint32_t WINAPI XApuGetResultCount(XApuHandle h, uint32_t* total_result_count) {
+    if (total_result_count) *total_result_count = 0;
+    if (!xapu_live(h)) return 0;
+    if (total_result_count) *total_result_count = h->total_results;
+    return h->ring_count;
+}
+
+extern "C" HRESULT WINAPI XApuGetUtilization(uint32_t process_type, uint32_t channel_count,
+                                             XApuUtilization* out) {
+    if (!out) return E_POINTER;
+    if (process_type != XAPU_DECODE_OPUS && process_type != XAPU_DECODE_CONVERT_OPUS &&
+        process_type != XAPU_CONVERT_PCM) {
+        return E_INVALIDARG;
+    }
+    if (channel_count != 1 && channel_count != 2) return E_INVALIDARG;
+    // These numbers describe this layer's capacity, not console silicon: the
+    // documented per-client maximum is the pool we honour.
+    const uint32_t active = xapu_active_total();
+    out->maximumStreamCount = XAPU_MAX_STREAMS;
+    out->availableStreamCount = active >= XAPU_MAX_STREAMS ? 0 : XAPU_MAX_STREAMS - active;
+    return S_OK;
+}
 
 // --- AcpHal.dll: ACP / SHAPE / APU -----------------------------------------
+#define REFUSE_HR(name) extern "C" HRESULT WINAPI name(...) { return refuse(#name); }
+
 REFUSE_HR(AcpHalCreate)
 REFUSE_HR(AcpHalAllocateShapeContexts)
 REFUSE_HR(AcpHalReleaseShapeContexts)

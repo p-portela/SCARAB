@@ -154,6 +154,116 @@ int main() {
     check(XDspDeactivate(stream) == S_OK, "deactivate the first stream");
     check(XDspDisconnect(client) == S_OK, "disconnect the first client");
 
+    // ======================= xapu (XAPU): session and rings ==================
+    printf("-- xapu --\n");
+    XApuConnectInputParameters in{};
+    XApuConnectOutputParameters outp{};
+    XApuHandle apu = nullptr;
+
+    in.processType = 0;  // None
+    in.maxStreamCount = 2;
+    in.maxQueuedCommandsPerStream = 2;
+    in.baseDataLength = 4096;
+    check(XApuConnect(&in, &outp, &apu) == E_INVALIDARG && !apu,
+          "XApuConnect refuses process type None");
+    in.processType = XAPU_DECODE_OPUS;
+    in.maxStreamCount = 501;
+    check(XApuConnect(&in, &outp, &apu) == E_INVALIDARG,
+          "XApuConnect refuses maxStreamCount 501");
+    in.maxStreamCount = 2;
+    in.maxQueuedCommandsPerStream = 17;
+    check(XApuConnect(&in, &outp, &apu) == E_INVALIDARG,
+          "XApuConnect refuses 17 queued commands per stream");
+    in.maxQueuedCommandsPerStream = 2;
+    in.baseDataLength = 0;
+    check(XApuConnect(&in, &outp, &apu) == E_INVALIDARG,
+          "XApuConnect refuses a zero-length base data block");
+    in.baseDataLength = 4096;
+    in.maxFrameCountPerOutput = 512;
+    check(XApuConnect(&in, &outp, &apu) == E_INVALIDARG,
+          "XApuConnect refuses a frame count on a DecodeOpus client");
+    in.processType = XAPU_CONVERT_PCM;
+    in.maxFrameCountPerOutput = 500;
+    check(XApuConnect(&in, &outp, &apu) == E_INVALIDARG,
+          "XApuConnect refuses maxFrameCountPerOutput 500 for ConvertPCM");
+
+    in.processType = XAPU_DECODE_OPUS;
+    in.maxFrameCountPerOutput = 0;
+    in.options = XAPU_CONNECT_ENABLE_RESULT_EVENT;
+    check(XApuConnect(&in, &outp, &apu) == S_OK && apu && outp.baseData && outp.resultReadyEvent,
+          "XApuConnect(DecodeOpus) -> handle, base data and the result event");
+    check(outp.baseData && (reinterpret_cast<uintptr_t>(outp.baseData) & 0xF) == 0,
+          "the base data block is 16-byte aligned as documented");
+
+    XApuResult res{};
+    check(XApuDequeueResult(apu, &res) == XAPU_E_PENDING_RESULTS,
+          "XApuDequeueResult with no result -> XAPU_E_PENDING_RESULTS");
+
+    XApuCommandId acmd{};
+    acmd.type = XAPU_CMD_PROCESS;
+    acmd.streamIndex = 0;
+    check(XApuEnqueueCommand(apu, &acmd, nullptr) == XAPU_E_INVALID_STREAM_INDEX,
+          "a process command on an inactive stream is refused");
+    acmd.type = 99;
+    check(XApuEnqueueCommand(apu, &acmd, nullptr) == XAPU_E_INVALID_COMMAND,
+          "an undocumented command type is refused");
+    acmd.type = XAPU_CMD_ACTIVATE;
+    acmd.streamIndex = 7;
+    check(XApuEnqueueCommand(apu, &acmd, nullptr) == XAPU_E_INVALID_STREAM_INDEX,
+          "a stream index past maxStreamCount is refused");
+    acmd.streamIndex = 0;
+    uint32_t total_cmds = 0;
+    check(XApuEnqueueCommand(apu, &acmd, &total_cmds) == S_OK && total_cmds == 1,
+          "activate stream 0 -> total command count 1");
+    check(XApuEnqueueCommand(apu, &acmd, &total_cmds) == XAPU_E_ALREADY_ACTIVE,
+          "activating the same stream twice -> XAPU_E_ALREADY_ACTIVE");
+
+    // Every command produces one result, the activate included.
+    check(XApuGetResultCount(apu, &total_cmds) == 1 && total_cmds == 0,
+          "the activate command has one result waiting");
+    check(XApuDequeueResult(apu, &res) == S_OK && res.id.type == XAPU_CMD_ACTIVATE &&
+              res.errorCode == S_OK,
+          "its result carries the command id it was submitted with");
+    check(XApuGetResultCount(apu, &total_cmds) == 0 && total_cmds == 1,
+          "the result count drains and the session counter advances");
+
+    acmd.type = XAPU_CMD_PROCESS;
+    acmd.options = XAPU_OPT_SIGNAL_ON_COMPLETION;
+    check(XApuEnqueueCommand(apu, &acmd, &total_cmds) == S_OK && total_cmds == 2,
+          "process on the active stream is accepted");
+    check(WaitForSingleObject(outp.resultReadyEvent, 500) == WAIT_OBJECT_0,
+          "SignalOnCompletion sets the result event");
+    check(XApuGetResultCount(apu, &total_cmds) == 1 && total_cmds == 1,
+          "the process result is ready, none dequeued yet");
+    check(XApuDequeueResult(apu, &res) == S_OK && res.id.streamIndex == 0 &&
+              res.id.type == XAPU_CMD_PROCESS && res.errorCode == S_OK &&
+              res.state == XAPU_STATE_NEED_MORE_INPUT && res.outputFrameCount == 0 &&
+              res.outputDataLength == 0,
+          "the process result carries no frames (the recorded divergence)");
+
+    // per-stream queue depth is the documented limit
+    acmd.options = 0;
+    check(XApuEnqueueCommand(apu, &acmd, nullptr) == S_OK, "process 1 of 2 queued");
+    check(XApuEnqueueCommand(apu, &acmd, nullptr) == S_OK, "process 2 of 2 queued");
+    check(XApuEnqueueCommand(apu, &acmd, nullptr) == XAPU_E_QUEUE_FULL,
+          "a third raises XAPU_E_QUEUE_FULL for that stream");
+
+    XApuUtilization util{};
+    check(XApuGetUtilization(XAPU_DECODE_OPUS, 1, &util) == S_OK &&
+              util.maximumStreamCount == XAPU_MAX_STREAMS &&
+              util.availableStreamCount == XAPU_MAX_STREAMS - 1,
+          "XApuGetUtilization reports this layer's pool with one stream active");
+    check(XApuGetUtilization(0, 1, &util) == E_INVALIDARG,
+          "XApuGetUtilization refuses an undocumented process type");
+    check(XApuGetUtilization(XAPU_DECODE_OPUS, 3, &util) == E_INVALIDARG,
+          "XApuGetUtilization refuses a channel count that is not 1 or 2");
+
+    check(XApuDisconnect(apu) == XAPU_E_PENDING_RESULTS,
+          "disconnect with results still queued reports XAPU_E_PENDING_RESULTS");
+    check(XApuGetResultCount(apu, nullptr) == 0,
+          "the handle is gone after disconnect (stale handles are not dereferenced)");
+    check(XApuDequeueResult(apu, &res) == E_INVALIDARG, "a stale XAPU handle is refused");
+
     VirtualFree(base, 0, MEM_RELEASE);
     VirtualFree(outside, 0, MEM_RELEASE);
     printf("== audio selftest: %d checks, %d failures ==\n", checks, fails);
