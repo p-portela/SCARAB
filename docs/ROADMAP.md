@@ -169,6 +169,12 @@ encrypted with the retail ODK. Nothing in phases 1–3 waits on it.
 
 ## 5. Immediate next three items
 
+> **Reordered for a frame.** The three items below are the shader track. For the
+> shortest path to something on screen — a triangle through the console present
+> path, then the title's first frame — see
+> [`plans/2026-11-30-path-to-a-frame.md`](plans/2026-11-30-path-to-a-frame.md),
+> which puts presentation and the content pipeline ahead of shader coverage.
+
 1. `tools/sigdiff.py` — the interface oracle. Highest value: it makes every later
    shader claim checkable without a GPU.
 2. Close the decoder alignment question (`docs/isa/shader-isa-notes.md` §4), or
