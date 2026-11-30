@@ -435,7 +435,32 @@ std::string vgpr(unsigned index, const std::map<unsigned, std::string>& regs) {
     return it->second;
 }
 
+// Operand codes 0..127 are not all general scalars: 106/107 vcc_lo/hi, 108..123
+// ttmp0..15, 124 m0, 125 null, 126/127 exec_lo/hi (VIctory gfx10/fields.rs). A
+// special code is never data, so read and write both refuse by name -- calling
+// 126 "s126" would put a per-lane mask into the emitted body as a plain value.
+const char* special_scalar(unsigned code) {
+    switch (code) {
+    case 106: return "vcc_lo";
+    case 107: return "vcc_hi";
+    case 124: return "m0";
+    case 125: return "null";
+    case 126: return "exec_lo";
+    case 127: return "exec_hi";
+    default: return nullptr;
+    }
+}
+
+bool writes_discard(unsigned code) { return code == 125; }   // null dst
+
 std::string sgpr(unsigned index, const std::map<unsigned, std::string>& scalars) {
+    if (const char* name = special_scalar(index)) {
+        if (index == 125) return "0u";
+        refuse("%s is not scalar data: reading it needs the lane-mask model the "
+               "emitted subset does not have", name);
+    }
+    if (index >= 108 && index <= 123)
+        refuse("ttmp%u is not scalar data: it is compiler scratch, not an SGPR", index - 108);
     const auto it = scalars.find(index);
     if (it == scalars.end())
         refuse("s%u read before a modelled instruction writes it (scalar data flow is "
@@ -593,6 +618,10 @@ Body emit_body(const std::vector<uint32_t>& in) {
                 refuse("%s at instruction %u/%u is control flow: a taken branch is "
                        "not the stream that executes", nm.c_str(), idx, total);
             const unsigned sdst = (w >> 16) & 0x7Fu;
+            if (writes_discard(sdst)) continue;      // writing null discards
+            if (special_scalar(sdst))
+                refuse("writing %s is not modelled: it is a lane mask or a non-data "
+                       "register, not scalar data", special_scalar(sdst));
             if (!std::strcmp(fam, "SOP1")) {
                 const uint32_t src0 = w & 0xFFu;
                 if (nm == "S_MOV_B32") {

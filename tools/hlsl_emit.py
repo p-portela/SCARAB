@@ -244,6 +244,8 @@ def emit_body(words):
                 raise EmitterError("%s at instruction %d/%d is control flow: a taken "
                                    "branch is not the stream that executes" % (nm, idx, total))
             sdst = (w >> 16) & 0x7F
+            if _scalar_dst(sdst) is None:      # writing null discards
+                continue
             if fam == "SOP1":
                 src0 = w & 0xFF
                 if nm == "S_MOV_B32":
@@ -314,7 +316,27 @@ def _vgpr(index, regs):
     return regs[index]
 
 
+def _scalar_dst(index):
+    """None when writing this scalar dst discards (null), else the name to key
+    on; a special code refuses by name because it is not general data."""
+    kind, name = rc.scalar_operand(index) or (None, None)
+    if kind is None:
+        raise EmitterError("scalar dst code 0x%02x is not a register" % index)
+    if name == "null":
+        return None
+    if kind == "special":
+        raise EmitterError("writing %s is not modelled: it is a lane mask or a "
+                           "non-data register, not scalar data" % name)
+    return name
+
+
 def _sgpr(index, scalars):
+    kind, name = rc.scalar_operand(index)
+    if kind == "special" and name == "null":
+        return "0u"
+    if kind == "special":
+        raise EmitterError("%s is not scalar data: reading it needs the lane-mask "
+                           "model the emitted subset does not have" % name)
     if index not in scalars:
         raise EmitterError("s%d read before a modelled instruction writes it "
                            "(scalar data flow is only modelled for mov/not/"
@@ -437,6 +459,30 @@ def selftest():
         assert "control flow" in str(ex), ex
     else:
         raise AssertionError("s_setpc_b64 must be refused as control flow")
+    # A special scalar code is not data. 126/127 are exec_lo/hi, so both reading
+    # one and writing one must refuse by name -- "s126" would put a per-lane mask
+    # into the body as a plain value, which is the silent-success bug this caught.
+    #   s_mov_b32 s2, exec_lo   (src0 = 126)
+    try:
+        emit_body([0xBE82007E, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    except EmitterError as ex:
+        assert "exec_lo" in str(ex), ex
+    else:
+        raise AssertionError("reading exec_lo must be refused by name")
+    #   s_mov_b32 exec_lo, 0    (sdst = 126)
+    try:
+        emit_body([0xBE7E0080, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    except EmitterError as ex:
+        assert "exec_lo" in str(ex), ex
+    else:
+        raise AssertionError("writing exec_lo must be refused by name")
+    # null (125) is the one code that is usable: it reads 0 and discards writes
+    lines, _ = emit_body([0x7E04027D, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    assert lines[0] == "uint v2 = 0u;", lines      # v_mov_b32 v2, null
+    #   s_mov_b32 null, 1  -- a discard: it must vanish, not become a variable
+    lines, output = emit_body([0x7E040280, 0xBE7D0081, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    assert lines[0] == "uint v2 = 0;" and len(lines) == 2, lines
+    assert "null" not in " ".join(lines), lines
 
     # an unmodelled opcode must refuse, not emit something plausible
     try:

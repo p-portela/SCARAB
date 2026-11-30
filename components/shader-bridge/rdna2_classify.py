@@ -440,6 +440,26 @@ def strip_record(words):
     return words[RECORD_WORDS:]
 
 
+# Operand codes 0..127 are NOT all general scalars: the top codes name registers
+# with their own meaning (VIctory gfx10/fields.rs, "Scalar registers by operand
+# code"). Calling 126 "s126" reads EXEC -- a per-lane mask -- as if it were data,
+# which is how the wrong value would silently reach an emitted body.
+SPECIAL_SCALARS = {106: "vcc_lo", 107: "vcc_hi", 124: "m0", 125: "null",
+                   126: "exec_lo", 127: "exec_hi"}
+INLINE_SPECIALS = {251: "vccz", 252: "execz", 253: "scc", 254: "lds_direct"}
+
+
+def scalar_operand(code):
+    """("sgpr", "s12") / ("special", "exec_lo") for a scalar operand code, or
+    None when the code is not a scalar register at all."""
+    if code <= 105:
+        return "sgpr", "s%d" % code
+    if 108 <= code <= 123:
+        return "special", "ttmp%d" % (code - 108)
+    name = SPECIAL_SCALARS.get(code)
+    return ("special", name) if name else None
+
+
 def inline_int(code):
     """The integer an inline-constant code selects, or None if it is not one."""
     if INLINE_INT_BASE <= code <= INLINE_INT_MAX:
