@@ -35,6 +35,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 from gen_console_slots import classify  # noqa: E402  (same rule as the generator)
+import gen_vtable_order  # noqa: E402  (this is where the console-only slots are counted)
 
 SLOTS_JSON = os.path.join(ROOT, "components", "extension-wrapper", "console_slots.json")
 
@@ -51,7 +52,7 @@ EXPLICIT_EXPORT = re.compile(r"\bWINAPI\s+(\w+)\s*\(.*\breturn\s+refuse\w*\(")
 # A local helper definition, not a site: `static HRESULT refuse(const char* name)`
 # or `HRESULT refused(const char* what)`. Call sites contain `;` or a leading
 # `return`, so neither matches.
-HELPER_DEF = re.compile(r"^\s*(?:static\s+)?(?!return\b)[\w\s\*]+?\b(refuse\w*|refused)\s*\([^;]*$")
+HELPER_DEF = re.compile(r"^\s*(?:static\s+)?(?!return\b)[\w\s\*]+?(\b\w*refus\w*|\brefused)\s*\([^;]*$")
 ASSERTED = re.compile(r"[!=]=\s*k?E_NOTIMPL\b")
 SKIP_DIRS = {"third_party", "build"}
 
@@ -70,6 +71,20 @@ def console_census():
                           "refused": n,
                           "names": [s["name"] for s in iface["slots"]
                                     if s["kind"] == "refused"]})
+    # Console slots the PC header has no method for at all: generated refusal
+    # thunks, so no hand-written `return E_NOTIMPL` exists for the census to see.
+    # They are entry points all the same, and counted from the same committed
+    # table the generator uses (docs/console-graphics-list.tsv).
+    holes = gen_vtable_order.compute()[3]
+    if holes:
+        per_iface.append({"struct": "ID3D12GraphicsCommandListX"
+                                    " (console-only slots)",
+                          "pc_base": "none",
+                          "slots": len(holes),
+                          "refused": len(holes),
+                          "names": [name for _, name, _ in holes]})
+        total += len(holes)
+        refused += len(holes)
     return {"total": total, "refused": refused, "interfaces": per_iface}
 
 

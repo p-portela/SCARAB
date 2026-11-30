@@ -91,6 +91,31 @@ were wrong, and are now the header's:
 which is a fabricated success for a call the PC runtime cannot serve. It now
 returns `E_NOTIMPL` with `*pCount = 0` and says why. G3 asserts both.
 
+## The object shape is part of the contract too
+
+The header does not only order the methods; it changes what is *in* the object
+(`IGraphicsUnknown` in `gen9/d3d12_xs.h`):
+
+    struct IGraphicsUnknown {
+        GraphicsUnknown_Function_Table* m_pFunction;   // offset 0
+        ULONG m_PrivateDataPresent : 1;                // offset 8
+        ULONG m_DisableCollectiveRefCount : 1;
+        ULONG m_Internal : 30;
+        ULONG m_RefCount;                              // offset 12
+    };
+
+and every call is `m_pFunction->Method(this, ...)` — a table lookup, not a C++
+vtable dispatch. Two consequences for this wrapper:
+
+1. Offset 0 is still a pointer to our table, and every entry takes `this` first,
+   so a permuted vtable *is* the console function table: the index is the ABI, and
+   the permutation above is what makes it correct.
+2. Offsets 8 and 12 belong to the console's flag word and refcount. Our device
+   keeps `m_pc` at 8 (a console refcount or flag write would land in the pointer),
+   and the console's per-device `m_OutOfLineFlags` byte at 0x18 is being placed
+   by the object-shape work in progress. `docs/notimpl-census.md` counts neither;
+   they are a shape defect, not a refused call.
+
 ## How the device was done, and what the lists still need
 
 The device did not need a table of regenerated forwarders after all. The two

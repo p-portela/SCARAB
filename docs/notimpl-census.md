@@ -22,26 +22,28 @@ updated in the same commit.
 | extension-wrapper: ID3D12DeviceX | 34 | generated slot stubs (39 slots) |
 | extension-wrapper: ID3D12GraphicsCommandListX | 44 | generated slot stubs (45 slots) |
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
+| extension-wrapper: ID3D12GraphicsCommandListX (console-only slots) | 21 | generated slot stubs (21 slots) |
 | components/audio-shim | 23 | 23 exported stub, 1 log-only |
-| components/extension-wrapper | 2 | 2 return, 3 log-only, 4 gate assertion |
+| components/extension-wrapper | 2 | 2 return, 4 log-only, 4 gate assertion |
 | components/game-input | 22 | 22 return, 2 log-only |
 | components/game-runtime | 4 | 4 return, 1 log-only |
 | components/memory-adapter | 16 | 16 exported stub, 1 log-only |
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 3 | 3 named refusal, 1 log-only |
 | tests | 0 | 14 gate assertion |
-| **total** | **156** | 83 slots, 39 exports, 31 returns, 3 named refusals |
+| **total** | **177** | 104 slots, 39 exports, 31 returns, 3 named refusals |
 
 Not entry points: 10 log-only refusals (void methods — the log *is* the only
 signal), 18 gate assertions that **require** a refusal.
 
 Reading the units:
 
-- **83 slots** — of the 94 console extension positions the console header
-  declares, 83 are emitted as `refuse_slot(n)` stubs. 11 are implemented (5
-  device methods, `RSSetDepthBiasX`, and 5 DMA-list methods whose declarations are
-  covered by a base override). **But see the layout warning below: those positions
-  are not yet the positions a title calls.**
+- **104 slots** — 83 of the 94 console extension positions are emitted as
+  `refuse_slot(n)` stubs; 11 are implemented (5 device methods, `RSSetDepthBiasX`,
+  and 5 DMA-list methods covered by a base override). The other 21 are console
+  graphics-list positions the PC header has no method for at all
+  (`DispatchRaysX`, `SyncTopOfPipeX`, `PrefetchMemoryX`, ...), emitted as
+  generated refusal thunks from `docs/console-graphics-list.tsv`.
 - **39 exports** — 23 audio (`chad`/`xapu`/`AcpHal`) and 16 `xg_xs`. `xg_xs`
   implements 11 of its 27 exports; audio implements none, by construction.
 - **31 returns** — 22 `IGameInput*`, 4 game-runtime, 3 d3d12_xs free functions,
@@ -49,14 +51,16 @@ Reading the units:
 - **3 named** — `xcrdapi`'s `CreateQueue`, `CreateQueue1`, `CreateStatusArray`
   through the shared `refused()` helper.
 
-## The 83 slots are not yet a work queue
+## The slots are not yet a work queue
 
-The console appends its extension block to the **base** interface version, before
-the later PC versions' methods; the wrapper inherits the last PC version and
-appends after it. From absolute slot 44 the device vtable is therefore
-misaligned, and adding an implementation at a position a title never reads buys
-nothing. `docs/console-vtable-layout.md` has the header evidence, the retail
-title's measured call sites that confirm it, and what the fix requires. Fix the
+The console puts its extension block at absolute 44 (device) and 62 (graphics
+list), between the base interface's methods and the ones the later versions add;
+the PC header puts the later versions there and can only append. The device and
+the graphics list now install a permuted copy of their own table so the block is
+where a title looks for it; the **queue** and the **DMA list** still do not, and
+the DMA list cannot be fixed by permutation at all (its console interface is a
+different 34-slot shape). `docs/console-vtable-layout.md` has the header
+evidence, the title's measured call sites, and what is left. Fix the
 layout first; then the slot list becomes a work queue.
 
 Not in this census, same grading: `shader-bridge` refuses the whole RDNA2 → DXIL

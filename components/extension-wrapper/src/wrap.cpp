@@ -62,6 +62,21 @@ static HRESULT refuse_slot(int slot) {
     return E_NOTIMPL;
 }
 
+// The console's absolute slot number, for a method the PC header does not declare
+// at all: there is no function of ours to permute into that position.
+static HRESULT console_slot_refusal(int slot, const char* name) {
+    static const char* seen[32] = {};
+    static unsigned n = 0;
+    for (unsigned i = 0; i < n; i++)
+        if (seen[i] == name) return E_NOTIMPL;
+    if (n < 32) {
+        seen[n++] = name;
+        wlog("console slot %d (%s) -> E_NOTIMPL (no PC method of that name; the "
+             "console vtable is in place, the implementation is not)", slot, name);
+    }
+    return E_NOTIMPL;
+}
+
 extern "C" void scarab_wrapper_set_qi_audit(int on) {
     InterlockedExchange(&g_qi_audit, on ? 1 : 0);
 }
@@ -120,6 +135,34 @@ struct IScarabPcObject : public IUnknown {
     virtual void* STDMETHODCALLTYPE ScarabPcObject() = 0;
 };
 
+// --------------------------------------------------------------------------
+// Console vtable order: the graphics command list
+// --------------------------------------------------------------------------
+// The console declares 45 extension methods at absolute 62 -- before the methods
+// ID3D12GraphicsCommandList1..6 add -- and the PC header can only append them
+// after. So the object owns a permuted copy of its own table, exactly as the
+// device does, with one difference: the PC header has no method at all for 21 of
+// the console's positions (DispatchRaysX, SyncTopOfPipeX, ...), and those get a
+// generated refusal thunk. docs/console-graphics-list.tsv is the committed order
+// the map is generated from.
+#include "gen_gfxlist_vtable.inc"
+
+static void** g_gfxlist_own_vtable = nullptr;
+
+static void** console_gfxlist_vtable(void** own) {
+    static void** table = nullptr;
+    if (table) return table;
+    auto** t = new (std::nothrow) void*[kGfxListConsoleSlots];
+    if (!t) return own;   // out of memory: keep the PC order rather than crash
+    for (unsigned i = 0; i < kGfxListConsoleSlots; i++) {
+        const unsigned short to = kGfxListConsoleToOwn[i];
+        t[i] = (to == kGfxListHole) ? const_cast<void*>(kGfxListHoles[i]) : own[to];
+    }
+    g_gfxlist_own_vtable = own;
+    table = t;
+    return t;
+}
+
 struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObject {
     ID3D12GraphicsCommandList6* m_pc;
     ID3D12DeviceX*              m_device;   // owning wrapper, not addref'd
@@ -138,7 +181,19 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObj
     CommandListWrapper(ID3D12GraphicsCommandList6* pc, ID3D12DeviceX* dev, bool isDma,
                        ID3D12Device4* pcDevice = nullptr)
         : m_pc(pc), m_device(dev), m_pcDevice(pcDevice), m_ref(1), m_isDma(isDma),
-          m_backStencilRef(0), m_fillUploads(nullptr) {}
+          m_backStencilRef(0), m_fillUploads(nullptr) {
+        // A graphics list gets the console order. A DMA list does NOT yet: the
+        // console's ID3D12XboxDmaCommandList is its own 34-slot interface, so
+        // permuting this object to the graphics order would put fill and copy
+        // calls at positions that belong to a different interface. Until that
+        // class exists (docs/console-vtable-layout.md), the DMA object keeps the
+        // class order, which is wrong for a console DMA caller but never routes a
+        // fill to an unrelated method.
+        if (!m_isDma) {
+            auto*** self = reinterpret_cast<void***>(this);
+            *self = console_gfxlist_vtable(*self);
+        }
+    }
     virtual ~CommandListWrapper() {
         while (m_fillUploads) {
             FillUpload* n = m_fillUploads->next;
@@ -298,7 +353,18 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObj
     ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
     ULONG STDMETHODCALLTYPE Release() override {
         LONG r = InterlockedDecrement(&m_ref);
-        if (r == 0) { if (m_pc) m_pc->Release(); delete this; }
+        if (r == 0) {
+            if (m_pc) m_pc->Release();
+            // The destructor is reached through the vtable on this toolchain (an
+            // explicit `this->~T()` still emits a dispatch through the vptr), and
+            // the console table has no destructor entries -- its tail belongs to
+            // console methods. So put the class's own table back first, destroy,
+            // then free the block we allocated.
+            auto*** self = reinterpret_cast<void***>(this);
+            if (!m_isDma && g_gfxlist_own_vtable) *self = g_gfxlist_own_vtable;
+            this->~CommandListWrapper();
+            ::operator delete(this);
+        }
         return (ULONG)r;
     }
     void* STDMETHODCALLTYPE ScarabPcObject() override { return m_pc; }
@@ -539,10 +605,18 @@ static void** console_device_vtable(void** own) {
 struct DeviceWrapper : public ID3D12DeviceX {
     ID3D12Device4* m_pc;
     LONG m_ref;
-    UINT m_frameInterval, m_frameIntervalFlags;
+    UINT m_frameInterval;
+    // A console-compiled caller decides per call whether to inline the console's
+    // own device code or to call out of line, by reading the byte at +0x18
+    // (ID3D12Device::m_OutOfLineFlags). Non-zero means "call through the vtable",
+    // which is the only path this wrapper can serve. The byte must therefore be
+    // 0x18 from the object start and non-zero from construction.
+    UINT32 m_consoleOutOfLineFlags;
+    UINT m_frameIntervalFlags;
 
     explicit DeviceWrapper(ID3D12Device4* pc)
-        : m_pc(pc), m_ref(1), m_frameInterval(0), m_frameIntervalFlags(0) {
+        : m_pc(pc), m_ref(1), m_frameInterval(0), m_consoleOutOfLineFlags(1),
+          m_frameIntervalFlags(0) {
         // Install the console order last: everything above is base-class
         // construction, and the vptr is final once this body runs.
         auto*** self = reinterpret_cast<void***>(this);
@@ -761,6 +835,8 @@ extern "C" HRESULT scarab_wrap_device(void* pcDevice, REFIID riid, void** ppv) {
         return E_NOINTERFACE;
     }
 
+    static_assert(__builtin_offsetof(DeviceWrapper, m_consoleOutOfLineFlags) == 0x18,
+                  "console ID3D12Device::m_OutOfLineFlags must sit at +0x18");
     DeviceWrapper* w = new (std::nothrow) DeviceWrapper(pc4);
     if (!w) return E_OUTOFMEMORY;
     HRESULT hr = w->QueryInterface(riid, ppv);
@@ -812,6 +888,27 @@ extern "C" int scarab_wrapper_selftest(void) {
     CommandListWrapper* gl = new CommandListWrapper(nullptr, d, false);
     if (gl->QueryInterface(IID_ID3D12ConsDmaCommandList, &pv) != E_NOINTERFACE) {
         wlog("FAIL plain list served the DMA IID"); fails++;
+    }
+
+    // 3b. the graphics list answers at the console's slots (62 for the first
+    // extension, 106 for the last), not after the PC header's version block.
+    checks++;
+    {
+        void** cvl = *reinterpret_cast<void***>(gl);
+        if (!g_gfxlist_own_vtable || g_gfxlist_own_vtable[10] != cvl[10] ||
+            g_gfxlist_own_vtable[80] != cvl[62] || g_gfxlist_own_vtable[124] != cvl[106]) {
+            wlog("FAIL graphics-list permutation (extensions at 62..106)");
+            fails++;
+        } else {
+            // The refusals themselves are asserted from the log by the ad-hoc
+            // verifier: the console return type of the first extension
+            // (CopyMemoryToMemoryX) is not HRESULT, so reading eax here would
+            // assert a register the callee never set. 62 is CopyMemoryToMemoryX,
+            // 131 is SyncTopOfPipeX (a slot the PC header has no method for).
+            typedef void(STDMETHODCALLTYPE * FnVoid)(void*);
+            reinterpret_cast<FnVoid>(cvl[62])(gl);
+            reinterpret_cast<FnVoid>(cvl[131])(gl);
+        }
     }
     gl->Release();
 
@@ -879,9 +976,12 @@ extern "C" int scarab_wrapper_selftest(void) {
         }
     }
 
-    // 6. console list methods must not touch a null PC and must honour UMD rules
+    // 6. console list methods must not touch a null PC and must honour UMD rules.
+    // A DMA list: these calls (fills, stencil, depth bias) live on the DMA
+    // interface, and a DMA object keeps the class order until it has a class of
+    // its own (see the constructor).
     checks++;
-    CommandListWrapper* l2 = new CommandListWrapper(nullptr, d, false);
+    CommandListWrapper* l2 = new CommandListWrapper(nullptr, d, true);
     l2->OMSetFrontAndBackStencilRef(3, 5);      // front forwarded, back recorded
     l2->OMSetSampleMaskX(0xffffffff);           // recorded only
     l2->RSSetDepthBiasX(10, 1.0f, 2.0f, TRUE);  // recorded only

@@ -808,8 +808,8 @@ def test_notimpl_census_matches_this_doc():
 
     # Never vacuous: every interface and every module that has refusals must be
     # seen, so a scanner that silently stops matching fails here.
-    assert con["total"] == 94, con["total"]
-    assert con["refused"] == 83, con["refused"]
+    assert con["total"] == 115, con["total"]
+    assert con["refused"] == 104, con["refused"]
     for iface in con["interfaces"]:
         assert iface["refused"] > 0, iface["struct"]
         assert len(iface["names"]) == iface["refused"]
@@ -822,7 +822,7 @@ def test_notimpl_census_matches_this_doc():
     total = (con["refused"]
              + sum(len(m["exports"]) + len(m["direct"]) + len(m["named"])
                    for m in mods.values()))
-    assert total == 156, total
+    assert total == 177, total
 
     doc = open(os.path.join(ROOT, "docs", "notimpl-census.md")).read()
     for line in notimpl_census.render(c).splitlines():

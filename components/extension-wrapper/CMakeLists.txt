@@ -41,13 +41,19 @@ add_custom_command(
 set(_slots
   "${_gen}/gen_id3d12devicex_decl.inc" "${_gen}/gen_id3d12devicex_impl.inc"
   "${_gen}/gen_id3d12graphicscommandlistx_decl.inc" "${_gen}/gen_id3d12graphicscommandlistx_impl.inc"
-  "${_gen}/gen_id3d12consdmacommandlist_decl.inc" "${_gen}/gen_id3d12consdmacommandlist_impl.inc")
+  "${_gen}/gen_id3d12consdmacommandlist_decl.inc" "${_gen}/gen_id3d12consdmacommandlist_impl.inc"
+  "${_gen}/gen_gfxlist_vtable.inc")
 add_custom_command(
   OUTPUT ${_slots}
   COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/gen_console_slots.py" --out "${_gen}"
+  COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/gen_vtable_order.py"
+          --output "${_gen}/gen_gfxlist_vtable.inc"
   DEPENDS "${CMAKE_SOURCE_DIR}/tools/gen_console_slots.py"
+          "${CMAKE_SOURCE_DIR}/tools/gen_vtable_order.py"
           "${CMAKE_CURRENT_SOURCE_DIR}/console_slots.json"
-  COMMENT "Generating console extension slot blocks from console_slots.json"
+          "${CMAKE_SOURCE_DIR}/docs/console-graphics-list.tsv"
+          "${SCARAB_VENDOR}/d3d12/include/d3d12.h"
+  COMMENT "Generating console extension slots and the graphics-list vtable order"
   VERBATIM
 )
 
