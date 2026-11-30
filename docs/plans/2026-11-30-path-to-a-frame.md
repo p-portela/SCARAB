@@ -22,9 +22,30 @@ them (content, shaders) are much larger than the frame itself.
 
 Everything below is this host, this tree, one run — not a recollection.
 
-- **Device, queue, copy engine: real.** G4 green: `D3D12CreateDevice -> S_OK`,
-  console DMA list created and executed, 49,152 words filled and read back with
-  0 wrong. The bridge forwards to the PC runtime for real.
+- **F1 is done, and it found the real ABI problem.** Evidence run
+  (`artifacts/probes/f1-triangle-2026-11-30.cpp`, image at
+  `artifacts/triangle-f1.png`): device → queue → allocator → command list →
+  root signature → **DXIL graphics PSO** → committed resources → draw →
+  readback, every call `S_OK`, 64,800 lit pixels of 230,400, through
+  `d3d12_xs.dll` and the extension wrapper on vkd3d/lavapipe. The wrapper log
+  shows `CreateCommandList -> list wrapper` and `ExecuteCommandLists(1) -> 1
+  wrapper list(s) replaced by their PC list`.
+  **One condition:** it is compiled against the **PC** `d3d12.h`. The same
+  program compiled against the console `d3d12_xs.h` fails at
+  `CreateCommandList` — see the next bullet.
+- **The console header's device is not a COM object.** `ID3D12Device` in
+  `xbox/include/gen9/d3d12_xs.h` carries data members
+  (`m_NullConstantBufferAddress`, `m_OutOfLineFlags`, `m_pFunction`) and every
+  device method is a `D3DINLINE` wrapper that calls through the **function
+  table** at `m_pFunction`. Our wrapper returns an `ID3D12Device4`-derived COM
+  object, so console-compiled callers read a garbage table pointer and land on
+  arbitrary slots (observed: a `CreateCommandList` call arriving at
+  "X-slot 73 -> E_NOTIMPL"). This, not slot ordering, is why a GDKX sample
+  cannot drive the layer: the object *layout* is the contract.
+  Consequence for the ladder: v0.2.0's "vendor sample runs against our
+  `d3d12_xs.dll`" requires a console-shaped device object (console member
+  layout + a `D3D12Device_Function_Table`), not a subclass with appended
+  slots. The appended-slot table stays necessary but is not sufficient.
 - **Presentation: not wired.** `DXGIXPresentArray` increments a counter and logs
   "PC swapchain Present() not yet wired". The present-adapter's translation
   tables are complete and gated (G11) against **mocked** swapchain ops; no real
@@ -63,19 +84,41 @@ time without producing a screen.
 
 ## Work, in order
 
-### F1 — triangle, standard present (1–2 days)
+### F1 — triangle (done 2026-11-30, 1 day)
 
-A gate executable: window, DXGI factory, `CreateSwapChainForHwnd`, root
-signature, PSO, vertex buffer through the bridge, `DrawInstanced`, `Present`,
-60 frames. Shader source is HLSL compiled at build time by the same DXC path G6
-uses; nothing goes near the console shader path.
+Window, root signature, PSO, vertex buffer, `DrawInstanced`, offscreen target,
+readback, PNG. Shader source is HLSL compiled to DXIL at build time by the GDK's
+own `dxc.exe`; nothing touches the console shader path.
 
-Assert **pixels, not frames**: render the same triangle to an offscreen RTV and
-read it back, so the gate fails on a black screen without needing a human or a
-display. `Present` count is the second assertion.
+Assert **pixels, not frames**: the gate counts lit pixels against the clear
+colour and fails on a black frame. Result: 64,800 of 230,400 lit, triangle
+apex up, saved as `artifacts/triangle-f1.png`.
 
-Why first: it is the smallest thing that can regress the device path and the only
-end-to-end proof that this layer can put a frame on a PC screen at all.
+Compiled against the **PC** `d3d12.h` and loaded `d3d12_xs.dll` by name. That is
+the forward path, and it is the only one that works today — see the console
+object-layout finding above. The follow-up work this exposed is *not* the
+triangle; it is making the layer hand out a console-shaped device (F1b).
+
+### F1b — a console-shaped device object (1–2 weeks)
+
+Everything built against the console header calls device methods through
+`m_pFunction`, and reads `m_OutOfLineFlags` out of the object. Our wrapper must
+therefore return an object whose layout *is* `ID3D12Device`'s console layout: the
+published vtable where console code expects it, the console members at their
+console offsets, and a populated `D3D12Device_Function_Table` whose entries
+forward to the PC device.
+
+1. Recover the console member offsets and the function-table order from the
+   header (it is a struct in `d3d12_xs.h`, so the order is data, not a guess) and
+   commit them as a generated table, the way `console_slots.json` already works.
+2. Make `scarab_wrap_device` build that object: vtable + members + table, with
+   the same real/recorded/refused grading per entry.
+3. Gate: the triangle above, *compiled against the console header*, draws the
+   same 64,800 pixels. Same binary shape as a title.
+
+Until this lands, nothing compiled with `d3d12_xs.h` can drive the layer — which
+includes every GDKX sample and every retail title. It is the single item that
+turns "the forward path works" into "console code works".
 
 ### F2 — the same frame through the console path (3–5 days)
 
