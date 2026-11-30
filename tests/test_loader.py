@@ -43,9 +43,16 @@ def run(cmd, cwd, timeout=300, headless=False):
     if headless and not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
         full = ["xvfb-run", "-a"] + full
     try:
-        return subprocess.run(full, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-    except Exception:  # noqa: BLE001
+        # stdin=DEVNULL matters: the title deliberately raises int3, and on Wine
+        # that starts winedbg, which blocks reading the stdin it inherited. Left
+        # attached, the run hangs to the timeout and this gate reports a false
+        # "did not terminate" for a title that exits immediately.
+        return subprocess.run(full, cwd=cwd, capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
         return None
+    # Anything else (missing binary, bad argv, permissions) is a defect in the
+    # harness: let it raise rather than launder it into a "SKIP" below.
 
 
 # --- the fixture -----------------------------------------------------------
@@ -56,8 +63,10 @@ def fixture():
         return 77
     r = run([launch_exe, "--deps", fixture_exe.parent, fixture_exe], fixture_exe.parent)
     if r is None:
-        print("SKIP cannot launch the fixture")
-        return 77
+        # run() returns None only on timeout, and a hang in our own fixture is a
+        # defect, not a gap in the environment.
+        print("FAIL the fixture did not terminate (hang or timeout)")
+        return 1
     out = r.stdout
     check(r.returncode == 0, "fixture process exit 0", f"exit={r.returncode} {r.stderr[-200:]}")
     check("tls=yes" in out, "the image is seen to have TLS", out[:300])
@@ -110,8 +119,8 @@ def title():
         return 77
     r = run([pathlib.Path(args[0]), "--list", *dep_dirs(), game], xmem.parent)
     if r is None:
-        print("SKIP cannot launch the title")
-        return 77
+        print("FAIL the title did not terminate while listing (hang or timeout)")
+        return 1
     out = r.stdout
     check(r.returncode == 0, "the title's PE maps and binds", f"exit={r.returncode} {r.stderr[-300:]}")
     check("modules=68" in out, "68 import modules parsed")
