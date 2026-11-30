@@ -136,6 +136,7 @@ SOPP_NO_EFFECT = {0x00, 0x0C, 0x1F, 0x20}   # s_nop, s_waitcnt, s_code_end, s_in
 VOP1_MOV_B32 = 0x01
 VOP1_CVT_U32_F32 = 0x07
 VOP2_MIN_U16 = 0x2F
+VOP3_LSHL_ADD_U32 = 0x346
 
 
 def emit_body(words):
@@ -152,7 +153,8 @@ def emit_body(words):
     lines = []
     output = None
     scalar_ops = 0
-    for i, _, fam in rc.walk(words):
+    total = 1 + sum(1 for _ in rc.walk(words))
+    for idx, (i, _, fam) in enumerate(rc.walk(words), 1):
         w = words[i]
         if fam == "SOPP":
             if w in (S_ENDPGM, PAD):
@@ -169,8 +171,8 @@ def emit_body(words):
                                        "the walk does not cover the stream")
                 break
             if rc.sopp_opcode(w) not in SOPP_NO_EFFECT:
-                raise EmitterError("SOPP opcode 0x%x is not a no-effect op (%s)"
-                                   % (rc.sopp_opcode(w), rc.name_of("SOPP", w)))
+                raise EmitterError("SOPP opcode 0x%x is not a no-effect op (%s) at instruction %d/%d"
+                                   % (rc.sopp_opcode(w), rc.name_of("SOPP", w), idx, total))
             continue
         if fam == "VOP1":
             op = rc.vop1_opcode(w)
@@ -182,14 +184,14 @@ def emit_body(words):
                 # asfloat(); the cast itself is D3D's saturating one.
                 lines.append("uint v%d = (uint)asfloat(%s);" % (dst, _operand(src0, regs)))
             else:
-                raise EmitterError("VOP1 opcode 0x%x not modelled (%s)"
-                                   % (op, rc.name_of("VOP1", w)))
+                raise EmitterError("VOP1 opcode 0x%x not modelled (%s) at instruction %d/%d"
+                                   % (op, rc.name_of("VOP1", w), idx, total))
             regs[dst] = "v%d" % dst
             continue
         if fam == "VOP2":
             if rc.vop2_opcode(w) != VOP2_MIN_U16:
-                raise EmitterError("VOP2 opcode 0x%x not modelled (%s)"
-                                   % (rc.vop2_opcode(w), rc.name_of("VOP2", w)))
+                raise EmitterError("VOP2 opcode 0x%x not modelled (%s) at instruction %d/%d"
+                                   % (rc.vop2_opcode(w), rc.name_of("VOP2", w), idx, total))
             dst, src1, src0 = rc.vop2_fields(w)
             lines.append("uint v%d = min(%s, %s);"
                          % (dst, _operand(src0, regs), _vgpr(src1, regs)))
@@ -197,13 +199,33 @@ def emit_body(words):
             continue
         if fam == "EXP":
             if (w >> 26) != EXP_TOP:
-                raise EmitterError("EXP top 0x%02x not modelled" % (w >> 26))
+                raise EmitterError("EXP top 0x%02x not modelled at instruction %d/%d"
+                                   % (w >> 26, idx, total))
             w1 = words[i + 1]
             comps = ["float(%s)" % _vgpr((w1 >> (8 * k)) & 0xFF, regs)
                      for k in range(4)]
             output = "float4(%s)" % ", ".join(comps)
             lines.append("// exp mrt, %s" % ", ".join(comps))
             continue
+        if fam == "VOP3":
+            op = rc.vop3_opcode(w)
+            w1 = words[i + 1]
+            if op != VOP3_LSHL_ADD_U32:
+                raise EmitterError("VOP3 opcode 0x%x (%s) not modelled at instruction %d/%d"
+                                   % (op, rc.name_of("VOP3", w), idx, total))
+            # dst = w0 & 0xFF; abs[10:8], opsel[14:11], clamp[15]; omod[28:27],
+            # neg[30:29] in w1. An integer op carries none of them.
+            if (w >> 8) & 0x7F or (w >> 15) & 1 or (w1 >> 27) & 0xF:
+                raise EmitterError("VOP3 v_lshl_add_u32 with modifiers set at "
+                                   "instruction %d/%d: abs/opsel/clamp/omod/neg are "
+                                   "not modelled, and ignoring them would be wrong"
+                                   % (idx, total))
+            src = [(w1 >> (9 * k)) & 0x1FF for k in range(3)]
+            a, b, c = (_operand(x, regs) for x in src)
+            lines.append("uint v%d = (%s << (%s & 31u)) + %s;" % (w & 0xFF, a, b, c))
+            regs[w & 0xFF] = "v%d" % (w & 0xFF)
+            continue
+
         # Scalar-register families: SOP1/SOP2/SOPC/SOPK write SGPRs, SCC and
         # hardware mode registers. The modelled subset consumes only vGPRs,
         # inline integers and the EXP payload, and _operand refuses any source it
@@ -212,17 +234,18 @@ def emit_body(words):
         # refused: the words after a taken branch are not the words that execute.
         if fam in ("SOP1", "SOP2", "SOPC", "SOPK"):
             if fam == "SOP1" and _opcode_of(fam, w) in rc.SOP1_FLOW:
-                raise EmitterError("SOP1 opcode 0x%x (%s) is control flow: a taken "
-                                   "branch is not the stream that executes"
-                                   % (_opcode_of(fam, w), rc.name_of(fam, w)))
+                raise EmitterError("SOP1 opcode 0x%x (%s) is control flow at instruction %d/%d: "
+                                   "a taken branch is not the stream that executes"
+                                   % (_opcode_of(fam, w), rc.name_of(fam, w), idx, total))
             if fam == "SOPK" and _opcode_of(fam, w) in rc.SOPK_FLOW:
-                raise EmitterError("SOPK opcode 0x%x (%s) is a call: control flow"
-                                   % (_opcode_of(fam, w), rc.name_of(fam, w)))
+                raise EmitterError("SOPK opcode 0x%x (%s) is a call at instruction %d/%d: "
+                                   "control flow"
+                                   % (_opcode_of(fam, w), rc.name_of(fam, w), idx, total))
             scalar_ops += 1
             continue
 
-        raise EmitterError("%s opcode 0x%x (%s) not modelled: word 0x%08x"
-                           % (fam, _opcode_of(fam, w), rc.name_of(fam, w), w))
+        raise EmitterError("%s opcode 0x%x (%s) not modelled at instruction %d/%d: word 0x%08x"
+                           % (fam, _opcode_of(fam, w), rc.name_of(fam, w), idx, total, w))
 
     if output is None:
         raise EmitterError("no export: the shader would write nothing")
@@ -237,7 +260,8 @@ def emit_body(words):
 # family -> the rdna2_classify helper that extracts its opcode field. Missing
 # helpers degrade to 0 (getattr) rather than breaking every refusal message.
 FAMILY_OPCODE = {"SOPP": "sopp_opcode", "SOP1": "sop1_opcode", "SOP2": "sop2_opcode",
-                 "SOPK": "sopk_opcode", "SOPC": "sopc_opcode",
+                 "SOPK": "sopk_opcode", "SOPC": "sopc_opcode", "VOP3": "vop3_opcode",
+                 "VOP3P": "vop3p_opcode",
                  "VOP1": "vop1_opcode", "VOP2": "vop2_opcode"}
 
 

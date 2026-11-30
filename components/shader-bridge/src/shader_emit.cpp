@@ -355,6 +355,8 @@ std::string name_of(const char* fam, uint32_t w) {
 // The opcode field for a family, for the refusal message only. Families with no
 // helper report 0, exactly as the Python's getattr fallback does.
 uint32_t opcode_of(const char* fam, uint32_t w) {
+    if (!std::strcmp(fam, "VOP3")) return (w >> 16) & 0x3FFu;
+    if (!std::strcmp(fam, "VOP3P")) return (w >> 16) & 0x7Fu;
     if (!std::strcmp(fam, "SOPP")) return sopp_opcode(w);
     if (!std::strcmp(fam, "SOP1")) return sop1_opcode(w);
     if (!std::strcmp(fam, "SOP2")) return sop2_opcode(w);
@@ -420,7 +422,18 @@ Body emit_body(const std::vector<uint32_t>& in) {
     bool have_output = false;
     unsigned scalar_ops = 0;
 
+    // The instruction's ordinal, for the refusal. "instruction 412/620" is the
+    // only progress signal that moves before a shader completes.
+    unsigned total = 1;
+    for (size_t k = 0; k < words.size();) {
+        const char* f = nullptr;
+        k += instr_length(words.data(), words.size(), k, f);
+        ++total;
+    }
+    unsigned idx = 0;
+
     for (size_t i = 0; i < words.size();) {
+        ++idx;
         const char* fam = nullptr;
         const size_t len = instr_length(words.data(), words.size(), i, fam);
         const uint32_t w = words[i];
@@ -440,8 +453,8 @@ Body emit_body(const std::vector<uint32_t>& in) {
                 break;
             }
             if (!no_effect_sopp(sopp_opcode(w)))
-                refuse("SOPP opcode 0x%x is not a no-effect op (%s)",
-                       sopp_opcode(w), name_of(fam, w).c_str());
+                refuse("SOPP opcode 0x%x is not a no-effect op (%s) at instruction %u/%u",
+                       sopp_opcode(w), name_of(fam, w).c_str(), idx, total);
             i += len;
             continue;
         }
@@ -459,7 +472,8 @@ Body emit_body(const std::vector<uint32_t>& in) {
                 out.lines.push_back("uint v" + std::to_string(dst) + " = (uint)asfloat(" +
                                     operand(src0, regs) + ");");
             } else {
-                refuse("VOP1 opcode 0x%x not modelled (%s)", op, name_of(fam, w).c_str());
+                refuse("VOP1 opcode 0x%x not modelled (%s) at instruction %u/%u", op,
+                       name_of(fam, w).c_str(), idx, total);
             }
             regs[dst] = "v" + std::to_string(dst);
             i += len;
@@ -467,8 +481,8 @@ Body emit_body(const std::vector<uint32_t>& in) {
         }
         if (!std::strcmp(fam, "VOP2")) {
             if (vop2_opcode(w) != 0x2F)
-                refuse("VOP2 opcode 0x%x not modelled (%s)",
-                       vop2_opcode(w), name_of(fam, w).c_str());
+                refuse("VOP2 opcode 0x%x not modelled (%s) at instruction %u/%u",
+                       vop2_opcode(w), name_of(fam, w).c_str(), idx, total);
             const unsigned dst = (w >> 17) & 0xFFu;
             const unsigned src1 = (w >> 9) & 0xFFu;
             const uint32_t src0 = w & 0x1FFu;
@@ -479,7 +493,7 @@ Body emit_body(const std::vector<uint32_t>& in) {
             continue;
         }
         if (!std::strcmp(fam, "EXP")) {
-            if ((w >> 26) != kExpTop) refuse("EXP top 0x%02x not modelled", w >> 26);
+            if ((w >> 26) != kExpTop) refuse("EXP top 0x%02x not modelled at instruction %u/%u", w >> 26, idx, total);
             if (i + 1 >= words.size())
                 refuse("EXP at the final word: its payload dword is missing");
             const uint32_t w1 = words[i + 1];
@@ -494,6 +508,28 @@ Body emit_body(const std::vector<uint32_t>& in) {
             i += len;
             continue;
         }
+        if (!std::strcmp(fam, "VOP3")) {
+            const uint32_t op = (w >> 16) & 0x3FFu;
+            const uint32_t w1 = words[i + 1];
+            if (op != 0x346u)        // v_lshl_add_u32
+                refuse("VOP3 opcode 0x%x (%s) not modelled at instruction %u/%u", op,
+                       name_of(fam, w).c_str(), idx, total);
+            // dst = w0 & 0xFF; abs/opsel/clamp in w0, omod/neg in w1. An integer
+            // op carries none of them, and ignoring one would be wrong.
+            if (((w >> 8) & 0x7Fu) || ((w >> 15) & 1u) || ((w1 >> 27) & 0xFu))
+                refuse("VOP3 v_lshl_add_u32 with modifiers set at instruction %u/%u: "
+                       "abs/opsel/clamp/omod/neg are not modelled, and ignoring them "
+                       "would be wrong", idx, total);
+            const unsigned d = w & 0xFFu;
+            const std::string a = operand((w1 >> 0) & 0x1FFu, regs);
+            const std::string b = operand((w1 >> 9) & 0x1FFu, regs);
+            const std::string c = operand((w1 >> 18) & 0x1FFu, regs);
+            out.lines.push_back("uint v" + std::to_string(d) + " = (" + a + " << (" + b +
+                                " & 31u)) + " + c + ";");
+            regs[d] = "v" + std::to_string(d);
+            i += len;
+            continue;
+        }
         if (!std::strcmp(fam, "SOP1") || !std::strcmp(fam, "SOP2") ||
             !std::strcmp(fam, "SOPC") || !std::strcmp(fam, "SOPK")) {
             // Scalar-register families write SGPRs, SCC and mode registers; the
@@ -503,17 +539,18 @@ Body emit_body(const std::vector<uint32_t>& in) {
             const uint32_t op = opcode_of(fam, w);
             if (!std::strcmp(fam, "SOP1") &&
                 (op == 0x20 || op == 0x21 || op == 0x22 || op == 0x23))
-                refuse("SOP1 opcode 0x%x (%s) is control flow: a taken branch is "
-                       "not the stream that executes", op, name_of(fam, w).c_str());
+                refuse("SOP1 opcode 0x%x (%s) is control flow at instruction %u/%u: "
+                       "a taken branch is not the stream that executes", op,
+                       name_of(fam, w).c_str(), idx, total);
             if (!std::strcmp(fam, "SOPK") && op == 0x16)
-                refuse("SOPK opcode 0x%x (%s) is a call: control flow",
-                       op, name_of(fam, w).c_str());
+                refuse("SOPK opcode 0x%x (%s) is a call at instruction %u/%u: control flow",
+                       op, name_of(fam, w).c_str(), idx, total);
             ++scalar_ops;
             i += len;
             continue;
         }
-        refuse("%s opcode 0x%x (%s) not modelled: word 0x%08x",
-               fam, opcode_of(fam, w), name_of(fam, w).c_str(), w);
+        refuse("%s opcode 0x%x (%s) not modelled at instruction %u/%u: word 0x%08x",
+               fam, opcode_of(fam, w), name_of(fam, w).c_str(), idx, total, w);
     }
 
     if (!have_output) refuse("no export: the shader would write nothing");

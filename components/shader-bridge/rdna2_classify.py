@@ -76,6 +76,15 @@ def sopk_opcode(word):
     return (word >> 23) & 0x1F
 
 
+def vop3_opcode(word):
+    """VOP3 carries a 10-bit opcode at bits 25:16; VOP3P a 7-bit one."""
+    return (word >> 16) & 0x3FF
+
+
+def vop3p_opcode(word):
+    return (word >> 16) & 0x7F
+
+
 def mimg_nsa(word):
     # nsa field is in dword1 for MIMG
     return None
