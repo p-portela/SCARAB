@@ -41,8 +41,6 @@ SKIP_BY_TARGET = {
     "ID3D12CommandQueue": {"ExecuteCommandLists"},
     # hand-written: the console marks its scanout resources with
     # D3D12_HEAP_FLAG_ALLOW_DISPLAY, which the host rejects on a default heap.
-    # hand-written: the console marks its scanout resources with
-    # D3D12_HEAP_FLAG_ALLOW_DISPLAY, which the host rejects on a default heap.
     "ID3D12Device4": {"CreateCommittedResource", "CreateDescriptorHeap"},
     # hand-written: the sample's frame dies in Close() with E_INVALIDARG and we need
     # the list's own call log (the generated stubs are silent) to see it arrive.

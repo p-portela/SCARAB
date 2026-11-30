@@ -173,7 +173,9 @@ def title_runs():
     out = r.stdout + r.stderr
     check("gameinput: GameInputCreate" in out,
           "the running title calls our GameInput shim", out[-400:])
-    check("xgameruntime: XUSER" in out,
+    # The user family is implemented now, so the evidence is the answered call, not
+    # the GUID refusal that used to stand in for it.
+    check("xgameruntime: XUserRegisterForChangeEvent" in out,
           "the running title initialises the GDK user family", out[-400:])
     faults = [ln.strip() for ln in out.splitlines() if "scarab_launch: fault" in ln]
     check(bool(faults) or r.returncode == 0, "the run terminates")

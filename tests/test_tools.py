@@ -104,12 +104,20 @@ def test_gen_wrappers_matches_the_real_header():
     body_dev, n_dev = g.emit(ifaces, "ID3D12Device4")
     body_cl, n_cl = g.emit(ifaces, "ID3D12GraphicsCommandList6")
     body_q, n_q = g.emit(ifaces, "ID3D12CommandQueue")
-    # 53 methods minus CreateCommandQueue, which is hand-written in wrap.cpp
-    # because that is where the queue gets wrapped and console lists are unwrapped
-    # before submission (see AGENTS.md §10: a list the runtime will not accept is
-    # not a forwarding problem).
-    assert n_dev == 52, "ID3D12Device4 forwarding count changed: %d" % n_dev
-    assert n_cl == 76, "ID3D12GraphicsCommandList6 forwarding count changed: %d" % n_cl
+    # 53 methods minus the hand-written ones: CreateCommandQueue (where the queue
+    # gets wrapped and console lists are unwrapped before submission), and
+    # CreateCommittedResource/CreateDescriptorHeap (the console marks scanout
+    # resources with D3D12_HEAP_FLAG_ALLOW_DISPLAY, which the host rejects on a
+    # default heap, so those two are translated in wrap.cpp). 53 - 3 = 50.
+    # See AGENTS.md §10: a list the runtime will not accept is not a forwarding
+    # problem, so interception points move out of the generated set on purpose.
+    assert n_dev == 50, "ID3D12Device4 forwarding count changed: %d" % n_dev
+    # 82 methods minus the hand-written ones: the IUnknown members, GetDevice (the
+    # wrapped device), the CreateCommandList/CreateCommandQueue interception points
+    # (console lists and the queue), plus Close and ResourceBarrier -- the generated
+    # stubs are silent, and the frame's Close() returning E_INVALIDARG could only be
+    # traced with the list's own call log. 82 - 8 = 74.
+    assert n_cl == 74, "ID3D12GraphicsCommandList6 forwarding count changed: %d" % n_cl
     # The queue's own methods minus ExecuteCommandLists, hand-written for the unwrap;
     # the IUnknown/DeviceChild members are hand-written with it.
     assert n_q == 14, "ID3D12CommandQueue forwarding count changed: %d" % n_q
@@ -809,11 +817,14 @@ def test_notimpl_census_matches_this_doc():
     # Never vacuous: every interface and every module that has refusals must be
     # seen, so a scanner that silently stops matching fails here.
     assert con["total"] == 115, con["total"]
-    assert con["refused"] == 103, con["refused"]
+    assert con["refused"] == 102, con["refused"]
     for iface in con["interfaces"]:
         assert iface["refused"] > 0, iface["struct"]
         assert len(iface["names"]) == iface["refused"]
-    for comp in ("components/audio-shim", "components/memory-adapter",
+    # Every module that refuses something must be seen. audio-shim is no longer in
+    # this list on purpose: chad, xapu, the APU heap, and now the ACP command
+    # channel answer for themselves, so the module has no refusals left to count.
+    for comp in ("components/memory-adapter",
                  "components/game-input", "components/game-runtime",
                  "components/runtime-bridge", "components/xcrdapi"):
         m = mods[comp]
@@ -822,7 +833,7 @@ def test_notimpl_census_matches_this_doc():
     total = (con["refused"]
              + sum(len(m["exports"]) + len(m["direct"]) + len(m["named"])
                    for m in mods.values()))
-    assert total == 155, total
+    assert total == 170, total
 
     doc = open(os.path.join(ROOT, "docs", "notimpl-census.md")).read()
     for line in notimpl_census.render(c).splitlines():
