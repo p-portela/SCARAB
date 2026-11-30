@@ -42,12 +42,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
-static HRESULT refuse(const char* name) {
-    printf("audio: %s -> E_NOTIMPL (console audio hardware; no PC equivalent)\n", name);
-    fflush(stdout);
-    return E_NOTIMPL;
-}
+static HRESULT refuse_acp(const char* what);   // below, with the channel
 
 // --- chad.dll: XDSP --------------------------------------------------------
 // Declarations, struct layouts and error codes transcribed from the GDK's
@@ -790,19 +787,290 @@ extern "C" HRESULT WINAPI XApuGetUtilization(uint32_t process_type, uint32_t cha
     return S_OK;
 }
 
-// --- AcpHal.dll: ACP / SHAPE / APU -----------------------------------------
-#define REFUSE_HR(name) extern "C" HRESULT WINAPI name(...) { return refuse(#name); }
+// --- AcpHal.dll: the APU heap ----------------------------------------------
+// From the GDK's apu.h. This is implementable for real: the console keeps two
+// physical heaps (cached for waves/queues, non-cached for SHAPE contexts and
+// notifications) and hands out a virtual address and an APU address for the same
+// block. Here they are two host allocations with a first-fit allocator, and the
+// APU address is an offset in this layer's own address space -- distinct from the
+// host pointer, so the two views really are two views.
+static constexpr HRESULT APU_E_HEAP_ALREADY_ALLOCATED = static_cast<HRESULT>(0x8ACA0001u);
+// APU_E_HEAP_NOT_ALLOCATED is not defined: every APU entry point here creates the
+// default heaps on first use, which is what apu.h documents, so the error cannot
+// arise.
+constexpr uint32_t APU_ALLOC_CACHED = 1;
+constexpr uint32_t APU_ALLOC_NONCACHED = 2;
+constexpr uint32_t APU_DEFAULT_CACHED = 64u * 1024u * 1024u;
+constexpr uint32_t APU_DEFAULT_NONCACHED = 1024u * 1024u;
+// This layer's APU address space. Real hardware has its own; these bases only
+// need to be stable and disjoint while the process runs.
+constexpr uint32_t APU_CACHED_BASE = 0x10000000u;
+constexpr uint32_t APU_NONCACHED_BASE = 0x20000000u;
 
-REFUSE_HR(AcpHalCreate)
-REFUSE_HR(AcpHalAllocateShapeContexts)
-REFUSE_HR(AcpHalReleaseShapeContexts)
-REFUSE_HR(ApuAlloc)
-REFUSE_HR(ApuCreateHeap)
-REFUSE_HR(ApuFree)
-REFUSE_HR(ApuHeapGetState)
-REFUSE_HR(ApuIsVirtualAddressValid)
-REFUSE_HR(ApuMapApuAddress)
-REFUSE_HR(ApuMapVirtualAddress)
+struct ApuHeapState {
+    uint32_t bytesFree;
+    uint32_t bytesAllocated;
+    uint32_t bytesLost;
+    uint32_t maximumBlockSizeAvailable;
+    uint32_t allocationCount;
+};
+
+struct ApuBlock {
+    uint32_t offset;
+    uint32_t size;
+    bool free;
+};
+
+struct ApuHeap {
+    unsigned char* base;
+    uint32_t size;
+    uint32_t phys_base;
+    ApuBlock* blocks;
+    uint32_t block_count;
+    uint32_t block_cap;
+    uint32_t bytes_allocated;
+    uint32_t bytes_lost;
+    uint32_t allocation_count;
+    bool allocated;
+};
+
+static ApuHeap g_apu_cached{};
+static ApuHeap g_apu_noncached{};
+
+static bool apu_heap_init(ApuHeap& h, uint32_t size, uint32_t phys_base) {
+    h.base = static_cast<unsigned char*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE,
+                                                      PAGE_READWRITE));
+    if (!h.base) return false;
+    h.size = size;
+    h.phys_base = phys_base;
+    h.block_cap = 256;
+    h.blocks = static_cast<ApuBlock*>(calloc(h.block_cap, sizeof(ApuBlock)));
+    if (!h.blocks) {
+        VirtualFree(h.base, 0, MEM_RELEASE);
+        h.base = nullptr;
+        return false;
+    }
+    h.blocks[0] = {0, size, true};
+    h.block_count = 1;
+    h.bytes_allocated = h.bytes_lost = h.allocation_count = 0;
+    h.allocated = true;
+    return true;
+}
+
+// apu.h: calling any APU/ACP entry point before ApuCreateHeap allocates the
+// defaults, and a later ApuCreateHeap then fails with ALREADY_ALLOCATED.
+static void apu_ensure_defaults() {
+    if (!g_apu_cached.allocated) apu_heap_init(g_apu_cached, APU_DEFAULT_CACHED, APU_CACHED_BASE);
+    if (!g_apu_noncached.allocated)
+        apu_heap_init(g_apu_noncached, APU_DEFAULT_NONCACHED, APU_NONCACHED_BASE);
+}
+
+static ApuHeap* apu_heap_for(uint32_t flags) {
+    if (flags == APU_ALLOC_CACHED) return &g_apu_cached;
+    if (flags == APU_ALLOC_NONCACHED) return &g_apu_noncached;
+    return nullptr;
+}
+
+static void apu_coalesce(ApuHeap& h) {
+    uint32_t i = 0;
+    while (i + 1 < h.block_count) {
+        if (h.blocks[i].free && h.blocks[i + 1].free) {
+            h.blocks[i].size += h.blocks[i + 1].size;
+            for (uint32_t j = i + 1; j + 1 < h.block_count; j++) h.blocks[j] = h.blocks[j + 1];
+            h.block_count--;
+        } else {
+            i++;
+        }
+    }
+}
+
+static bool apu_is_pow2(uint32_t v) { return v && (v & (v - 1)) == 0; }
+
+extern "C" HRESULT WINAPI ApuCreateHeap(uint32_t cached_size, uint32_t noncached_size) {
+    if (cached_size == 0) {
+        printf("audio: ApuCreateHeap: cached size 0 -> E_INVALIDARG\n");
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    if (g_apu_cached.allocated || g_apu_noncached.allocated) {
+        printf("audio: ApuCreateHeap -> APU_E_HEAP_ALREADY_ALLOCATED (one heap per process)\n");
+        fflush(stdout);
+        return APU_E_HEAP_ALREADY_ALLOCATED;
+    }
+    if (!apu_heap_init(g_apu_cached, cached_size, APU_CACHED_BASE) ||
+        !apu_heap_init(g_apu_noncached, noncached_size ? noncached_size : APU_DEFAULT_NONCACHED,
+                       APU_NONCACHED_BASE)) {
+        printf("audio: ApuCreateHeap: allocation failed -> E_OUTOFMEMORY\n");
+        fflush(stdout);
+        return E_OUTOFMEMORY;
+    }
+    printf("audio: ApuCreateHeap(cached=%u, non-cached=%u) -> S_OK [real: two host heaps]\n",
+           cached_size, noncached_size ? noncached_size : APU_DEFAULT_NONCACHED);
+    fflush(stdout);
+    return S_OK;
+}
+
+extern "C" HRESULT WINAPI ApuAlloc(void** virtual_address, uint32_t* physical_address,
+                                   uint32_t size, uint32_t alignment, uint32_t flags) {
+    if (virtual_address) *virtual_address = nullptr;
+    if (physical_address) *physical_address = 0;
+    if (!virtual_address) return E_POINTER;
+    if (size == 0 || alignment == 0 || !apu_is_pow2(alignment) || (alignment & 0x3) != 0) {
+        printf("audio: ApuAlloc: size %u, alignment %u -> E_INVALIDARG (alignment must be a "
+               "power of two and at least 4)\n", size, alignment);
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    apu_ensure_defaults();
+    ApuHeap* h = apu_heap_for(flags);
+    if (!h || !h->allocated) {
+        printf("audio: ApuAlloc: flags 0x%x are not APU_ALLOC_CACHED or APU_ALLOC_NONCACHED -> "
+               "E_INVALIDARG\n", flags);
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    for (uint32_t i = 0; i < h->block_count; i++) {
+        ApuBlock& b = h->blocks[i];
+        if (!b.free) continue;
+        const uint32_t pad = (alignment - (b.offset % alignment)) % alignment;
+        if (b.size < pad + size) continue;
+        if (h->block_count + 1 > h->block_cap) break;   // need room for the remainder
+        // The block becomes the allocation; the entry after it becomes the
+        // remainder (or goes away when the allocation uses the tail exactly). The
+        // padding in front is lost to the caller, which is what bytesLost means.
+        const uint32_t used_off = b.offset + pad;
+        const uint32_t rest = b.size - pad - size;
+        b = {used_off, size, false};
+        if (rest) {
+            for (uint32_t j = h->block_count; j > i + 1; j--) h->blocks[j] = h->blocks[j - 1];
+            h->block_count++;
+            h->blocks[i + 1] = {used_off + size, rest, true};
+        }
+        // The alignment padding is lost to the caller, exactly as the state
+        // struct's bytesLost describes.
+        h->bytes_lost += pad;
+        h->bytes_allocated += size;
+        h->allocation_count++;
+        *virtual_address = h->base + used_off;
+        if (physical_address) *physical_address = h->phys_base + used_off;
+        return S_OK;
+    }
+    printf("audio: ApuAlloc(%u bytes, align %u) -> E_OUTOFMEMORY%s\n", size, alignment,
+           (flags == APU_ALLOC_NONCACHED) ? " (non-cached heap)" : " (cached heap)");
+    fflush(stdout);
+    return E_OUTOFMEMORY;
+}
+
+extern "C" void WINAPI ApuFree(void* virtual_address) {
+    if (!virtual_address) return;
+    for (ApuHeap* h : {&g_apu_cached, &g_apu_noncached}) {
+        if (!h->allocated || !h->base) continue;
+        auto* p = static_cast<unsigned char*>(virtual_address);
+        if (p < h->base || p >= h->base + h->size) continue;
+        const uint32_t off = static_cast<uint32_t>(p - h->base);
+        for (uint32_t i = 0; i < h->block_count; i++) {
+            ApuBlock& b = h->blocks[i];
+            if (b.offset == off && !b.free) {
+                b.free = true;
+                h->bytes_allocated -= b.size;
+                h->allocation_count--;
+                apu_coalesce(*h);
+                return;
+            }
+        }
+        printf("audio: ApuFree(%p): not the start of an allocation -> ignored (free takes the "
+               "address ApuAlloc returned)\n", virtual_address);
+        fflush(stdout);
+        return;
+    }
+}
+
+extern "C" uint32_t WINAPI ApuMapVirtualAddress(const void* virtual_address) {
+    if (!virtual_address) return 0;
+    for (ApuHeap* h : {&g_apu_cached, &g_apu_noncached}) {
+        if (!h->allocated || !h->base) continue;
+        const auto* p = static_cast<const unsigned char*>(virtual_address);
+        if (p < h->base || p >= h->base + h->size) continue;
+        const uint32_t off = static_cast<uint32_t>(p - h->base);
+        for (uint32_t i = 0; i < h->block_count; i++) {
+            const ApuBlock& b = h->blocks[i];
+            if (!b.free && off >= b.offset && off < b.offset + b.size)
+                return h->phys_base + off;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+extern "C" void* WINAPI ApuMapApuAddress(uint32_t apu_address) {
+    for (ApuHeap* h : {&g_apu_cached, &g_apu_noncached}) {
+        if (!h->allocated || !h->base) continue;
+        if (apu_address < h->phys_base || apu_address >= h->phys_base + h->size) continue;
+        const uint32_t off = apu_address - h->phys_base;
+        for (uint32_t i = 0; i < h->block_count; i++) {
+            const ApuBlock& b = h->blocks[i];
+            if (!b.free && off >= b.offset && off < b.offset + b.size) return h->base + off;
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+extern "C" bool WINAPI ApuIsVirtualAddressValid(const void* virtual_address,
+                                               uint32_t physical_alignment) {
+    if (!virtual_address || !apu_is_pow2(physical_alignment)) return false;
+    const uint32_t phys = ApuMapVirtualAddress(virtual_address);
+    if (!phys) return false;
+    return (phys % physical_alignment) == 0;
+}
+
+extern "C" HRESULT WINAPI ApuHeapGetState(ApuHeapState* state, uint32_t flags) {
+    if (!state) return E_POINTER;
+    apu_ensure_defaults();
+    ApuHeap* h = apu_heap_for(flags);
+    if (!h || !h->allocated) {
+        printf("audio: ApuHeapGetState: flags 0x%x are not a heap selector -> E_INVALIDARG\n",
+               flags);
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    uint32_t free_bytes = 0, largest = 0;
+    for (uint32_t i = 0; i < h->block_count; i++) {
+        if (!h->blocks[i].free) continue;
+        free_bytes += h->blocks[i].size;
+        if (h->blocks[i].size > largest) largest = h->blocks[i].size;
+    }
+    state->bytesFree = free_bytes;
+    state->bytesAllocated = h->bytes_allocated;
+    state->bytesLost = h->bytes_lost;
+    state->maximumBlockSizeAvailable = largest;
+    state->allocationCount = h->allocation_count;
+    return S_OK;
+}
+
+// --- AcpHal.dll: the SHAPE/XMA command channel -------------------------------
+// AcpHalCreate returns an IAcpHal, the channel a title submits SHAPE/XMA work to
+// and reads completion messages from. There is no SHAPE or XMA decoder here, so
+// the object would have to accept commands it could never complete -- a title
+// waits on those results forever, and reporting success would be a silent
+// failure. It stays refused, by name, and the APU heap above (the other half of
+// this DLL) is real.
+static HRESULT refuse_acp(const char* what) {
+    printf("audio: %s -> E_NOTIMPL (no SHAPE/XMA unit on PC; the command channel cannot be "
+           "honoured, only the APU heap can)\n", what);
+    fflush(stdout);
+    return E_NOTIMPL;
+}
+
+extern "C" HRESULT WINAPI AcpHalCreate(...) { return refuse_acp("AcpHalCreate"); }
+
+extern "C" HRESULT WINAPI AcpHalAllocateShapeContexts(...) {
+    return refuse_acp("AcpHalAllocateShapeContexts");
+}
+
+extern "C" HRESULT WINAPI AcpHalReleaseShapeContexts() {
+    return refuse_acp("AcpHalReleaseShapeContexts");
+}
 
 // The host must be able to load these DLLs for a single unrelated export (each
 // .def ships its own subset), so there is nothing else to initialise here.

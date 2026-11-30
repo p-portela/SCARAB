@@ -264,6 +264,85 @@ int main() {
           "the handle is gone after disconnect (stale handles are not dereferenced)");
     check(XApuDequeueResult(apu, &res) == E_INVALIDARG, "a stale XAPU handle is refused");
 
+    // ===================== AcpHal: the APU heap (real) ======================
+    printf("-- acphal / apu heap --\n");
+    // apu.h: any APU call before ApuCreateHeap allocates the defaults, and a later
+    // ApuCreateHeap must then fail.
+    ApuHeapState st{};
+    check(ApuHeapGetState(&st, APU_ALLOC_CACHED) == S_OK && st.bytesAllocated == 0 &&
+              st.allocationCount == 0 && st.bytesFree == APU_DEFAULT_CACHED,
+          "the first APU call allocates the documented default heaps");
+    check(ApuCreateHeap(1024 * 1024, 0) == APU_E_HEAP_ALREADY_ALLOCATED,
+          "ApuCreateHeap after that -> APU_E_HEAP_ALREADY_ALLOCATED");
+    check(ApuCreateHeap(0, 0) == E_INVALIDARG, "ApuCreateHeap refuses a zero cached size");
+
+    void* va1 = nullptr;
+    uint32_t pa1 = 0;
+    check(ApuAlloc(&va1, &pa1, 1024, 16, APU_ALLOC_CACHED) == S_OK && va1 && pa1,
+          "ApuAlloc(1024, align 16) -> a virtual and an APU address");
+    check(va1 && (reinterpret_cast<uintptr_t>(va1) & 0xF) == 0 && (pa1 & 0xF) == 0,
+          "both views honour the 16-byte alignment");
+    check(ApuMapVirtualAddress(va1) == pa1, "ApuMapVirtualAddress returns the same APU address");
+    check(ApuMapApuAddress(pa1) == va1, "ApuMapApuAddress returns the same virtual address");
+    check(ApuIsVirtualAddressValid(va1, 16), "ApuIsVirtualAddressValid(va, 16) is true");
+    check(ApuIsVirtualAddressValid(va1, 32) == ((pa1 % 32) == 0),
+          "ApuIsVirtualAddressValid honours the alignment it is asked about");
+
+    void* va2 = nullptr;
+    uint32_t pa2 = 0;
+    check(ApuAlloc(&va2, &pa2, 2048, 64, APU_ALLOC_CACHED) == S_OK && va2 && pa2 != pa1,
+          "a second allocation gets its own block");
+    check(ApuMapApuAddress(pa2) == va2 && ApuMapVirtualAddress(va1) == pa1,
+          "the two blocks map independently");
+    check(ApuHeapGetState(&st, APU_ALLOC_CACHED) == S_OK && st.bytesAllocated == 3072 &&
+              st.allocationCount == 2,
+          "the heap state counts both blocks");
+
+    void* va3 = nullptr;
+    uint32_t pa3 = 0;
+    check(ApuAlloc(&va3, &pa3, 64, 3, APU_ALLOC_CACHED) == E_INVALIDARG,
+          "ApuAlloc refuses alignment 3 (not a power of two, below 4)");
+    check(ApuAlloc(&va3, &pa3, 64, 4, 4) == E_INVALIDARG,
+          "ApuAlloc refuses a flag that is neither cached nor non-cached");
+    check(ApuAlloc(&va3, &pa3, 0, 4, APU_ALLOC_CACHED) == E_INVALIDARG,
+          "ApuAlloc refuses a zero size");
+
+    void* vanc = nullptr;
+    uint32_t panc = 0;
+    check(ApuAlloc(&vanc, &panc, 256, 4, APU_ALLOC_NONCACHED) == S_OK && vanc && panc,
+          "the non-cached heap serves its own allocations");
+    check(panc >= APU_NONCACHED_BASE && panc < APU_NONCACHED_BASE + APU_DEFAULT_NONCACHED,
+          "its APU address comes from the non-cached address range");
+    ApuHeapState stn{};
+    check(ApuHeapGetState(&stn, APU_ALLOC_NONCACHED) == S_OK && stn.bytesAllocated == 256 &&
+              stn.allocationCount == 1,
+          "the non-cached heap's state is separate from the cached one");
+
+    ApuFree(va1);
+    check(ApuMapVirtualAddress(va1) == 0 && ApuMapApuAddress(pa1) == nullptr,
+          "freeing a block invalidates both views");
+    check(!ApuIsVirtualAddressValid(va1, 16), "a freed address is no longer valid");
+    ApuFree(va1);   // double free must not unbalance the heap
+    check(ApuHeapGetState(&st, APU_ALLOC_CACHED) == S_OK && st.bytesAllocated == 2048 &&
+              st.allocationCount == 1,
+          "a double free changes nothing");
+
+    void* huge = nullptr;
+    uint32_t pahuge = 0;
+    const HRESULT hrhuge = ApuAlloc(&huge, &pahuge, APU_DEFAULT_CACHED, 4, APU_ALLOC_CACHED);
+    if (hrhuge != E_OUTOFMEMORY || huge || pahuge)
+        printf("     huge alloc: hr=0x%08lx va=%p pa=0x%x\n", static_cast<unsigned long>(hrhuge),
+               huge, pahuge);
+    check(hrhuge == E_OUTOFMEMORY && huge == nullptr && pahuge == 0,
+          "an allocation larger than the heap -> E_OUTOFMEMORY, outputs cleared");
+
+    ApuFree(va2);
+    ApuFree(vanc);
+    check(ApuHeapGetState(&st, APU_ALLOC_CACHED) == S_OK && st.bytesAllocated == 0 &&
+              st.allocationCount == 0 && st.maximumBlockSizeAvailable == st.bytesFree,
+          "freeing everything coalesces the heap back to one free block");
+    check(ApuMapVirtualAddress(va2) == 0, "and no address maps any more");
+
     VirtualFree(base, 0, MEM_RELEASE);
     VirtualFree(outside, 0, MEM_RELEASE);
     printf("== audio selftest: %d checks, %d failures ==\n", checks, fails);

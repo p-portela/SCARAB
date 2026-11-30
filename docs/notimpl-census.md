@@ -19,11 +19,11 @@ updated in the same commit.
 
 | Module | Refused entry points | Form |
 |---|---:|---|
-| extension-wrapper: ID3D12DeviceX | 34 | generated slot stubs (39 slots) |
+| extension-wrapper: ID3D12DeviceX | 33 | generated slot stubs (39 slots) |
 | extension-wrapper: ID3D12GraphicsCommandListX | 44 | generated slot stubs (45 slots) |
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
 | extension-wrapper: ID3D12GraphicsCommandListX (console-only slots) | 21 | generated slot stubs (21 slots) |
-| components/audio-shim | 10 | 10 exported stub, 1 log-only |
+| components/audio-shim | 3 | 1 exported stub, 2 named refusal, 1 log-only |
 | components/extension-wrapper | 2 | 2 return, 4 log-only, 4 gate assertion |
 | components/game-input | 22 | 22 return, 2 log-only |
 | components/game-runtime | 4 | 4 return, 1 log-only |
@@ -31,24 +31,24 @@ updated in the same commit.
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 2 | 2 return, 3 log-only |
 | tests | 0 | 9 gate assertion |
-| **total** | **163** | 104 slots, 26 exports, 33 returns, 0 named refusals |
+| **total** | **155** | 103 slots, 17 exports, 33 returns, 2 named refusals |
 
 Not entry points: 13 log-only refusals (void methods), 14 gate assertions that *require* a refusal.
 signal), 18 gate assertions that **require** a refusal.
 
 Reading the units:
 
-- **104 slots** — 83 of the 94 console extension positions are emitted as
-  `refuse_slot(n)` stubs; 11 are implemented (5 device methods, `RSSetDepthBiasX`,
-  and 5 DMA-list methods covered by a base override). The other 21 are console
+- **103 slots** — 82 of the 94 console extension positions are emitted as
+  `refuse_slot(n)` stubs; 12 are implemented (hand-written overrides in the
+  wrapper plus the DMA-list methods covered by a base override). The other 21 are console
   graphics-list positions the PC header has no method for at all (`DispatchRaysX`,
   `SyncTopOfPipeX`, `PrefetchMemoryX`, ...), emitted as generated refusal thunks
   from `docs/console-graphics-list.tsv`.
-- **26 exports** — 10 audio (`AcpHal`) and 16 `xg_xs`. `xg_xs` implements 11 of
-  its 27 exports. Audio: `chad` (XDSP) and `xapu` (XAPU) are implemented — session,
-  streams, command/result rings, counters and every documented refusal — with the
-  DSP transform and the Opus decode recorded (silence / no frames) rather than
-  faked. `AcpHal` still refuses every export.
+- **17 exports** — 1 audio and 16 `xg_xs`. `xg_xs` implements 11 of its 27
+  exports. Audio: `chad` (XDSP), `xapu` (XAPU) and the `AcpHal` APU heap are
+  implemented, with the DSP transform and the Opus decode recorded (silence / no
+  frames) rather than faked. The one export left in that module is
+  `AcpHalCreate`, the SHAPE/XMA command channel, whose blocker is named below.
 - **31 returns** — 22 `IGameInput*`, 4 game-runtime, 3 d3d12_xs free functions,
   1 `CreateCommandQueueX`, 1 `GetFrameStatisticsX`.
 - **3 named** — `xcrdapi`'s `CreateQueue`, `CreateQueue1`, `CreateStatusArray`
@@ -80,8 +80,11 @@ zeros with `S_OK` was a fabricated success and is now `E_NOTIMPL`),
 `InternalDriverCallX` (private runtime↔UMD channel), 20 of the 23 game-input
 methods (raw device reports/IOCTL, aggregate devices, dispatcher),
 `XGameUiShowPlayerProfileCardAsync` / `XGameUiShowTextEntryAsync` (no platform
-UI), and the console tiling/DCC/BVH layout math in `xg_xs`, which depends on
-descriptor tables not recoverable from the artifacts in hand.
+UI), `AcpHalCreate` (the SHAPE/XMA command channel: an object here would accept
+commands no CPU can complete, and a title waits forever on results that never
+arrive -- the heap that DLL also owns is real, see class C), and the console
+tiling/DCC/BVH layout math in `xg_xs`, which depends on descriptor tables not
+recoverable from the artifacts in hand.
 
 The 23 audio refusals used to be filed here. They belong in a fourth class:
 there is no PC hardware counterpart, but the calls are implementable in software –
@@ -144,7 +147,18 @@ is a milestone, and a partially populated one is exactly the half-implementation
   event, as the header says it must.
   **Recorded divergence:** there is no Opus decoder here, so a Process result
   carries no frames (`NeedMoreInput`, zero lengths) instead of invented PCM.
-  G19 (61 checks) covers both surfaces and every refusal path in them.
+  G19 covers all three surfaces and every refusal path in them.
+
+- **`AcpHal`'s APU heap** — `real`. `ApuCreateHeap` makes the two documented heaps
+  (cached and non-cached, with the documented default sizes and the "one heap per
+  process" rule), `ApuAlloc` is a first-fit allocator honouring the documented
+  alignment rules (power of two, at least 4) and returning both views,
+  `ApuFree` coalesces, `ApuMapVirtualAddress`/`ApuMapApuAddress` translate between
+  them, `ApuIsVirtualAddressValid` answers the alignment question, and
+  `ApuHeapGetState` reports free/allocated/lost/largest/count. The APU address is
+  this layer's own offset space, distinct from the host pointer, so the two views
+  really are two views. Every APU entry point creates the default heaps on first
+  use, which is what `apu.h` documents.
 
 - **`FillRawBuffer`, `FillMemoryWithPattern`** — `real`. A 64 KiB mapped UPLOAD
   buffer holds the value once; `CopyBufferRegion` writes it across the range with
@@ -234,4 +248,4 @@ it:
 | G12 `game_runtime_selftest` | the composite queue over shared ports (both directions, and after the original handle closes); unmapped XASYNC slots still refuse |
 | G13 `xcrdapi_selftest` | `CreateQueue`, `CreateQueue1`, `CreateStatusArray` refuse and null the out pointer |
 | G18 `gameinput_selftest` | the reading vtables by index: shape, state round-trip, history direction, callback delivery and stop, and a non-gamepad kind refusing |
-| G19 `audio_selftest` | chad/XDSP and xapu/XAPU: every documented invalid parameter refused, chad's buffer rules (inside the registered memory, 16-byte aligned), sequence/status advancing, xapu's rings/state machine/counters and result event, the recorded silence and zero-frame divergences, stale handles refused |
+| G19 `audio_selftest` | chad/XDSP, xapu/XAPU and the AcpHal APU heap: every documented invalid parameter refused, chad's buffer rules (inside the registered memory, 16-byte aligned), sequence/status advancing, xapu's rings/state machine/counters and result event, the heap's alignment/mapping/coalescing/state and double-free safety, the recorded silence and zero-frame divergences, stale handles refused |
