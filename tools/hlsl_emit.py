@@ -338,6 +338,27 @@ def selftest():
     # the leading record must be stripped, not walked into
     assert rc.strip_record([0xD5800000, 5, 6, 0xD5800000, 7, 8, 9, 10]) == [9, 10]
     assert rc.strip_record([9, 10, 11]) == [9, 10, 11]   # non-matching: untouched
+    # v_cvt_u32_f32 must lower to D3D's saturating cast through asfloat(), since a
+    # register here holds a bit pattern. No corpus shader reaches it yet (every
+    # one of them withholds earlier), so the selftest is what covers it.
+    body = [0x7E040280,          # v_mov_b32 v2, 0
+            0x7E060F02,          # v_cvt_u32_f32 v3, v2   (op[16:9]=7, dst[24:17]=3, src0=v2)
+            0xF8001C0F, 0x02020302,   # exp mrt0, v2, v3, v2, v2
+            S_ENDPGM]
+    words = [0xD5800000, 0, 0, 0xD5800000, 0, 0] + body
+    lines, output = emit_body(words)
+    assert "uint v3 = (uint)asfloat(v2);" in lines, lines
+    # a scalar op is recorded, not refused, and says so in the text
+    lines, _ = emit_body([0xBA800881, 3, 0x7E040280, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    assert any("scalar-register op(s) recorded" in l for l in lines), lines
+    # control flow is still a refusal: s_setpc_b64 (SOP1 0x21)
+    try:
+        emit_body([0xBE842100, S_ENDPGM])
+    except EmitterError as ex:
+        assert "control flow" in str(ex), ex
+    else:
+        raise AssertionError("s_setpc_b64 must be refused as control flow")
+
     # an unmodelled opcode must refuse, not emit something plausible
     try:
         emit_body([0x0A000000, S_ENDPGM])
