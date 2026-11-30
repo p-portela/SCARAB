@@ -49,6 +49,11 @@ Every shim call resolves to exactly one of three outcomes, and the log must say 
 
 A silent success is a bug. "It returned S_OK" is only acceptable if it really worked.
 
+A refusal is the **last** resort, not the default. `E_NOTIMPL` on a whole method the
+layer could implement is a bug with extra steps: implement it, or refuse with the
+blocker named *and* the work item that closes it. The same reason given twice, two
+releases apart, is a document that was never written — not a state of the world.
+
 ## 5. Gates must assert something real
 
 `cmake -S . -B build && cmake --build build --parallel && ctest --test-dir build`
@@ -69,7 +74,10 @@ A silent success is a bug. "It returned S_OK" is only acceptable if it really wo
 ## 7. Working alongside other agents
 
 - Commit small and often; a long-running uncommitted tree is a merge conflict waiting.
-- `git pull --rebase`, then push. **Never force-push** and never rewrite shared history.
+- **Never** `git pull --rebase`, `--autostash` or `git stash` while another agent is
+  working in the same tree: the stash window reverts their edits to HEAD and anything
+  they write in it is lost or conflicted. Push your own commits and let the other
+  session integrate. Never force-push, never rewrite shared history.
 - Stage only your own paths. Do not `git add -A` in a shared tree.
 - If a file you did not write appears modified, it belongs to someone else — leave it.
 
@@ -89,3 +97,23 @@ A silent success is a bug. "It returned S_OK" is only acceptable if it really wo
 
 Generated code is never edited by hand. If a generator exists, change the generator
 and its committed input, then regenerate.
+
+## 10. No half-assed implementation: the full way, or no way
+
+A refusal that names its blocker is finished work. A half-implementation is not.
+
+- **Either implement the whole call, or leave it refused.** Do not forward the easy
+  half of a method, do not accept a signature "for now", do not wire a path that
+  only works when the caller happens to pass what you assumed. Partial behaviour
+  that looks like success is the silent-success bug of §4 with a longer fuse.
+- "Full" means: the real behaviour, the ABI the header or the evidence states, the
+  failure paths handled, a gate that exercises it, and the census in
+  `docs/notimpl-census.md` updated in the same commit.
+- If the full implementation is not possible today, the deliverable is **no code
+  change plus a documented blocker**: what is missing (a header, a measurement, a
+  PC primitive), what would close it, and where it is recorded. That is a result.
+  A stub that pretends, or a partial path that is only correct for one caller, is
+  not — revert it.
+- The same rule applies to docs: never write that something is implemented when
+  only a path through it is. "Not yet implemented, because X" is always an
+  acceptable sentence; "implemented" followed by an exception is not.
