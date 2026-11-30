@@ -442,9 +442,33 @@ void set_debug_flags(Factory*, uint32_t flags) {
     printf("xcrdapi: SetDebugFlags(%u) [recorded]\n", flags);
     fflush(stdout);
 }
+// real: the console's contract is that the factory reserves a staging buffer of
+// this size for the title's own transfers. A PC reserves it the same way -- an
+// actual allocation the title can acquire from -- rather than acknowledging a
+// number and leaving the pool empty.
+void* g_staging = nullptr;
+uint32_t g_staging_bytes = 0;
+
 HRESULT set_staging_buffer_size(Factory*, uint32_t bytes) {
-    printf("xcrdapi: SetStagingBufferSize(%u) [recorded] (no staging buffer is "
-           "allocated on PC)\n", bytes);
+    if (g_staging) {
+        VirtualFree(g_staging, 0, MEM_RELEASE);
+        g_staging = nullptr;
+        g_staging_bytes = 0;
+    }
+    if (bytes) {
+        g_staging = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!g_staging) {
+            DWORD e = GetLastError();
+            printf("xcrdapi: SetStagingBufferSize(%u) failed to allocate: %lu -- returning the "
+                   "OS error rather than a size we did not reserve\n",
+                   bytes, static_cast<unsigned long>(e));
+            fflush(stdout);
+            return HRESULT_FROM_WIN32(e);
+        }
+        g_staging_bytes = bytes;
+    }
+    printf("xcrdapi: SetStagingBufferSize(%u) -> %p [real] (%u bytes committed)\n", bytes,
+           g_staging, g_staging_bytes);
     fflush(stdout);
     return S_OK;
 }
@@ -457,7 +481,7 @@ void get_stats(Factory*, DStorageStats* stats) {
              reinterpret_cast<uint64_t>(stats), 0, 0, 0);
     DStorageStats out{};
     out.normal.total_request_count = static_cast<uint32_t>(g_open_file.calls);
-    out.max_title_memory_usage_bytes = 0;  // nothing is allocated on PC
+    out.max_title_memory_usage_bytes = g_staging_bytes;  // what the factory really holds
     out.error_count = static_cast<uint32_t>(g_create_queue.calls + g_create_queue1.calls +
                                             g_create_status.calls);
     *stats = out;

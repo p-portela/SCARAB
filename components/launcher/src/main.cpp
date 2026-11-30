@@ -515,6 +515,9 @@ DWORD WINAPI tls_start(LPVOID param) {
     LPVOID arg = s->arg;
     delete s;
     point_tls0_at_title();
+    printf("scarab_launch: [tls] thread %lu patched (title index %lu)\n",
+           static_cast<unsigned long>(GetCurrentThreadId()),
+           static_cast<unsigned long>(g_title_tls_index.load()));
     return fn(arg);
 }
 
@@ -770,9 +773,10 @@ LONG WINAPI crash_report(EXCEPTION_POINTERS* ep) {
     }
     ULONG_PTR off = 0;
     const char* at = module_of(c->Rip, &off);
-    printf("scarab_launch: fault %08lx at %p (%s+0x%llx) rsp=%p rcx=%p rdx=%p r8=%p r9=%p\n",
+    printf("scarab_launch: fault %08lx at %p (%s+0x%llx) tid=%lu rsp=%p rcx=%p rdx=%p r8=%p r9=%p\n",
            static_cast<unsigned long>(ep->ExceptionRecord->ExceptionCode),
            reinterpret_cast<void*>(c->Rip), at ? at : "?", static_cast<unsigned long long>(off),
+           static_cast<unsigned long>(GetCurrentThreadId()),
            reinterpret_cast<void*>(c->Rsp), reinterpret_cast<void*>(c->Rcx),
            reinterpret_cast<void*>(c->Rdx), reinterpret_cast<void*>(c->R8),
            reinterpret_cast<void*>(c->R9));
