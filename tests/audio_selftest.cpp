@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Pedro Portela
+// audio_selftest.cpp -- the chad.dll (XDSP) surface, driven through its real entry
+// points. The shim is compiled into this binary, so the test drives the same code
+// the DLL ships.
+//
+// What this asserts:
+//   * connect refuses a null/empty base and a channel count that is not 1 or 2
+//   * activate refuses each documented invalid parameter set, and succeeds on a
+//     valid one with a zeroed status block
+//   * submit refuses a buffer outside the memory registered at connect, and a
+//     misaligned one
+//   * a valid submit advances the sequence numbers, reports S_OK in the status
+//     block, and writes silence to the output block (the stated divergence)
+//   * the stream limit is enforced, disconnect refuses while streams are active,
+//     and both stale handles are refused instead of dereferenced
+#define WIN32_LEAN_AND_MEAN
+#include "../components/audio-shim/src/audio_shim.cpp"
+
+#include <cstdio>
+
+static int fails = 0;
+static int checks = 0;
+
+static void check(bool ok, const char* what) {
+    checks++;
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    fflush(stdout);
+    if (!ok) fails++;
+}
+
+int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    printf("== audio selftest (chad / XDSP) ==\n");
+
+    constexpr uint32_t kBlock = 512;
+    constexpr size_t kBytes = 4096;
+    auto* base = static_cast<float*>(VirtualAlloc(nullptr, kBytes, MEM_COMMIT | MEM_RESERVE,
+                                                  PAGE_READWRITE));
+    check(base != nullptr, "the registered memory block");
+
+    XDspClientHandle client = nullptr;
+    check(XDspConnect(nullptr, 0, 0, &client) == E_INVALIDARG && client == nullptr,
+          "XDspConnect refuses a null base");
+    check(XDspConnect(base, 0, 0, &client) == E_INVALIDARG,
+          "XDspConnect refuses a zero-length base");
+    check(XDspConnectWithMaximumStreamLimit(base, kBytes, 0, 4, 3, &client) == E_INVALIDARG,
+          "XDspConnectWithMaximumStreamLimit refuses channel count 3");
+    check(XDspConnect(base, kBytes, 0, &client) == S_OK && client != nullptr,
+          "XDspConnect -> a client handle");
+
+    // --- activate: each documented refusal, then the real path ---------------
+    XDspActivationParameters p{};
+    XDspStatus* status = nullptr;
+    XDspStreamHandle stream = nullptr;
+
+    p.type = 0;  // XDspProcessType::None
+    p.blockFrameCount = kBlock;
+    p.channelCount = 1;
+    check(XDspActivate(client, &p, &status, &stream) == E_INVALIDARG && !status && !stream,
+          "XDspActivate refuses process type None");
+    p.type = XDSP_CONVOLUTION;
+    p.blockFrameCount = 777;
+    check(XDspActivate(client, &p, &status, &stream) == E_INVALIDARG,
+          "XDspActivate refuses a block size that is not 512/1024/2048");
+    p.blockFrameCount = kBlock;
+    check(XDspActivate(client, &p, &status, &stream) == E_INVALIDARG,
+          "XDspActivate refuses convolution without an impulse response");
+    p.type = XDSP_FORWARD_FFT;
+    p.channelCount = 2;
+    check(XDspActivate(client, &p, &status, &stream) == E_INVALIDARG,
+          "XDspActivate refuses a stereo FFT stream");
+    p.channelCount = 1;
+    check(XDspActivate(client, &p, &status, &stream) == S_OK && status && stream,
+          "XDspActivate(forward FFT, 512 frames, mono) -> a status block and a stream");
+    if (status) {
+        check(status->lastSubmittedCommandSequence == 0 &&
+                  status->lastProcessedCommandSequence == 0 &&
+                  status->firstFailedCommandSequence == 0 && status->result == S_OK,
+              "the status block starts zeroed with S_OK");
+    }
+
+    // --- submit: the buffer rules are real -----------------------------------
+    XDspCommand cmd{};
+    uint32_t sequence = 0;
+    cmd.beginScale = 1.0f;
+    cmd.endScale = 1.0f;
+    auto* inside = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(base) + 64);
+    cmd.inputBlockBuffer = base;   // registered
+    cmd.outputBlockBuffer = inside;
+    check(XDspSubmitCommand(stream, &cmd, nullptr) == E_POINTER,
+          "XDspSubmitCommand refuses a null sequence pointer");
+
+    auto* outside = static_cast<float*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE,
+                                                     PAGE_READWRITE));
+    cmd.inputBlockBuffer = outside;
+    check(XDspSubmitCommand(stream, &cmd, &sequence) == E_INVALIDARG,
+          "XDspSubmitCommand refuses a buffer outside the memory registered at connect");
+    cmd.inputBlockBuffer = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(base) + 4);
+    check(XDspSubmitCommand(stream, &cmd, &sequence) == E_INVALIDARG,
+          "XDspSubmitCommand refuses a misaligned buffer");
+
+    // --- the real path: sequence, status, silence ---------------------------
+    cmd.inputBlockBuffer = base;
+    for (size_t i = 0; i < kBytes / sizeof(float); i++) base[i] = 1.0f;
+    check(XDspSubmitCommand(stream, &cmd, &sequence) == S_OK && sequence == 1,
+          "XDspSubmitCommand -> sequence 1");
+    bool silent = true;
+    for (size_t i = 0; i < (kBlock * sizeof(float)) / sizeof(float); i++)
+        if (cmd.outputBlockBuffer[i] != 0.0f) silent = false;
+    check(silent, "the output block is silence (the recorded divergence)");
+    check(base[0] == 1.0f, "the input block is left untouched");
+    check(status && status->lastSubmittedCommandSequence == 1 &&
+              status->lastProcessedCommandSequence == 1 && status->result == S_OK &&
+              status->firstFailedCommandSequence == 0,
+          "the status block reports the command as processed");
+
+    check(XDspSubmitCommandWithEnvelope(stream, &cmd, nullptr, &sequence) == S_OK &&
+              sequence == 2,
+          "XDspSubmitCommandWithEnvelope -> sequence 2");
+    check(XDspSubmitCommandWithEnvelope(stream, &cmd, outside, &sequence) == E_INVALIDARG,
+          "the envelope buffer must be inside the registered memory too");
+
+    // --- the stream limit, and disconnect refusing while streams are active --
+    XDspClientHandle one = nullptr;
+    check(XDspConnectWithMaximumStreamLimit(base, kBytes, 0, 1, 2, &one) == S_OK && one,
+          "a client limited to one stream");
+    XDspStatus* s1 = nullptr;
+    XDspStreamHandle st1 = nullptr;
+    XDspActivationParameters q{};
+    q.type = XDSP_CONVOLUTION;
+    q.blockFrameCount = kBlock;
+    q.channelCount = 1;
+    static float ir[512];
+    q.impulseResponse = ir;
+    q.impulseResponseLengthInFloats = 512;
+    check(XDspActivate(one, &q, &s1, &st1) == S_OK, "its one stream activates");
+    XDspStatus* s2 = nullptr;
+    XDspStreamHandle st2 = nullptr;
+    check(XDspActivate(one, &q, &s2, &st2) == XDSP_E_NO_DEVICE_RESOURCES && !st2,
+          "the second activation is refused with XDSP_E_NO_DEVICE_RESOURCES");
+    check(XDspDisconnect(one) == XDSP_E_NOT_ALL_HANDLES_DEACTIVATED,
+          "disconnect refuses while a stream is still active");
+    check(XDspDeactivate(st1) == S_OK, "deactivate the stream");
+    check(XDspDisconnect(one) == S_OK, "disconnect then succeeds");
+
+    // --- stale handles are refused, not dereferenced -------------------------
+    check(XDspSubmitCommand(st1, &cmd, &sequence) == E_INVALIDARG,
+          "a deactivated stream handle is refused");
+    check(XDspActivate(one, &q, &s2, &st2) == E_INVALIDARG,
+          "a disconnected client handle is refused");
+    check(XDspDeactivate(nullptr) == E_INVALIDARG, "a null stream handle is refused");
+
+    check(XDspDeactivate(stream) == S_OK, "deactivate the first stream");
+    check(XDspDisconnect(client) == S_OK, "disconnect the first client");
+
+    VirtualFree(base, 0, MEM_RELEASE);
+    VirtualFree(outside, 0, MEM_RELEASE);
+    printf("== audio selftest: %d checks, %d failures ==\n", checks, fails);
+    return fails ? 1 : 0;
+}

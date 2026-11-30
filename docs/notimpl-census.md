@@ -23,7 +23,7 @@ updated in the same commit.
 | extension-wrapper: ID3D12GraphicsCommandListX | 44 | generated slot stubs (45 slots) |
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
 | extension-wrapper: ID3D12GraphicsCommandListX (console-only slots) | 21 | generated slot stubs (21 slots) |
-| components/audio-shim | 23 | 23 exported stub, 1 log-only |
+| components/audio-shim | 16 | 16 exported stub, 1 log-only |
 | components/extension-wrapper | 2 | 2 return, 4 log-only, 4 gate assertion |
 | components/game-input | 22 | 22 return, 2 log-only |
 | components/game-runtime | 4 | 4 return, 1 log-only |
@@ -31,7 +31,7 @@ updated in the same commit.
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 2 | 2 return, 3 log-only |
 | tests | 0 | 9 gate assertion |
-| **total** | **176** | 104 slots, 39 exports, 33 returns, 0 named refusals |
+| **total** | **169** | 104 slots, 32 exports, 33 returns, 0 named refusals |
 
 Not entry points: 13 log-only refusals (void methods), 14 gate assertions that *require* a refusal.
 signal), 18 gate assertions that **require** a refusal.
@@ -44,8 +44,10 @@ Reading the units:
   graphics-list positions the PC header has no method for at all (`DispatchRaysX`,
   `SyncTopOfPipeX`, `PrefetchMemoryX`, ...), emitted as generated refusal thunks
   from `docs/console-graphics-list.tsv`.
-- **39 exports** — 23 audio (`chad`/`xapu`/`AcpHal`) and 16 `xg_xs`. `xg_xs`
-  implements 11 of its 27 exports; audio implements none, by construction.
+- **32 exports** — 16 audio and 16 `xg_xs`. `xg_xs` implements 11 of its 27
+  exports. Audio: `chad` (XDSP) is implemented now (connect/activate/submit/
+  deactivate/disconnect, with the transform recorded as silence); `xapu` and
+  `AcpHal` still refuse every export.
 - **31 returns** — 22 `IGameInput*`, 4 game-runtime, 3 d3d12_xs free functions,
   1 `CreateCommandQueueX`, 1 `GetFrameStatisticsX`.
 - **3 named** — `xcrdapi`'s `CreateQueue`, `CreateQueue1`, `CreateStatusArray`
@@ -84,7 +86,9 @@ The 23 audio refusals used to be filed here. They belong in a fourth class:
 there is no PC hardware counterpart, but the calls are implementable in software –
 the GDK ships their headers and a sibling GPL-3.0 project implements the same
 object models (with silence where the hardware's transforms would be). That is
-`recorded`, not `refused`. See `docs/reference-coverage.md`.
+`recorded`, not `refused`. `chad` (XDSP) has since moved to class C that way; the
+16 remaining are `xapu` (`XApu*`) and `AcpHal` (`Apu*`, `AcpHal*`), whose object
+models are the same kind of work. See `docs/reference-coverage.md`.
 
 ### B. Knowledge, not capability — unblockable
 
@@ -111,6 +115,21 @@ is a milestone, and a partially populated one is exactly the half-implementation
 `AGENTS.md` §10 forbids.
 
 ### C. Implemented, and what it took
+
+- **chad (XDSP), the whole session surface** — `real` for everything a caller can
+  observe except the transform. `XDspConnect` (+
+  `XDspConnectWithMaximumStreamLimit`) validates and holds the registered memory
+  block; `XDspActivate` enforces the documented limits (process type, block size
+  per type, mono/stereo and FFT-is-mono, impulse response required for
+  convolution) and hands back a live status block; `XDspSubmitCommand` (+
+  `...WithEnvelope`) enforces the buffer rules the header states — inside the
+  memory registered at connect, 16-byte aligned — then advances the sequence
+  numbers and completion status; `XDspDeactivate` and `XDspDisconnect` enforce
+  the pending-results and "no active streams" rules. Handles are checked against
+  a registry, so a stale one is refused instead of dereferenced.
+  **Recorded divergence:** the DSP transform is not modelled, so the output block
+  is written as silence and the log says so once per stream. G19 (31 checks)
+  drives all of it, including every documented refusal path.
 
 - **`FillRawBuffer`, `FillMemoryWithPattern`** — `real`. A 64 KiB mapped UPLOAD
   buffer holds the value once; `CopyBufferRegion` writes it across the range with
@@ -200,3 +219,4 @@ it:
 | G12 `game_runtime_selftest` | the composite queue over shared ports (both directions, and after the original handle closes); unmapped XASYNC slots still refuse |
 | G13 `xcrdapi_selftest` | `CreateQueue`, `CreateQueue1`, `CreateStatusArray` refuse and null the out pointer |
 | G18 `gameinput_selftest` | the reading vtables by index: shape, state round-trip, history direction, callback delivery and stop, and a non-gamepad kind refusing |
+| G19 `audio_selftest` | chad/XDSP: every documented invalid parameter refused, buffer rules (inside the registered memory, 16-byte aligned) enforced, sequence/status advancing, silence written as the stated divergence, stale handles refused |

@@ -307,6 +307,23 @@ set_tests_properties(G18_gameinput PROPERTIES
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:gameinput_selftest>")
 
 # ---------------------------------------------------------------------------
+# G19: audio (chad / XDSP). The shim is compiled into this binary, so the test
+# drives the same code the DLL ships: connect/activate/submit/deactivate/
+# disconnect, each documented invalid parameter refused by name, the buffer rules
+# (inside the memory registered at connect, 16-byte aligned) enforced, the
+# sequence numbers and status block advancing, silence in the output block as the
+# stated divergence, and stale handles refused instead of dereferenced.
+# ---------------------------------------------------------------------------
+add_executable(audio_selftest "${_t}/audio_selftest.cpp")
+target_link_libraries(audio_selftest PRIVATE kernel32)
+scarab_configure_exe(audio_selftest)
+
+add_test(NAME G19_audio
+  COMMAND ${_launch} "$<TARGET_FILE:audio_selftest>")
+set_tests_properties(G19_audio PROPERTIES
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:audio_selftest>")
+
+# ---------------------------------------------------------------------------
 # G14: console-mount. The console drive letters onto host directories. A path
 # must be rewritten only when it names a mounted console letter, and handed on
 # untouched otherwise: a host path silently rewritten opens the wrong file, and

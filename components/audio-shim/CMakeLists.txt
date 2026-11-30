@@ -3,9 +3,10 @@
 # audio-shim: chad.dll, xapu.dll and AcpHal.dll, as the title loads them.
 #
 # Three modules, one source: the exports are what distinguish them, and each
-# .def carries only its own names. They exist so the title's audio imports bind
-# to a named module with a real HRESULT instead of an anonymous stub. See
-# src/audio_shim.cpp for why they refuse rather than pretend.
+# .def carries only its own names. chad (XDSP) is implemented -- session, streams,
+# commands, status and the header's buffer rules, with the transform recorded as
+# silence; xapu and AcpHal still refuse every export by name. See
+# src/audio_shim.cpp and docs/notimpl-census.md.
 
 add_library(chad SHARED src/audio_shim.cpp)
 target_link_libraries(chad PRIVATE kernel32)
