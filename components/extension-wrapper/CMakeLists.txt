@@ -69,6 +69,7 @@ target_include_directories(scarab_wrapper_impl PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
   "${_gen}"
+  "${CMAKE_SOURCE_DIR}/components/common/include"
   "${SCARAB_VENDOR}/d3d12/include"
 )
 scarab_strict_warnings(scarab_wrapper_impl)
@@ -78,6 +79,7 @@ target_include_directories(d3d12_xs_wrap PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
   "${_gen}"
+  "${CMAKE_SOURCE_DIR}/components/common/include"
   "${SCARAB_VENDOR}/d3d12/include"
 )
 target_link_libraries(d3d12_xs_wrap PRIVATE ole32 oleaut32 uuid user32 kernel32)

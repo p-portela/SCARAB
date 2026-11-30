@@ -20,6 +20,7 @@ add_library(d3d12_xs SHARED
 )
 
 target_include_directories(d3d12_xs PRIVATE src
+  "${CMAKE_SOURCE_DIR}/components/common/include"
   "${CMAKE_SOURCE_DIR}/components/shader-bridge/include")
 scarab_strict_warnings(d3d12_xs)
 

@@ -38,32 +38,20 @@
 // --------------------------------------------------------------------------
 // logging + QueryInterface audit
 // --------------------------------------------------------------------------
-static FILE* g_log = nullptr;
-static CRITICAL_SECTION g_cs;
-static LONG g_init = 0;
+// One logger, shared with the bridge: components/common/include/module_log.h.
+// It is named after *this* module. The copy that used to live here took the host
+// executable's path and appended ".wrap.log" to it unchecked, which wrote past a
+// MAX_PATH buffer whenever that path was long; the shared version refuses
+// instead of truncating.
+#include "module_log.h"
+
+static scarab::ModuleLog g_log;
 static volatile LONG g_qi_audit = 0;
 
-static void log_open() {
-    if (InterlockedCompareExchange(&g_init, 1, 0) != 0) return;
-    InitializeCriticalSection(&g_cs);
-    char path[MAX_PATH];
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    char* dot = strrchr(path, '.');
-    if (dot) *dot = 0;
-    strcat(path, ".wrap.log");
-    g_log = fopen(path, "w");
-}
-
 static void wlog(const char* fmt, ...) {
-    log_open();
-    if (!g_log) return;
-    char buf[1024];
     va_list ap; va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf) - 3, fmt, ap);
+    g_log.vlog(static_cast<const void*>(&g_log), L".wrap.log", fmt, ap);
     va_end(ap);
-    EnterCriticalSection(&g_cs);
-    fputs(buf, g_log); fputs("\r\n", g_log); fflush(g_log);
-    LeaveCriticalSection(&g_cs);
 }
 
 // One refusal for every console extension slot this layer does not implement.

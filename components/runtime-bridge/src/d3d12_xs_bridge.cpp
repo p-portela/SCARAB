@@ -46,43 +46,17 @@
 
 // The shader seam (see D3D12UploadCustomMicrocodeX below).
 #include "shader_bridge.h"
+// The one logger, shared with the wrapper layer so the path-buffer trap it wraps
+// (GetModuleFileNameW truncating without a terminator) has a single home.
+#include "module_log.h"
 
 // ---------------------------- logging --------------------------------------
-static CRITICAL_SECTION g_log_cs;
-static HANDLE g_log = INVALID_HANDLE_VALUE;
-static volatile LONG g_log_init = 0;
-
-static void log_open() {
-    if (InterlockedCompareExchange(&g_log_init, 1, 0) != 0) return;
-    InitializeCriticalSection(&g_log_cs);
-    wchar_t path[MAX_PATH];
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       (LPCWSTR)&log_open, &self);
-    DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
-    if (n > 4) {
-        wchar_t* dot = wcsrchr(path, L'.');
-        if (dot) *dot = 0;
-    }
-    lstrcatW(path, L".bridge.log");
-    g_log = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-}
+static scarab::ModuleLog g_log;
 
 static void blog(const char* fmt, ...) {
-    log_open();
-    if (g_log == INVALID_HANDLE_VALUE) return;
-    char buf[1024];
     va_list ap; va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf) - 3, fmt, ap);
+    g_log.vlog(static_cast<const void*>(&g_log), L".bridge.log", fmt, ap);
     va_end(ap);
-    if (n < 0) n = (int)strlen(buf);
-    buf[n] = '\r'; buf[n + 1] = '\n'; buf[n + 2] = 0;
-    EnterCriticalSection(&g_log_cs);
-    DWORD w = 0;
-    WriteFile(g_log, buf, (DWORD)n + 2, &w, nullptr);
-    LeaveCriticalSection(&g_log_cs);
 }
 
 // ---------------------------- backend resolution ---------------------------
@@ -191,7 +165,7 @@ typedef HRESULT(WINAPI* PFN_D3D12CreateVersionedRootSignatureDeserializer)(const
 typedef HRESULT(WINAPI* PFN_D3D12EnableExperimentalFeatures)(UINT, const GUID*, const void*, UINT*);
 typedef HRESULT(WINAPI* PFN_D3D12GetInterface)(const GUID*, const GUID*, void**);
 
-static struct Fwd {
+struct Fwd {
     HMODULE dll;
     PFN_D3D12CreateDevice CreateDevice;
     PFN_D3D12GetDebugInterface GetDebugInterface;
@@ -205,8 +179,6 @@ static struct Fwd {
     bool ok() const { return CreateDevice && SerializeRootSignature; }
 
     void load() {
-        if (dll) return;
-
         // 1. an explicit runtime wins, which is how vkd3d-proton is selected
         //    under plain Wine (Proton resolves it without help)
         wchar_t explicit_path[MAX_PATH] = L"";
@@ -222,7 +194,6 @@ static struct Fwd {
         if (!h) h = LoadLibraryW(L"d3d12.dll");
         if (!h) h = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!h) { blog("FWD: cannot load a D3D12 runtime (err=%lu)", GetLastError()); return; }
-        dll = h;
         log_backend(h);
         CreateDevice = (PFN_D3D12CreateDevice)GetProcAddress(h, "D3D12CreateDevice");
         GetDebugInterface = (PFN_D3D12GetDebugInterface)GetProcAddress(h, "D3D12GetDebugInterface");
@@ -232,11 +203,22 @@ static struct Fwd {
         CreateVersionedRootSignatureDeserializer = (PFN_D3D12CreateVersionedRootSignatureDeserializer)GetProcAddress(h, "D3D12CreateVersionedRootSignatureDeserializer");
         EnableExperimentalFeatures = (PFN_D3D12EnableExperimentalFeatures)GetProcAddress(h, "D3D12EnableExperimentalFeatures");
         GetInterface = (PFN_D3D12GetInterface)GetProcAddress(h, "D3D12GetInterface");
+        // Publish the module handle LAST: `dll` is the "resolved" flag, so a
+        // reader that sees it non-null must see a fully-populated table. Writing
+        // it first left a window in which a second thread skipped the load and
+        // then read a null entry point.
+        dll = h;
         blog("FWD: PC d3d12.dll loaded, %s", ok() ? "all entry points resolved" : "SOME ENTRY POINTS MISSING");
     }
-} g_fwd;
+};
 
-static Fwd& fwd() { if (!g_fwd.dll) g_fwd.load(); return g_fwd; }
+// Once, on first use, under the lock the C++ runtime provides for function-local
+// statics -- so two threads racing the first device creation cannot observe a
+// half-built table. (The publish-order fix above is defence in depth.)
+static Fwd& fwd() {
+    static Fwd instance = [] { Fwd f{}; f.load(); return f; }();
+    return instance;
+}
 
 // ---------------------- optional console extension wrapper ------------------
 // The wrapper layer (wrap/) owns the console extension surface: the X-suffixed
@@ -462,7 +444,6 @@ extern "C" void WINAPI D3DFlushEntireCpuCache() {
 //  ORDINALS 14..17  --  console process/debug/driver state
 // ===========================================================================
 static volatile LONG g_debug_flags = 0;
-static volatile LONG g_mem_profiling = 0;
 
 // Both of the next two had the wrong ABI. The console header declares the getter
 // as returning D3D12XBOX_PROCESS_DEBUG_FLAGS *by value* with no arguments, and
@@ -487,7 +468,6 @@ extern "C" HRESULT WINAPI D3D12ConsEnableMemoryProfiling(UINT64* pIndex, UINT64 
          (unsigned long long)Count);
     (void)pIndex;
     (void)pBuffer;
-    InterlockedExchange(&g_mem_profiling, 1);
     return S_OK;
 }
 
@@ -522,14 +502,9 @@ extern "C" HRESULT WINAPI D3D12ConsCreateDevice(void* pAdapterFactory,
 // ===========================================================================
 // Console-only. On console the title tells the runtime how much physical/virtual
 // address space it wants split between the GPU and system; on PC the OS driver
-// owns that policy outright. Recorded for inspection, return S_OK so callers
-// proceed.
-static volatile LONG g_vmem_configured = 0;
-
+// owns that policy outright. Recorded in the log, return S_OK so callers proceed.
 extern "C" HRESULT WINAPI D3D12ConfigureVirtualMemoryX() {
-    const UINT32* args = nullptr; (void)args;
     blog("D3D12ConfigureVirtualMemoryX -> recorded (PC driver owns VM policy)");
-    InterlockedExchange(&g_vmem_configured, 1);
     return S_OK;
 }
 
@@ -629,7 +604,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         fwd();
     } else if (reason == DLL_PROCESS_DETACH) {
         blog("=== d3d12_xs.dll bridge detached ===");
-        if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
+        g_log.close();
     }
     return TRUE;
 }
