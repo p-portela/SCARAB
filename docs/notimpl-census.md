@@ -24,16 +24,16 @@ updated in the same commit.
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
 | components/audio-shim | 23 | 23 exported stub, 1 log-only |
 | components/extension-wrapper | 2 | 2 return, 3 log-only, 3 gate assertion |
-| components/game-input | 23 | 23 return |
+| components/game-input | 22 | 22 return, 2 log-only |
 | components/game-runtime | 5 | 5 return, 2 log-only |
 | components/memory-adapter | 16 | 16 exported stub, 1 log-only |
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 3 | 3 named refusal, 1 log-only |
-| tests | 0 | 13 gate assertion |
-| **total** | **158** | 83 slots, 39 exports, 33 returns, 3 named refusals |
+| tests | 0 | 15 gate assertion |
+| **total** | **157** | 83 slots, 39 exports, 32 returns, 3 named refusals |
 
-Not entry points: 9 log-only refusals (void methods — the log *is* the only
-signal), 16 gate assertions that **require** a refusal.
+Not entry points: 11 log-only refusals (void methods — the log *is* the only
+signal), 18 gate assertions that **require** a refusal.
 
 Reading the units:
 
@@ -44,7 +44,7 @@ Reading the units:
   are not yet the positions a title calls.**
 - **39 exports** — 23 audio (`chad`/`xapu`/`AcpHal`) and 16 `xg_xs`. `xg_xs`
   implements 11 of its 27 exports; audio implements none, by construction.
-- **33 returns** — 23 `IGameInput*`, 5 game-runtime, 3 d3d12_xs free functions,
+- **32 returns** — 22 `IGameInput*`, 5 game-runtime, 3 d3d12_xs free functions,
   1 `CreateCommandQueueX`, 1 `GetFrameStatisticsX`.
 - **3 named** — `xcrdapi`'s `CreateQueue`, `CreateQueue1`, `CreateStatusArray`
   through the shared `refused()` helper.
@@ -125,12 +125,28 @@ is a milestone, and a partially populated one is exactly the half-implementation
   returns a queue that swaps each wrapper list for the PC list behind it, asking
   through a private `IScarabPcObject` interface rather than guessing from
   pointers.
-- **`XGInitializeLibrary`, `XGTerminateLibrary`, `XGEnableExclusiveLocking`,
-  `XGEnterExclusiveLock`, `XGLeaveExclusiveLock`, `XGSetHardwareVersion`** —
+- **XGInitializeLibrary, XGTerminateLibrary, XGEnableExclusiveLocking,
+  XGEnterExclusiveLock, XGLeaveExclusiveLock, XGSetHardwareVersion** —
   `real`, from the declarations in the XG header. S_OK/S_FALSE on repeat calls,
   locking off by default with Enter returning FALSE, and a real critical section
   once enabled. Gated in G9, including the `E_NOTIMPL` that `XGValidateDescriptor`
   still returns.
+- **Game input readings** — `real`, from the `IGameInputReading` vtable in
+  `GameInput.h`, backed by XInput: `GetCurrentReading`, `GetNextReading`,
+  `GetPreviousReading` and `GetTemporalReading` read a 64-sample history, so
+  "next" and "previous" mean what the API says; `RegisterReadingCallback` runs a
+  poll thread that delivers on a state change (and stops on `StopCallback`).
+  `GetGamepadState`, `GetControllerAxisState` (6 axes) and
+  `GetControllerButtonState` (14 buttons) report the host pad; with none
+  connected the reading is the documented virtual-family stand-in rather than a
+  refusal, because a title with no reading cannot run. Device status, battery and
+  `SetRumbleState` are XInput facts. G17 drives all of it through the published
+  vtable positions with a test seam the shipped DLL does not have.
+
+  Still refused in that module, with the reason: raw device reports and IOCTL
+  (no raw HID surface), haptic motors beyond rumble, force-feedback *effects*,
+  dispatchers and aggregate devices, and system-button/keyboard-layout
+  callbacks.
 
 ### D. Still the same shape, not yet done
 
