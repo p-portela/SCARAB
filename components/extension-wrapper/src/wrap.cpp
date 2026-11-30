@@ -161,6 +161,20 @@ struct IScarabPcObject : public IUnknown {
 
 static void** g_gfxlist_own_vtable = nullptr;
 
+
+// A permutation can name a class slot that holds no function -- the class's own
+// table is shorter than the console's. Installing such an entry and calling it
+// jumps into the middle of this DLL, which is exactly what a GDKX sample did.
+// Any entry that is not executable memory becomes a named refusal instead.
+static bool is_code(const void* p) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!p || VirtualQuery(p, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    const DWORD ex = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                     PAGE_EXECUTE_WRITECOPY;
+    return (mbi.Protect & ex) != 0;
+}
+
 static void** console_gfxlist_vtable(void** own) {
     static void** table = nullptr;
     if (table) return table;
@@ -168,7 +182,8 @@ static void** console_gfxlist_vtable(void** own) {
     if (!t) return own;   // out of memory: keep the PC order rather than crash
     for (unsigned i = 0; i < kGfxListConsoleSlots; i++) {
         const unsigned short to = kGfxListConsoleToOwn[i];
-        t[i] = (to == kGfxListHole) ? const_cast<void*>(kGfxListHoles[i]) : own[to];
+        void* f = (to == kGfxListHole) ? const_cast<void*>(kGfxListHoles[i]) : own[to];
+        t[i] = is_code(f) ? f : const_cast<void*>(kGfxListHoles[i]);
     }
     g_gfxlist_own_vtable = own;
     table = t;
@@ -621,7 +636,8 @@ static void** console_device_vtable(void** own) {
     for (unsigned i = 0; i < 3; i++) t[i] = own[i];
     for (unsigned i = 0; i < kDeviceConsoleSlots; i++) {
         const unsigned short to = kDeviceConsoleToOwn[i];
-        t[i + 3] = (to == kDeviceHole) ? const_cast<void*>(kDeviceHoles[i]) : own[to];
+        void* f = (to == kDeviceHole) ? const_cast<void*>(kDeviceHoles[i]) : own[to];
+        t[i + 3] = is_code(f) ? f : const_cast<void*>(kDeviceHoles[i]);
     }
     // Entries past the console table are the class's own (destructor thunks):
     // `delete this` reaches them at their own indices, so they stay put.
