@@ -99,26 +99,37 @@ the forward path, and it is the only one that works today — see the console
 object-layout finding above. The follow-up work this exposed is *not* the
 triangle; it is making the layer hand out a console-shaped device (F1b).
 
-### F1b — a console-shaped device object (1–2 weeks)
+### F1b — the console object contract (device: **done 2026-11-30**; lists: open)
 
-Everything built against the console header calls device methods through
-`m_pFunction`, and reads `m_OutOfLineFlags` out of the object. Our wrapper must
-therefore return an object whose layout *is* `ID3D12Device`'s console layout: the
-published vtable where console code expects it, the console members at their
-console offsets, and a populated `D3D12Device_Function_Table` whose entries
-forward to the PC device.
+Measured from the title's own call sites, so this is evidence, not design:
 
-1. Recover the console member offsets and the function-table order from the
-   header (it is a struct in `d3d12_xs.h`, so the order is data, not a guess) and
-   commit them as a generated table, the way `console_slots.json` already works.
-2. Make `scarab_wrap_device` build that object: vtable + members + table, with
-   the same real/recorded/refused grading per entry.
-3. Gate: the triangle above, *compiled against the console header*, draws the
-   same 64,800 pixels. Same binary shape as a title.
+- A console object has **no COM vtable**: qword 0 is the function table, and a
+  console-compiled caller does `mov rax,[obj]; call [rax+N]`.
+- The byte at **+0x18** is `ID3D12Device::m_OutOfLineFlags`. Zero makes the
+  caller inline the console's own implementation; non-zero makes it call through
+  the table.
+- Our `DeviceWrapper` had `m_frameIntervalFlags` at +0x18, zeroed at
+  construction — so every console caller took the inline path and read console
+  fields we do not have. That was the whole failure.
 
-Until this lands, nothing compiled with `d3d12_xs.h` can drive the layer — which
-includes every GDKX sample and every retail title. It is the single item that
-turns "the forward path works" into "console code works".
+The fix is the layout: `m_consoleOutOfLineFlags` at +0x18, set to 1, with a
+`static_assert` on the offset. Verified with a program **compiled against the
+console header**: `D3D12XboxCreateDevice`, `CreateCommandQueue`,
+`CreateRootSignature`, `CreateCommittedResource`, `CreateDescriptorHeap` and the
+console-slot `SetFrameIntervalX` all `S_OK`, the flag reads 1, and the wrapper
+logs the pacing call as `recorded`.
+
+Still open, and it is the large one: **command lists are not table objects**. In
+the console header every list method writes IT1 packets into the object's own
+putter (`m_Putter`, `m_cpuState`); the function table is only the fallback when
+the buffer is full. So a title's draw calls never reach a wrapper method — they
+build a command stream in memory we hand it. Closing that means giving out a
+console-shaped list (putter + cpu state + table) and decoding the packet stream
+into PC calls at submit. That is the work item behind "a title's own frame", and
+it belongs with the existing console-DMA component, not the wrapper.
+
+Until that lands, nothing a title draws can be replayed — every device-level
+call it makes already works.
 
 ### F2 — the same frame through the console path (3–5 days)
 
