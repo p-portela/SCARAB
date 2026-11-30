@@ -141,6 +141,31 @@ Also worth recording: the vendor itself emits `SOPP_invalid_32`-style lines (1-4
 shader in the sample), i.e. some words are not valid instructions for it either.
 That residue is separate from the boundary question and is not ours to fix.
 
+### The four rules found since, and what is left
+
+Four boundary rules were added from the sibling gfx10 → DXIL decoder (VIctory,
+`gfx10/mod.rs::instruction`), which is independent of the vendor's text but
+decodes the same silicon:
+
+| rule | why it matters |
+|---|---|
+| `SOPK 0x15` (`s_setreg_imm32_b32`) is **2** dwords | it was the largest single bucket (12,171 streams stopped there); one missing dword shifts the rest of the stream |
+| SRC0 ∈ {`0xF9` SDWA, `0xFA` DPP16, `0xE9` DPP8, `0xEA` DPP8-fetch-inactive} also appends a dword | we only consumed the `0xFF` literal |
+| `SOPC`/`SOP2` test **both** source fields for the sentinel | their second source can hold it |
+| `V_MADMK/V_MADAK/V_FMAMK/V_FMAAK` are 2 dwords regardless of SRC0 | the constant is the instruction |
+
+After those, a boundary diff on `CPS_TiledWeathering_WEATHERING_TILETYPE_ID_DEFAULT_2`
+reads `ours=92 vendor=91 ours_only=8 vendor_only=7`, i.e. **~91% of boundaries
+agree** on that stream, and the eight extra are still *unexplained* splits
+(`prev=SOPP/VOP2/VOP1`, `this=SMEM/SOPP/MIMG/EXP`). Fitting those to zero is the
+gate for trusting any coverage number: `tools/xbsc_boundaries.py` reports
+`ours_only`/`vendor_only` per stream, so the fit is mechanical rather than a guess.
+
+Count-level agreement over a 400-stream sample (`tools/xbsc_corpus_compare.py`)
+is a much blunter metric — one wrong dword changes the whole count — and reads
+4.0% until the boundary fit is complete. Do not quote it as a regression; quote
+the per-stream `ours_only`/`vendor_only`.)
+
 ## 5. Update — one cause fixed, the model still unfitted
 
 The measurement was re-run on a fair corpus sample (every 125th of the 25,321

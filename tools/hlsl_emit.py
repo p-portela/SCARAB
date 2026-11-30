@@ -154,6 +154,17 @@ def emit_body(words):
         w = words[i]
         if fam == "SOPP":
             if w in (S_ENDPGM, PAD):
+                # The walk has to END the stream: s_endpgm, then padding only.
+                # A drifted walk also lands on s_endpgm eventually, so this is
+                # not proof of alignment -- but a stream that stops on padding,
+                # or has real instructions after its end, is definitely mis-walked
+                # and must not be emitted from.
+                if w != S_ENDPGM:
+                    raise EmitterError("the walk stopped on s_code_end padding "
+                                       "without reaching s_endpgm")
+                if any(rest != PAD for rest in words[i + 1:]):
+                    raise EmitterError("s_endpgm is followed by non-padding words: "
+                                       "the walk does not cover the stream")
                 break
             if rc.sopp_opcode(w) not in SOPP_NO_EFFECT:
                 raise EmitterError("SOPP opcode 0x%x is not a no-effect op (%s)"

@@ -196,6 +196,9 @@ void emit_struct(std::vector<std::string>& lines, const char* kind, const std::v
     lines.push_back("};");
 }
 
+std::string name_of(const char* fam, uint32_t w);
+uint32_t sopk_opcode(uint32_t w);
+
 // ------------------------------ the walker ---------------------------------
 const char* family_of(uint32_t w) {
     if ((w & 0x80000000u) == 0) {
@@ -247,13 +250,47 @@ bool vop3_has_literal(const uint32_t* w, size_t n, size_t i) {
     return false;
 }
 
+// A 1-dword instruction carries a second dword when SRC0 mixes in one of these
+// sub-encodings: the literal sentinel 0xFF, SDWA 0xF9, DPP16 0xFA, DPP8 0xE9,
+// DPP8-with-fetch-inactive 0xEA. Mirrors EXTRA_WORD_SRC0 in rdna2_classify.py,
+// which takes the list from the sibling gfx10 -> DXIL decoder (VIctory).
+bool carries_extra_word(uint32_t src0) {
+    return src0 == 0xFFu || src0 == 0xF9u || src0 == 0xFAu || src0 == 0xE9u ||
+           src0 == 0xEAu;
+}
+
+// VOP2 opcodes whose constant is always the second dword, whatever SRC0 says.
+bool vop2_fixed_extra(const char* name) {
+    static const char* kNames[] = {
+        "V_MADMK_F32", "V_MADAK_F32", "V_FMAMK_F32", "V_FMAAK_F32",
+        "V_MADMK_F16", "V_MADAK_F16", "V_FMAMK_F16", "V_FMAAK_F16",
+    };
+    for (const char* n : kNames)
+        if (!std::strcmp(name, n)) return true;
+    return false;
+}
+
 size_t instr_length(const uint32_t* w, size_t n, size_t i, const char*& fam) {
     fam = family_of(w[i]);
     if (!std::strcmp(fam, "MIMG")) return 2 + ((w[i] >> 1) & 0x3u);
     if (!std::strcmp(fam, "VOP3") || !std::strcmp(fam, "VOP3P"))
         return vop3_has_literal(w, n, i) ? 3 : 2;
+    // SOPK is one dword, except s_setreg_imm32_b32 (0x15) which carries a 32-bit
+    // immediate. Missing this shifted every following instruction by a dword; it
+    // was the largest single boundary bug in the corpus.
+    if (!std::strcmp(fam, "SOPK")) {
+        if (sopk_opcode(w[i]) == 0x15u && i + 1 < n) return 2;
+        return 1;
+    }
     if (two_word(fam)) return 2;
-    if (literal_family(fam) && (w[i] & 0xFFu) == 0xFFu && i + 1 < n) return 2;
+    if (literal_family(fam) && i + 1 < n) {
+        if (!std::strcmp(fam, "VOP2") && vop2_fixed_extra(name_of(fam, w[i]).c_str()))
+            return 2;
+        if (!std::strcmp(fam, "SOPC") || !std::strcmp(fam, "SOP2"))
+            if (carries_extra_word(w[i] & 0xFFu) || ((w[i] >> 8) & 0xFFu) == 0xFFu)
+                return 2;
+        if (carries_extra_word(w[i] & 0x1FFu)) return 2;
+    }
     return 1;
 }
 
@@ -381,7 +418,19 @@ Body emit_body(const std::vector<uint32_t>& in) {
         const uint32_t w = words[i];
 
         if (!std::strcmp(fam, "SOPP")) {
-            if (w == kEndpgm || w == kPad) break;
+            if (w == kEndpgm || w == kPad) {
+                // The walk must END the stream: s_endpgm, then padding only. A
+                // drifted walk also reaches a stop eventually, so this is not
+                // proof of alignment -- but stopping on padding, or leaving real
+                // instructions after the end, is definitely a mis-walk.
+                if (w != kEndpgm)
+                    refuse("the walk stopped on s_code_end padding without reaching s_endpgm");
+                for (size_t rest = i + 1; rest < words.size(); ++rest)
+                    if (words[rest] != kPad)
+                        refuse("s_endpgm is followed by non-padding words: "
+                               "the walk does not cover the stream");
+                break;
+            }
             if (!no_effect_sopp(sopp_opcode(w)))
                 refuse("SOPP opcode 0x%x is not a no-effect op (%s)",
                        sopp_opcode(w), name_of(fam, w).c_str());

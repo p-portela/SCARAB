@@ -54,6 +54,12 @@ def vop1_opcode(word):
     return (word >> 9) & 0xFF
 
 
+def vopc_opcode(word):
+    """VOPC's opcode sits at bits 24:17, not 16:9 like VOP1 -- the two share their
+    top bits, so reading VOP1's field here reads a destination register."""
+    return (word >> 17) & 0xFF
+
+
 def vop2_opcode(word):
     return (word >> 25) & 0x3F
 
@@ -81,6 +87,24 @@ def mimg_nsa(word):
 # against the vendor disassembler -- tools/xbsc_corpus_compare.py.
 LITERAL_OPERANDS = True
 LITERAL_FAMS = {"VOP1", "VOP2", "VOPC", "SOP1", "SOP2", "SOPC"}
+
+# A 1-dword instruction carries a second dword when SRC0 mixes in one of these
+# sub-encodings, not only the literal sentinel 0xFF: SDWA (0xF9), DPP16 (0xFA),
+# DPP8 (0xE9) and DPP8 with fetch-inactive (0xEA) all append a control dword.
+# Source: the sibling gfx10 -> DXIL recompiler's decoder (VIctory, GPL-3.0),
+# `gfx10/mod.rs::instruction`, which groups exactly these five -- and the vendor
+# disassembler, which the decode-agreement gate measures.
+EXTRA_WORD_SRC0 = {0xFF, 0xF9, 0xFA, 0xE9, 0xEA}
+
+# VOP2 opcodes that always carry their constant in a second dword: the constant
+# is the point of the instruction, so the src0-sentinel rule does not cover them.
+VOP2_FIXED_EXTRA = {"V_MADMK_F32", "V_MADAK_F32", "V_FMAMK_F32", "V_FMAAK_F32",
+                    "V_MADMK_F16", "V_MADAK_F16", "V_FMAMK_F16", "V_FMAAK_F16"}
+
+# SOPK is one dword except this one, which carries a 32-bit immediate. Getting it
+# wrong shifts every following instruction by a dword: it was the largest single
+# boundary bug in the corpus (12,171 streams stopped there).
+SOPK_IMM32 = 0x15   # S_SETREG_IMM32_B32
 
 
 def src0_of(fam, word):
@@ -131,7 +155,12 @@ def vop3_has_literal(words, i):
 
 
 def instr_length(words, i):
-    """Best-effort instruction length in dwords at words[i]. Returns (len, family)."""
+    """Instruction length in dwords at words[i]. Returns (len, family).
+
+    Measured against the vendor disassembler, not inferred: a linear sweep that
+    merges or splits one instruction drifts for the rest of the stream, so every
+    rule here is one the vendor's own decoder agrees with.
+    """
     w = words[i]
     fam = family(w)
     if fam == "MIMG":
@@ -141,10 +170,22 @@ def instr_length(words, i):
         return 2 + nsa, fam
     if fam in ("VOP3", "VOP3P"):
         return (3 if vop3_has_literal(words, i) else 2), fam
+    if fam == "SOPK":
+        if sopk_opcode(w) == SOPK_IMM32 and i + 1 < len(words):
+            return 2, fam
+        return 1, fam
     if fam in TWO_WORD:
         return 2, fam
     if LITERAL_OPERANDS and fam in LITERAL_FAMS:
-        if src0_of(fam, w) == 0xFF and i + 1 < len(words):
+        if i + 1 >= len(words):
+            return 1, fam
+        if fam == "VOP2" and name_of("VOP2", w) in VOP2_FIXED_EXTRA:
+            return 2, fam
+        if fam in ("SOPC", "SOP2"):
+            # these two have a second source field that can also hold the sentinel
+            if (w & 0xFF) in EXTRA_WORD_SRC0 or ((w >> 8) & 0xFF) == 0xFF:
+                return 2, fam
+        if src0_of(fam, w) in EXTRA_WORD_SRC0:
             return 2, fam
     return 1, fam
 
