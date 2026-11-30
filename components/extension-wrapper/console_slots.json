@@ -194,7 +194,8 @@
         {
           "slot": 36,
           "name": "WaitFrameEventX",
-          "ret": "HRESULT"
+          "ret": "HRESULT",
+          "signature": "UINT Type, UINT TimeOutInMs, void* pAncillaryWaitList, UINT Flags, UINT64* pToken"
         },
         {
           "slot": 37,

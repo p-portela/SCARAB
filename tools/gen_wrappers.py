@@ -39,6 +39,14 @@ SKIP = {
 # without taking it away from every other interface.
 SKIP_BY_TARGET = {
     "ID3D12CommandQueue": {"ExecuteCommandLists"},
+    # hand-written: the console marks its scanout resources with
+    # D3D12_HEAP_FLAG_ALLOW_DISPLAY, which the host rejects on a default heap.
+    # hand-written: the console marks its scanout resources with
+    # D3D12_HEAP_FLAG_ALLOW_DISPLAY, which the host rejects on a default heap.
+    "ID3D12Device4": {"CreateCommittedResource", "CreateDescriptorHeap"},
+    # hand-written: the sample's frame dies in Close() with E_INVALIDARG and we need
+    # the list's own call log (the generated stubs are silent) to see it arrive.
+    "ID3D12GraphicsCommandList6": {"Close", "ResourceBarrier"},
 }
 
 
@@ -188,9 +196,20 @@ def split_params(params):
     return parts
 
 
+# One log prefix per wrapper class, so a line in the log names the object kind
+# it came from. Kept here rather than at the call sites: the table and the log
+# have to agree about which class a target is.
+LOG_PREFIX = {
+    "ID3D12Device4": "dev",
+    "ID3D12GraphicsCommandList6": "gfxlist",
+    "ID3D12CommandQueue": "queue",
+}
+
+
 def emit(ifaces, target, wrapper_member="m_pc", indent="    "):
     lines = []
     total = 0
+    prefix = LOG_PREFIX.get(target, "wrap")
     skip = SKIP | SKIP_BY_TARGET.get(target, set())
     for ifname, methods in chain(ifaces, target):
         lines.append("%s// ---- from %s ----" % (indent, ifname))
@@ -213,8 +232,19 @@ def emit(ifaces, target, wrapper_member="m_pc", indent="    "):
             call = "%s->%s(%s)" % (wrapper_member, name, ", ".join(args))
             rets = " ".join(ret.split())
             if rets == "void":
-                lines.append("%svoid STDMETHODCALLTYPE %s(%s) override { %s; }"
-                             % (indent, name, sig, call))
+                lines.append('%svoid STDMETHODCALLTYPE %s(%s) override '
+                             '{ wlog("%s %%s", __func__); %s; }'
+                             % (indent, name, sig, prefix, call))
+            elif rets == "HRESULT":
+                # Failure is what matters: a forwarding stub that returns E_x and
+                # says nothing makes the caller's ThrowIfFailed the only trace, and
+                # it names no method. Succeeding calls stay silent -- the byte log
+                # is already long enough.
+                lines.append('%sHRESULT STDMETHODCALLTYPE %s(%s) override '
+                             '{ HRESULT _scar_hr = %s; '
+                             'if (FAILED(_scar_hr)) wlog("%s %%s -> 0x%%08lx", __func__, '
+                             '(unsigned long)_scar_hr); return _scar_hr; }'
+                             % (indent, name, sig, call, prefix))
             else:
                 lines.append("%s%s STDMETHODCALLTYPE %s(%s) override { return %s; }"
                              % (indent, rets, name, sig, call))

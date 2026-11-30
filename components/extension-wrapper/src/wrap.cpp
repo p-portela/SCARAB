@@ -28,9 +28,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_2.h>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <cstdlib>
 #include <new>
 
 #include "console_extensions.h"
@@ -46,7 +48,7 @@
 #include "module_log.h"
 
 static scarab::ModuleLog g_log;
-static volatile LONG g_qi_audit = 0;
+static volatile LONG g_qi_audit = 1;   // on: a denied QI is the usual first wall
 
 static void wlog(const char* fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -114,13 +116,18 @@ static const IID* const kDevicePcIids[] = {
     &IID_ID3D12Device5, &IID_ID3D12Device6, &IID_ID3D12Device7, &IID_ID3D12Device8,
     &IID_ID3D12Device8Console,
 };
+// The console header gives ID3D12GraphicsCommandList6 the GUID the PC SDK used
+// before it was renumbered (4024-474c vs e548-4cfa), the same split as Device8.
+static const IID IID_ID3D12GraphicsCommandList6Console =
+    {0xc3827890, 0x4024, 0x474c, {0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74}};
+
 static const IID* const kListPcIids[] = {
     &IID_IUnknown, &IID_ID3D12Object, &IID_ID3D12DeviceChild, &IID_ID3D12Pageable,
     &IID_ID3D12CommandList,
     &IID_ID3D12GraphicsCommandList, &IID_ID3D12GraphicsCommandList1,
     &IID_ID3D12GraphicsCommandList2, &IID_ID3D12GraphicsCommandList3,
     &IID_ID3D12GraphicsCommandList4, &IID_ID3D12GraphicsCommandList5,
-    &IID_ID3D12GraphicsCommandList6,
+    &IID_ID3D12GraphicsCommandList6, &IID_ID3D12GraphicsCommandList6Console,
 };
 
 // --------------------------------------------------------------------------
@@ -131,6 +138,220 @@ static const IID* const kListPcIids[] = {
 // DMA extensions); m_isDma decides whether QI answers for the DMA IID. The
 // console DMA IID is the one console interface IID that is *proven* - it is
 // exported by the console runtime at ordinal 100 - so this needs no guessing.
+
+// --------------------------------------------------------------------------
+// DXGI surface the console expects and the PC device does not answer.
+//
+// A GDKX sample uses DXGI for one thing: IDXGIDevice1 -> GetAdapter ->
+// EnumOutputs(0) -> IDXGIOutput, then hands that output to SetFrameIntervalX.
+// Scarlett has exactly one display, so the PC translation is one adapter and
+// one output; nothing is scanned out through them (PresentX does that).
+// Everything not needed for that chain is refused by name.
+// --------------------------------------------------------------------------
+struct StubAdapter;
+
+struct StubOutput : public IDXGIOutput {
+    LONG m_ref = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        static const IID* const kIids[] = {&IID_IUnknown, &IID_IDXGIObject, &IID_IDXGIOutput};
+        for (auto* iid : kIids)
+            if (eq(riid, *iid)) { *ppv = static_cast<IDXGIOutput*>(this); AddRef(); return S_OK; }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID, void**) override { return E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_OUTPUT_DESC* d) override {
+        if (!d) return E_POINTER;
+        memset(d, 0, sizeof(*d));
+        memcpy(d->DeviceName, "\\\\.\\DISPLAY1", sizeof("\\\\.\\DISPLAY1"));
+        d->AttachedToDesktop = TRUE;
+        d->DesktopCoordinates = {0, 0, 1920, 1080};
+        d->Rotation = DXGI_MODE_ROTATION_IDENTITY;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDisplayModeList(DXGI_FORMAT, UINT, UINT* n, DXGI_MODE_DESC* d) override {
+        // One mode, 1920x1080@60: the console reports the panel it is on, and
+        // the host window is created at that size by the sample.
+        if (n && !d) { *n = 1; return S_OK; }
+        if (n && d && *n >= 1) {
+            memset(d, 0, sizeof(*d));
+            d->Width = 1920; d->Height = 1080;
+            d->RefreshRate = {60, 1};
+            d->Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            d->Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+            *n = 1;
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
+    HRESULT STDMETHODCALLTYPE FindClosestMatchingMode(const DXGI_MODE_DESC*, DXGI_MODE_DESC* m, IUnknown*) override {
+        if (!m) return E_POINTER;
+        memset(m, 0, sizeof(*m));
+        m->Width = 1920; m->Height = 1080;
+        m->RefreshRate = {60, 1};
+        m->Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE WaitForVBlank() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown*, BOOL) override { return E_NOTIMPL; }
+    void ReleaseOwnership() override {}
+    HRESULT STDMETHODCALLTYPE GetGammaControlCapabilities(DXGI_GAMMA_CONTROL_CAPABILITIES*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetGammaControl(const DXGI_GAMMA_CONTROL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetGammaControl(DXGI_GAMMA_CONTROL*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetDisplaySurface(IDXGISurface*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDisplaySurfaceData(IDXGISurface*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS*) override { return E_NOTIMPL; }
+
+    // --- console-appended, after every PC method ---------------------------
+    // d3d12_xs.h's DXGIOutput_Function_Table ends with GetRefreshRate,
+    // GetAspectRatio and GetDisplayModeListX, so a console caller reaches them
+    // in exactly these three slots past the PC interface. Declaring them here,
+    // after the overrides above, puts them where that caller looks. The mode
+    // struct is mirrored because the GDK headers clash with the mingw ones in
+    // this translation unit; the layout is copied field for field.
+    struct XboxModeDesc {
+        UINT Width, Height;
+        DXGI_RATIONAL RefreshRate;
+        DXGI_FORMAT Format;
+        DXGI_MODE_SCANLINE_ORDER ScanlineOrdering;
+        DXGI_MODE_SCALING Scaling;
+        UINT Flags;   // DXGIXBOX_MODE_FLAGS: 0x1 = variable refresh rate
+    };
+
+    virtual HRESULT STDMETHODCALLTYPE GetRefreshRate(DXGI_RATIONAL* r) {
+        if (!r) return E_POINTER;
+        r->Numerator = 120; r->Denominator = 1;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetAspectRatio(DXGI_RATIONAL* r) {
+        if (!r) return E_POINTER;
+        r->Numerator = 16; r->Denominator = 9;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE GetDisplayModeListX(DXGI_FORMAT fmt, UINT, UINT* count,
+                                                          XboxModeDesc* modes) {
+        if (!count) return E_POINTER;
+        // One panel, two rates: the console reports the modes it can scan out,
+        // and the sample derives its supported frame intervals from them.
+        const unsigned kModes = 2;
+        if (!modes) { *count = kModes; return S_OK; }
+        if (*count < kModes) return E_INVALIDARG;
+        const UINT rates[kModes] = {120, 60};
+        for (unsigned i = 0; i < kModes; i++) {
+            XboxModeDesc& m = modes[i];
+            memset(&m, 0, sizeof(m));
+            m.Width = 1920; m.Height = 1080;
+            m.RefreshRate.Numerator = rates[i]; m.RefreshRate.Denominator = 1;
+            m.Format = fmt;
+            m.Flags = 0;   // no VRR: the host window cannot switch it on
+        }
+        *count = kModes;
+        return S_OK;
+    }
+};
+
+struct StubAdapter : public IDXGIAdapter1 {
+    LONG m_ref = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        static const IID* const kIids[] = {&IID_IUnknown, &IID_IDXGIObject, &IID_IDXGIAdapter,
+                                           &IID_IDXGIAdapter1};
+        for (auto* iid : kIids)
+            if (eq(riid, *iid)) { *ppv = static_cast<IDXGIAdapter1*>(this); AddRef(); return S_OK; }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID, void**) override { return E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE EnumOutputs(UINT index, IDXGIOutput** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (index != 0) return DXGI_ERROR_NOT_FOUND;   // the console has one panel
+        *out = new (std::nothrow) StubOutput();
+        if (!*out) return E_OUTOFMEMORY;
+        wlog("DXGI EnumOutputs(0) -> stub output (one panel, as on the console)");
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_ADAPTER_DESC* d) override {
+        if (!d) return E_POINTER;
+        memset(d, 0, sizeof(*d));
+        memcpy(d->Description, "Scarab host adapter", sizeof("Scarab host adapter"));
+        d->DedicatedVideoMemory = 12ull * 1024 * 1024 * 1024;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_ADAPTER_DESC1* d) override {
+        if (!d) return E_POINTER;
+        memset(d, 0, sizeof(*d));
+        memcpy(d->Description, "Scarab host adapter", sizeof("Scarab host adapter"));
+        d->DedicatedVideoMemory = 12ull * 1024 * 1024 * 1024;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID, LARGE_INTEGER*) override { return E_NOTIMPL; }
+};
+
+struct StubDxgiDevice : public IDXGIDevice1 {
+    LONG m_ref = 1;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        static const IID* const kIids[] = {&IID_IUnknown, &IID_IDXGIObject, &IID_IDXGIDevice,
+                                           &IID_IDXGIDevice1};
+        for (auto* iid : kIids)
+            if (eq(riid, *iid)) { *ppv = static_cast<IDXGIDevice1*>(this); AddRef(); return S_OK; }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID, void**) override { return E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE GetAdapter(IDXGIAdapter** out) override {
+        if (!out) return E_POINTER;
+        *out = new (std::nothrow) StubAdapter();
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE CreateSurface(const DXGI_SURFACE_DESC*, UINT, DXGI_USAGE,
+                                            const DXGI_SHARED_RESOURCE*, IDXGISurface**) override {
+        return E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE QueryResourceResidency(IUnknown* const*, DXGI_RESIDENCY*, UINT) override {
+        return S_OK;   // a console title polls this; "fully resident" is true here
+    }
+    HRESULT STDMETHODCALLTYPE SetGPUThreadPriority(INT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetGPUThreadPriority(INT* p) override {
+        if (p) *p = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* p) override {
+        if (p) *p = 1;
+        return S_OK;
+    }
+};
+
 // --------------------------------------------------------------------------
 // Private unwrap interface (never exported)
 //
@@ -175,33 +396,82 @@ static bool is_code(const void* p) {
     return (mbi.Protect & ex) != 0;
 }
 
+// The class's own vtable length, measured from the object: it ends at the first
+// entry that is not code. A permutation generated from the header can name slots
+// past that end (the console declares more methods than this class implements),
+// and reading them picks up whatever .rdata sits next -- including another
+// vtable's code pointers, which is how a call ends up in an unrelated function.
+static unsigned own_vtable_length(void** own) {
+    unsigned n = 0;
+    while (n < 512 && is_code(own[n])) n++;
+    return n;
+}
+
 static void** console_gfxlist_vtable(void** own) {
     static void** table = nullptr;
     if (table) return table;
     auto** t = new (std::nothrow) void*[kGfxListConsoleSlots];
     if (!t) return own;   // out of memory: keep the PC order rather than crash
+    const unsigned ownLen = own_vtable_length(own);
     for (unsigned i = 0; i < kGfxListConsoleSlots; i++) {
         const unsigned short to = kGfxListConsoleToOwn[i];
-        void* f = (to == kGfxListHole) ? const_cast<void*>(kGfxListHoles[i]) : own[to];
+        // `to >= ownLen` means the class has no such slot: refuse by name rather
+        // than read the next object's memory.
+        void* f = (to == kGfxListHole || to >= ownLen) ? const_cast<void*>(kGfxListHoles[i])
+                                                       : own[to];
         t[i] = is_code(f) ? f : const_cast<void*>(kGfxListHoles[i]);
     }
     g_gfxlist_own_vtable = own;
     table = t;
+    int rejected = 0;
+    for (unsigned i = 0; i < kGfxListConsoleSlots; i++) {
+        if (t[i] == const_cast<void*>(kGfxListHoles[i]) && kGfxListConsoleToOwn[i] != kGfxListHole) {
+            if (rejected++ < 8)
+                wlog("gfxlist slot %u: own[%u] (-> %p) is not code -> refusal", i,
+                     kGfxListConsoleToOwn[i], own[kGfxListConsoleToOwn[i]]);
+        }
+    }
+    wlog("gfxlist table %p from own %p, %u slots, %d rejected, slot32=%p slot2=%p",
+         (void*)t, (void*)own, kGfxListConsoleSlots, rejected, t[32], t[2]);
     return t;
 }
 
+// The console's D3D12_RESOURCE_STATE_PRESENT is its own bit (gen9/d3d12_xs.h:
+// 0x100000), not the PC header's 0, && it is only legal there because the resource
+// was created with ALLOW_DISPLAY for the compositor to scan out. With no scanout on
+// this host the state has to become one the host accepts, && it has to become the
+// *same* one at creation && in every barrier that names it, or the state machine
+// desynchronises. A barrier carrying 0x100000 is rejected by the host, && that is
+// not a lost barrier but a poisoned list: vkd3d then refuses Close() with
+// E_INVALIDARG && the frame never executes.
+static UINT console_state_to_host(const D3D12_RESOURCE_DESC* desc, UINT state) {
+    const UINT kConsPresent = 0x100000u;
+    if (state != kConsPresent) return state;
+    return (desc && (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+               ? (UINT)D3D12_RESOURCE_STATE_RENDER_TARGET
+               : (UINT)D3D12_RESOURCE_STATE_COMMON;
+}
+
 struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObject {
-    ID3D12GraphicsCommandList6* m_pc;
+    ID3D12GraphicsCommandList6* m_pc;       // +0x10
+    // A console caller inlines commands as packet writes into the object's putter
+    // (gen9/d3d12_xs.h, D3D12XboxPutBuffer): every inline method first tests
+    // `m_Putter.m_pCurrent < m_Putter.m_pLimit_*` and, when that passes, writes the
+    // packet at m_pCurrent. This object owns no packet buffer, so the putter is
+    // filled with "already full": current is a sentinel above every limit and all
+    // limits are null, so every test fails and every console call falls back to
+    // CommandListFunction() -- the function table at qword 0, which this class
+    // installs. These fields sit where the console's putter sits *by measurement*:
+    // on this object m_pCurrent reads +0x18 and m_pLimit_Draw +0x28, and a Draw
+    // packet landing at these members was exactly the old failure. The asserts below
+    // make any layout drift a build error instead of a silent packet write.
+    void* m_consolePutCurrent = reinterpret_cast<void*>(static_cast<size_t>(-1)); // +0x18 m_pCurrent
+    void* m_consolePutLimit = nullptr;             // +0x20 m_pLimit
+    void* m_consolePutLimitDraw = nullptr;         // +0x28 m_pLimit_Draw
+    void* m_consolePutLimitApi = nullptr;          // +0x30 m_pLimit_Api
+    void* m_consolePutUnbiasedApi = nullptr;       // +0x38 m_pUnbiasedLimit_Api
     ID3D12DeviceX*              m_device;   // owning wrapper, not addref'd
-    // A console caller reaches its packet putter through two fields of the object
-    // (gen9/d3d12_xs.h: m_Putter.m_pCurrent @ +0x18, m_pLimit_Draw @ +0x28) and
-    // inlines every command as a packet write while current < limit. Putting the
-    // two in the same places with current >= limit makes every list method fall
-    // back to the function table at qword 0 -- the vtable this class installs --
-    // so console calls arrive here as calls instead of corrupting the object.
-    void* m_consolePutCurrent = reinterpret_cast<void*>(1);
     ID3D12Device4*              m_pcDevice; // PC device, not addref'd; backs fills
-    void* m_consolePutLimit = nullptr;
     LONG m_ref;
     bool m_isDma;
     UINT m_backStencilRef;                  // PC has a front reference only
@@ -217,6 +487,18 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObj
                        ID3D12Device4* pcDevice = nullptr)
         : m_pc(pc), m_device(dev), m_pcDevice(pcDevice), m_ref(1), m_isDma(isDma),
           m_backStencilRef(0), m_fillUploads(nullptr) {
+        // The offsets the console's putter reads on this object, asserted rather than
+        // assumed: an unasserted drift here writes packets into whatever member moved.
+        static_assert(__builtin_offsetof(CommandListWrapper, m_consolePutCurrent) == 0x18,
+                      "console list m_Putter.m_pCurrent must sit at +0x18");
+        static_assert(__builtin_offsetof(CommandListWrapper, m_consolePutLimitDraw) == 0x28,
+                      "console list m_Putter.m_pLimit_Draw must sit at +0x28");
+        static_assert(__builtin_offsetof(CommandListWrapper, m_consolePutLimit) == 0x20,
+                      "console list m_Putter.m_pLimit must sit at +0x20");
+        static_assert(__builtin_offsetof(CommandListWrapper, m_consolePutLimitApi) == 0x30,
+                      "console list m_Putter.m_pLimit_Api must sit at +0x30");
+        static_assert(__builtin_offsetof(CommandListWrapper, m_consolePutUnbiasedApi) == 0x38,
+                      "console list m_Putter.m_pUnbiasedLimit_Api must sit at +0x38");
         // A graphics list gets the console order. A DMA list does NOT yet: the
         // console's ID3D12XboxDmaCommandList is its own 34-slot interface, so
         // permuting this object to the graphics order would put fill and copy
@@ -227,6 +509,8 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObj
         if (!m_isDma) {
             auto*** self = reinterpret_cast<void***>(this);
             *self = console_gfxlist_vtable(*self);
+            wlog("gfxlist obj %p pc %p vtable %p (own %p)", (void*)this, (void*)m_pc,
+                 (void*)*self, (void*)g_gfxlist_own_vtable);
         }
     }
     virtual ~CommandListWrapper() {
@@ -410,6 +694,47 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObj
     // deliberately left to the generated code rather than duplicated by hand.
 #include "gen_clist.inc"
 
+    // Console slot 26. Translated rather than forwarded: see console_state_to_host.
+    // A transition to or from the console's PRESENT bit is rewritten to the state the
+    // resource was actually created in, on both sides of the barrier.
+    void STDMETHODCALLTYPE ResourceBarrier(UINT numBarriers,
+                                           const D3D12_RESOURCE_BARRIER* pBarriers) override {
+        if (!m_pc || !numBarriers || !pBarriers) return;
+        D3D12_RESOURCE_BARRIER stackBarriers[8];
+        D3D12_RESOURCE_BARRIER* b = numBarriers <= 8
+            ? stackBarriers : new (std::nothrow) D3D12_RESOURCE_BARRIER[numBarriers];
+        if (!b) {   // out of memory: forward untranslated rather than drop the barrier
+            m_pc->ResourceBarrier(numBarriers, pBarriers);
+            return;
+        }
+        for (UINT i = 0; i < numBarriers; i++) {
+            b[i] = pBarriers[i];
+            if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
+            D3D12_RESOURCE_DESC d = {};
+            ID3D12Resource* res = b[i].Transition.pResource;
+            if (res) res->GetDesc(&d);
+            const UINT before = (UINT)b[i].Transition.StateBefore;
+            const UINT after = (UINT)b[i].Transition.StateAfter;
+            b[i].Transition.StateBefore = (D3D12_RESOURCE_STATES)console_state_to_host(&d, before);
+            b[i].Transition.StateAfter = (D3D12_RESOURCE_STATES)console_state_to_host(&d, after);
+            if (before != (UINT)b[i].Transition.StateBefore || after != (UINT)b[i].Transition.StateAfter)
+                wlog("gfxlist ResourceBarrier: console PRESENT(0x100000) rewritten 0x%x -> 0x%x",
+                     before, after);
+        }
+        m_pc->ResourceBarrier(numBarriers, b);
+        if (b != stackBarriers) delete[] b;
+    }
+
+    // Hand-written for the same reason as the device's interception points: this is
+    // where the frame's last recorded call shows up, and a silent forward leaves a
+    // failing Close() with no trace. Console slot 9 is this method.
+    HRESULT STDMETHODCALLTYPE Close() override {
+        HRESULT hr = m_pc ? m_pc->Close() : E_POINTER;
+        wlog("gfxlist Close() this=%p -> 0x%08lx (pc list %p)", (void*)this, (unsigned long)hr,
+             (void*)m_pc);
+        return hr;
+    }
+
     // The title must get the *wrapper* device back, or it loses interception on
     // its next CreateCommandList.
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppvDevice) override {
@@ -494,12 +819,105 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObj
 // console list can be created, filled and closed -- and never executed, which
 // made every command-list work in this layer unobservable.
 // --------------------------------------------------------------------------
+// The console queue order is generated, not assumed: docs/console-command-queue.tsv
+// is flattened from the header's own function table, and Signal lands at absolute
+// slot 16, PresentX at 32 (measured twice: the header table and a live sample's call).
+// Assuming the PC order instead shifted every call by two and killed WaitForGpu.
+#include "gen_queue_vtable.inc"
+
+// PresentX is the console's scanout: the app hands over its render targets and
+// the compositor shows them. There is no scanout here, so this reads the plane
+// back and blits it into the process's window. Declared ahead of the table so
+// the generated hole for console slot 29 can point at it.
+// The console's scanout is the HDR backbuffer, R10G10B10A2. GDI only takes 8-bit
+// channels, so the readback is converted to BGRX first: blitting the raw words shows
+// the 10-bit fields as garbage channels (which reads as a flat, near-black frame).
+static bool readback_to_bgrx(UINT fmt, const void* src, UINT w, UINT h, unsigned char* dst) {
+    if (fmt != DXGI_FORMAT_R10G10B10A2_UNORM) return false;
+    const UINT* s = static_cast<const UINT*>(src);
+    for (UINT i = 0; i < w * h; i++) {
+        const UINT v = s[i];
+        dst[i * 4 + 0] = (unsigned char)(((v >> 20) & 0x3FFu) >> 2);   // B
+        dst[i * 4 + 1] = (unsigned char)(((v >> 10) & 0x3FFu) >> 2);   // G
+        dst[i * 4 + 2] = (unsigned char)((v & 0x3FFu) >> 2);           // R
+        dst[i * 4 + 3] = 255;
+    }
+    return true;
+}
+
+// SCARAB_DUMP_FRAMES=<n>: write the first n scanned-out frames as binary PPM. The
+// pixels this layer presents are otherwise only visible on the screen, and a Wayland
+// session refuses root-window captures, so the dump is the evidence.
+static void dump_frame_ppm(const void* bgrx, UINT w, UINT h) {
+    static int budget = -1;
+    static int seq = 0;
+    if (budget < 0) {
+        const char* env = getenv("SCARAB_DUMP_FRAMES");
+        budget = env ? atoi(env) : 0;
+    }
+    if (budget <= 0) return;
+    budget--;
+    char path[64];
+    snprintf(path, sizeof(path), "scarab-frame-%d.ppm", ++seq);
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%u %u\n255\n", w, h);
+    const unsigned char* s = static_cast<const unsigned char*>(bgrx);
+    for (UINT i = 0; i < w * h; i++) {
+        const unsigned char rgb[3] = {s[i * 4 + 2], s[i * 4 + 1], s[i * 4 + 0]};
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+    wlog("PresentX: wrote %s (%ux%u)", path, w, h);
+}
+
+static HRESULT STDMETHODCALLTYPE queue_presentx(void* self, UINT planeCount,
+                                                const void* planes, const void* params);
+
+static void** console_queue_vtable(void** own) {
+    static void** table = nullptr;
+    if (table) return table;
+    const unsigned total = kQueueConsoleSlots + 3;
+    auto** t = new (std::nothrow) void*[total];
+    if (!t) return own;   // out of memory: keep the PC order rather than crash
+    // Same as the device table: the console queue function table omits the
+    // IUnknown trio, so console index i is absolute slot i + 3.
+    for (unsigned i = 0; i < 3; i++) t[i] = own[i];
+    const unsigned ownLen = own_vtable_length(own);
+    for (unsigned i = 0; i < kQueueConsoleSlots; i++) {
+        const unsigned short to = kQueueConsoleToOwn[i];
+        if (to != kQueueHole && to >= ownLen)
+            wlog("queue table: console slot %u maps to own[%u] past the class (len %u)", i, to,
+                 ownLen);
+        void* f = (to == kQueueHole || to >= ownLen) ? const_cast<void*>(kQueueHoles[i]) : own[to];
+        // A hole whose thunk is missing still must not become a null slot.
+        t[i + 3] = is_code(f) ? f : const_cast<void*>(kQueueHoles[i]);
+    }
+    for (unsigned i = total; i < kQueueOwnSlots; i++) t[i - 1] = own[i - 1];
+    if (getenv("SCARAB_NO_PRESENTX") == nullptr)
+        t[29 + 3] = const_cast<void*>(reinterpret_cast<const void*>(&queue_presentx));
+    table = t;
+    return t;
+}
+
 struct QueueWrapper : public ID3D12CommandQueue {
     ID3D12CommandQueue* m_pc;
     LONG m_ref;
 
-    explicit QueueWrapper(ID3D12CommandQueue* pc) : m_pc(pc), m_ref(1) {}
+    explicit QueueWrapper(ID3D12CommandQueue* pc) : m_pc(pc), m_ref(1) {
+        // SCARAB_NO_QUEUE_TABLE=1 keeps the class order, to tell a bad
+        // permutation apart from a bad forward.
+        char flag[8] = {};
+        const bool keepOwn = GetEnvironmentVariableA("SCARAB_NO_QUEUE_TABLE", flag, sizeof(flag)) != 0;
+        auto*** self = reinterpret_cast<void***>(this);
+        void** own = *self;
+        if (!keepOwn) *self = console_queue_vtable(own);
+        wlog("queue obj %p table %p own %p%s", (void*)this, (void*)*self, (void*)own,
+             keepOwn ? " (class order)" : "");
+    }
     virtual ~QueueWrapper() {}
+
+    ID3D12CommandQueue* pc() const { return m_pc; }   // for the present blit
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -545,6 +963,8 @@ struct QueueWrapper : public ID3D12CommandQueue {
     // plain PC list it created itself).
     void STDMETHODCALLTYPE ExecuteCommandLists(UINT NumCommandLists,
                                                ID3D12CommandList* const* ppCommandLists) override {
+        wlog("queue ExecuteCommandLists(%u) first=%p", NumCommandLists,
+             NumCommandLists ? (void*)ppCommandLists[0] : nullptr);
         if (!m_pc) {
             wlog("ExecuteCommandLists(%u) with no PC queue -> refused", NumCommandLists);
             return;
@@ -634,9 +1054,14 @@ static void** console_device_vtable(void** own) {
     // table is 117 entries long: 78 of them land on methods this class has, and
     // the rest are refusal thunks that name the slot.
     for (unsigned i = 0; i < 3; i++) t[i] = own[i];
+    const unsigned ownLen = own_vtable_length(own);
     for (unsigned i = 0; i < kDeviceConsoleSlots; i++) {
         const unsigned short to = kDeviceConsoleToOwn[i];
-        void* f = (to == kDeviceHole) ? const_cast<void*>(kDeviceHoles[i]) : own[to];
+        // Past the class's own vtable there is no method to call: the console
+        // declares more device methods than this class implements, and this
+        // table said own[117] for a class that ends at own[97].
+        const bool outOfRange = (to != kDeviceHole && to >= ownLen);
+        void* f = (to == kDeviceHole || outOfRange) ? const_cast<void*>(kDeviceHoles[i]) : own[to];
         t[i + 3] = is_code(f) ? f : const_cast<void*>(kDeviceHoles[i]);
     }
     // Entries past the console table are the class's own (destructor thunks):
@@ -645,6 +1070,322 @@ static void** console_device_vtable(void** own) {
     g_device_own_vtable = own;
     table = t;
     return t;
+}
+
+
+// PresentX: console scanout, served here as a readback plus a GDI blit.
+//
+// PlaneCount == 0 is the console's "blank the screen" step: there is nothing to
+// scan out, so it is a no-op that succeeds rather than a refusal -- refusing it
+// failed every sample at its first frame setup.
+// Diagnostics write one line about the first candidate window and stop: the lookup
+// runs on every present, so per-call logging would be the whole log.
+static bool g_presentWindowLogged = false;
+
+static HWND find_process_window() {
+    struct Ctx { DWORD pid; HWND found; int seen; int mine; };
+    Ctx ctx{ GetCurrentProcessId(), nullptr, 0, 0 };
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        Ctx* c = reinterpret_cast<Ctx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        c->seen++;
+        if (pid != c->pid) return TRUE;
+        c->mine++;
+        // One line per window of this process, once: the present path needs *some*
+        // window to blit into and this is where that decision is made.
+        if (g_presentWindowLogged) return TRUE;
+        g_presentWindowLogged = true;
+        {
+            RECT r = {};
+            GetWindowRect(h, &r);
+            char title[64] = {};
+            GetWindowTextA(h, title, sizeof(title) - 1);
+            wlog("present window candidate %p visible=%d owner=%p rect=%ld,%ld %ldx%ld title='%s'",
+                 (void*)h, (int)IsWindowVisible(h), (void*)GetWindow(h, GW_OWNER),
+                 r.left, r.top, r.right - r.left, r.bottom - r.top, title);
+        }
+        if (!IsWindowVisible(h)) return TRUE;
+        if (GetWindow(h, GW_OWNER)) return TRUE;   // top-level only
+        c->found = h;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.found) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            wlog("present window lookup: %d top-level windows, %d of them this process, none usable",
+                 ctx.seen, ctx.mine);
+        }
+    }
+    return ctx.found;
+}
+
+static HRESULT STDMETHODCALLTYPE queue_presentx(void* self, UINT planeCount,
+                                                const void* planesV, const void* params) {
+    (void)params;
+    if (!planeCount || !planesV) {
+        wlog("PresentX(planes=0) -> blank step: nothing to scan out on this host");
+        return S_OK;
+    }
+    // D3D12XBOX_PRESENT_PLANE_PARAMETERS (gen9/d3d12_xs.h): Token, ResourceCount,
+    // ppResources, ... ppResources is a pointer, so it sits at +0x10 and not at
+    // Token+UINT (+0x0c): reading it unaligned picked up padding and handed this path
+    // a 0xffffffffffffffff resource. Named with asserted offsets for that reason.
+    struct ConsolePresentPlane {
+        UINT64 Token;
+        UINT ResourceCount;
+        UINT Pad;
+        ID3D12Resource* const* ppResources;
+    };
+    static_assert(__builtin_offsetof(ConsolePresentPlane, ppResources) == 0x10,
+                  "console present-plane ppResources must sit at +0x10");
+    const ConsolePresentPlane* plane = static_cast<const ConsolePresentPlane*>(planesV);
+    UINT resourceCount = plane->ResourceCount;
+    ID3D12Resource* const* resources = plane->ppResources;
+    if (!resourceCount || !resources || !resources[0]) {
+        wlog("PresentX(planes=%u) -> plane 0 has no resource", planeCount);
+        return E_INVALIDARG;
+    }
+    ID3D12Resource* rt = resources[0];
+    HWND hwnd = find_process_window();
+    if (!hwnd) { wlog("PresentX: no visible top-level window for this process"); return S_OK; }
+
+    ID3D12Device* dev = nullptr;
+    rt->GetDevice(IID_ID3D12Device, (void**)&dev);
+    if (!dev) return E_FAIL;
+
+    D3D12_RESOURCE_DESC rd = {};
+    rt->GetDesc(&rd);
+    D3D12_RESOURCE_DESC bd = rd;
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = rd.Width * rd.Height * 4;
+    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.Format = DXGI_FORMAT_UNKNOWN;
+    bd.SampleDesc = {1, 0};
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    ID3D12Resource* rb = nullptr;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                            IID_ID3D12Resource, (void**)&rb))) {
+        dev->Release();
+        wlog("PresentX: readback buffer allocation failed");
+        return S_OK;
+    }
+
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE ev = nullptr;
+    HRESULT hr = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_ID3D12CommandAllocator, (void**)&alloc);
+    if (SUCCEEDED(hr)) hr = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr,
+                                                   IID_ID3D12GraphicsCommandList, (void**)&list);
+    if (SUCCEEDED(hr)) hr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_ID3D12Fence, (void**)&fence);
+    if (SUCCEEDED(hr)) { ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); hr = ev ? S_OK : E_FAIL; }
+
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = rt;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    // The state the host believes the resource is in is the *translated* one (see
+    // console_state_to_host): the app left it in console-PRESENT, which this layer
+    // rewrote to RENDER_TARGET. Naming PC PRESENT here instead describes a state the
+    // host never recorded, and the copy is then rejected.
+    const D3D12_RESOURCE_STATES hostPresent =
+        (D3D12_RESOURCE_STATES)console_state_to_host(&rd, 0x100000u);
+    b.Transition.StateBefore = hostPresent;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (SUCCEEDED(hr)) {
+        list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
+        src.pResource = rt;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = rb;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Footprint.Format = rd.Format;
+        dst.PlacedFootprint.Footprint.Width = (UINT)rd.Width;
+        dst.PlacedFootprint.Footprint.Height = (UINT)rd.Height;
+        dst.PlacedFootprint.Footprint.Depth = 1;
+        dst.PlacedFootprint.Footprint.RowPitch = (UINT)(rd.Width * 4);
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = hostPresent;
+        list->ResourceBarrier(1, &b);
+        hr = list->Close();
+    }
+
+    ID3D12CommandQueue* q = self ? reinterpret_cast<QueueWrapper*>(self)->pc() : nullptr;
+    if (SUCCEEDED(hr) && q) {
+        ID3D12CommandList* lists[] = { list };
+        q->ExecuteCommandLists(1, lists);
+        if (SUCCEEDED(q->Signal(fence, 1)) &&
+            SUCCEEDED(fence->SetEventOnCompletion(1, ev)) &&
+            WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0) {
+            void* mapped = nullptr;
+            D3D12_RANGE read{0, (SIZE_T)(rd.Width * rd.Height * 4)};
+            if (SUCCEEDED(rb->Map(0, &read, &mapped)) && mapped) {
+                const size_t need = (size_t)rd.Width * rd.Height * 4;
+                static unsigned char* converted = nullptr;
+                static size_t convertedSize = 0;
+                if (convertedSize < need) {
+                    free(converted);
+                    converted = static_cast<unsigned char*>(malloc(need));
+                    convertedSize = converted ? need : 0;
+                }
+                const void* pixels = mapped;
+                if (converted && readback_to_bgrx(rd.Format, mapped, (UINT)rd.Width,
+                                                  (UINT)rd.Height, converted))
+                    pixels = converted;
+
+                BITMAPINFO bi = {};
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = (LONG)rd.Width;
+                bi.bmiHeader.biHeight = -(LONG)rd.Height;   // top-down
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                HDC dc = GetDC(hwnd);
+                if (dc) {
+                    StretchDIBits(dc, 0, 0, (int)rd.Width, (int)rd.Height, 0, 0, (int)rd.Width,
+                                  (int)rd.Height, pixels, &bi, DIB_RGB_COLORS, SRCCOPY);
+                    ReleaseDC(hwnd, dc);
+                }
+                dump_frame_ppm(pixels, (UINT)rd.Width, (UINT)rd.Height);
+                D3D12_RANGE none{0, 0};
+                rb->Unmap(0, &none);
+            }
+        }
+    }
+    if (list) list->Release();
+    if (alloc) alloc->Release();
+    if (fence) fence->Release();
+    if (ev) CloseHandle(ev);
+    rb->Release();
+    dev->Release();
+    return S_OK;
+}
+
+// --------------------------------------------------------------------------
+// Descriptor heaps need wrapping for the same reason command lists do: the two
+// sides disagree about a calling convention.
+//
+// The console returns D3D12_CPU/GPU_DESCRIPTOR_HANDLE **by value**:
+//   d3d12_xs.h:  D3D12_CPU_DESCRIPTOR_HANDLE GetCPUDescriptorHandleForHeapStart()
+// The PC runtime this layer talks to was built from a header that returns them
+// through an out-parameter (the non-MSVC branch, which a mingw-built
+// vkd3d-proton takes). A console caller leaves rdx holding whatever it had, and
+// the callee writes the handle through it -- a write fault into the caller's own
+// image. That is exactly where a GDKX sample died.
+//
+// So the heap handed to a console caller gets a table whose two handle accessors
+// are by-value, computed here from the out-parameter form.
+// --------------------------------------------------------------------------
+struct DescriptorHeapWrapper;
+
+static UINT64 console_heap_cpu_handle(void* self);
+static UINT64 console_heap_gpu_handle(void* self);
+static HRESULT STDMETHODCALLTYPE heap_slot_refusal(void*) { return E_NOTIMPL; }
+
+static void** console_heap_vtable(void** own) {
+    static void** table = nullptr;
+    if (table) return table;
+    const unsigned kSlots = 16;   // console slots 0..15; nothing uses 11+ yet
+    auto** t = new (std::nothrow) void*[kSlots];
+    if (!t) return own;
+    const unsigned ownLen = own_vtable_length(own);
+    for (unsigned i = 0; i < kSlots; i++)
+        t[i] = (i < ownLen) ? own[i]
+                            : const_cast<void*>(reinterpret_cast<const void*>(&heap_slot_refusal));
+    // console slots 9 and 10 differ in convention, not in meaning
+    t[9] = const_cast<void*>(reinterpret_cast<const void*>(&console_heap_cpu_handle));
+    t[10] = const_cast<void*>(reinterpret_cast<const void*>(&console_heap_gpu_handle));
+    table = t;
+    return t;
+}
+
+struct DescriptorHeapWrapper : public ID3D12DescriptorHeap {
+    ID3D12DescriptorHeap* m_pc;
+    LONG m_ref;
+
+    explicit DescriptorHeapWrapper(ID3D12DescriptorHeap* pc) : m_pc(pc), m_ref(1) {
+        auto*** self = reinterpret_cast<void***>(this);
+        *self = console_heap_vtable(*self);
+        wlog("descriptor heap %p wrapped for the console ABI (PC heap %p)", (void*)this, (void*)pc);
+    }
+
+    // The PC-ABI accessors: the console-side by-value thunks call them through
+    // this object, and the class's own table keeps them at their slots.
+    D3D12_CPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE GetCPUDescriptorHandleForHeapStart(
+        D3D12_CPU_DESCRIPTOR_HANDLE* out) override {
+        if (out && m_pc) m_pc->GetCPUDescriptorHandleForHeapStart(out);
+        return out;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE GetGPUDescriptorHandleForHeapStart(
+        D3D12_GPU_DESCRIPTOR_HANDLE* out) override {
+        if (out && m_pc) m_pc->GetGPUDescriptorHandleForHeapStart(out);
+        return out;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        static const IID* const kIids[] = {&IID_IUnknown, &IID_ID3D12Object, &IID_ID3D12DeviceChild,
+                                           &IID_ID3D12Pageable, &IID_ID3D12DescriptorHeap};
+        for (auto* iid : kIids)
+            if (eq(riid, *iid)) {
+                *ppv = static_cast<ID3D12DescriptorHeap*>(this);
+                AddRef();
+                return S_OK;
+            }
+        if (m_pc) return m_pc->QueryInterface(riid, ppv);
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) { if (m_pc) m_pc->Release(); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* n, void* d) override {
+        return m_pc ? m_pc->GetPrivateData(g, n, d) : E_FAIL;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT n, const void* d) override {
+        return m_pc ? m_pc->SetPrivateData(g, n, d) : E_FAIL;
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override {
+        return m_pc ? m_pc->SetPrivateDataInterface(g, d) : E_FAIL;
+    }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override { return m_pc ? m_pc->SetName(n) : E_FAIL; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppv) override {
+        return m_pc ? m_pc->GetDevice(riid, ppv) : E_FAIL;
+    }
+    D3D12_DESCRIPTOR_HEAP_DESC* STDMETHODCALLTYPE GetDesc(D3D12_DESCRIPTOR_HEAP_DESC* d) override {
+        if (d && m_pc) m_pc->GetDesc(d);
+        return d;
+    }
+};
+
+// The by-value side of the two accessors: a console caller reads the handle from
+// the return register, so it is materialised here and returned.
+static UINT64 console_heap_cpu_handle(void* self) {
+    if (!self) return 0;
+    // Straight to the PC heap: going through this object's virtual accessor
+    // would re-enter this thunk (the table replaced that slot).
+    auto* w = reinterpret_cast<DescriptorHeapWrapper*>(self);
+    D3D12_CPU_DESCRIPTOR_HANDLE h = {};
+    if (w->m_pc) w->m_pc->GetCPUDescriptorHandleForHeapStart(&h);
+    return h.ptr;
+}
+static UINT64 console_heap_gpu_handle(void* self) {
+    if (!self) return 0;
+    auto* w = reinterpret_cast<DescriptorHeapWrapper*>(self);
+    D3D12_GPU_DESCRIPTOR_HANDLE h = {};
+    if (w->m_pc) w->m_pc->GetGPUDescriptorHandleForHeapStart(&h);
+    return h.ptr;
 }
 
 struct DeviceWrapper : public ID3D12DeviceX {
@@ -678,6 +1419,20 @@ struct DeviceWrapper : public ID3D12DeviceX {
                 AddRef(); audit_qi("device", riid, S_OK);
                 return S_OK;
             }
+        // The console device answers DXGI; the PC one here does not, and a
+        // console title needs IDXGIDevice1 only to reach the display object it
+        // passes to SetFrameIntervalX.
+        if (eq(riid, IID_IDXGIDevice) || eq(riid, IID_IDXGIDevice1) ||
+            eq(riid, IID_IDXGIDevice2)) {
+            auto* stub = new (std::nothrow) StubDxgiDevice();
+            if (!stub) return E_OUTOFMEMORY;
+            HRESULT hr = stub->QueryInterface(riid, ppv);
+            stub->Release();
+            wlog("QI device: DXGI device served by the stub (console display model) -> 0x%08lx",
+                 (unsigned long)hr);
+            audit_qi("device", riid, hr);
+            return hr;
+        }
         if (m_pc) {
             HRESULT hr = m_pc->QueryInterface(riid, ppv);
             audit_qi("device", riid, hr);
@@ -694,6 +1449,63 @@ struct DeviceWrapper : public ID3D12DeviceX {
         LONG r = InterlockedDecrement(&m_ref);
         if (r == 0) { if (m_pc) m_pc->Release(); delete this; }
         return (ULONG)r;
+    }
+
+    // Hand-written (removed from the generated set in tools/gen_wrappers.py):
+    // a console caller must get a heap whose handle accessors are by value.
+    HRESULT STDMETHODCALLTYPE CreateDescriptorHeap(const D3D12_DESCRIPTOR_HEAP_DESC* desc,
+                                                    REFIID riid, void** out) override {
+        if (!m_pc || !out) return E_POINTER;
+        *out = nullptr;
+        ID3D12DescriptorHeap* pcHeap = nullptr;
+        HRESULT hr = m_pc->CreateDescriptorHeap(desc, IID_ID3D12DescriptorHeap, (void**)&pcHeap);
+        if (FAILED(hr) || !pcHeap) return hr;
+        auto* w = new (std::nothrow) DescriptorHeapWrapper(pcHeap);
+        if (!w) { pcHeap->Release(); return E_OUTOFMEMORY; }
+        hr = w->QueryInterface(riid, out);
+        w->Release();   // the QI reference is the caller's
+        return hr;
+    }
+
+    // Hand-written (removed from the generated set in tools/gen_wrappers.py):
+    // the console marks scanout resources D3D12_HEAP_FLAG_ALLOW_DISPLAY and the
+    // host rejects it on a default heap -- there is no console scanout here, so
+    // the flag is dropped and the resource still gets made.
+    // shortcut: CreateCommittedResource1 keeps the flag; wire it up if a title uses it.
+    HRESULT STDMETHODCALLTYPE CreateCommittedResource(const D3D12_HEAP_PROPERTIES* hp,
+                                                      D3D12_HEAP_FLAGS flags,
+                                                      const D3D12_RESOURCE_DESC* desc,
+                                                      D3D12_RESOURCE_STATES state,
+                                                      const D3D12_CLEAR_VALUE* clear, REFIID riid,
+                                                      void** out) override {
+        if (!m_pc) return E_FAIL;
+        const bool scanout = (flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0;
+        if (scanout) {
+            wlog("CreateCommittedResource: dropping D3D12_HEAP_FLAG_ALLOW_DISPLAY (console scanout)");
+            flags = (D3D12_HEAP_FLAGS)((UINT)flags & ~(UINT)D3D12_HEAP_FLAG_ALLOW_DISPLAY);
+            // The flag is what makes PRESENT legal on the console: it marks the
+            // resource as something the compositor scans out. With the flag gone
+            // the host rejects that initial state outright (measured: E_INVALIDARG
+            // for any format), so the state is translated to the one the app will
+            // actually put it in -- a render target if it can be rendered to.
+            // The console's PRESENT is its own bit (d3d12_xs.h: 0x100000), not
+            // the PC header's 0 -- comparing against the PC value silently never
+            // matched and left the host rejecting the call.
+            const UINT kConsPresent = 0x100000u;
+            if ((UINT)state == kConsPresent) {
+                state = (D3D12_RESOURCE_STATES)console_state_to_host(desc, (UINT)state);
+                wlog("CreateCommittedResource: console PRESENT(0x%x) -> %s (no scanout here)",
+                     kConsPresent, state == D3D12_RESOURCE_STATE_RENDER_TARGET ? "RENDER_TARGET"
+                                                                              : "COMMON");
+            }
+        }
+        HRESULT hr = m_pc->CreateCommittedResource(hp, flags, desc, state, clear, riid, out);
+        wlog("CreateCommittedResource(heap=%d heapFlags=0x%x resFlags=0x%x fmt=%d %ux%u state=0x%x) -> 0x%08lx",
+             hp ? (int)hp->Type : -1, (unsigned)flags, desc ? (unsigned)desc->Flags : 0xffffffff,
+             desc ? (int)desc->Format : -1,
+             desc ? (unsigned)desc->Width : 0, desc ? (unsigned)desc->Height : 0,
+             (unsigned)state, (unsigned long)hr);
+        return hr;
     }
 
     // Hand-written (removed from the generated set in tools/gen_wrappers.py):
@@ -826,6 +1638,18 @@ struct DeviceWrapper : public ID3D12DeviceX {
         wlog("ScheduleFrameEventX(type=%u, offsetUs=%u, list=%p, flags=0x%x) -> recorded "
              "(PC has no frame-event scheduler; a title waiting on it will not be woken)",
              Type, IntervalOffsetInMicroseconds, pAncillarySignalList, Flags);
+        return S_OK;
+    }
+
+    // There is no frame-event scheduler here, so a wait would never return. The
+    // honest PC equivalent is "the event has already happened": record it and
+    // succeed, and hand back the null pipeline token the console uses for that.
+    HRESULT STDMETHODCALLTYPE WaitFrameEventX(UINT Type, UINT TimeOutInMs, void* pAncillaryWaitList,
+                                              UINT Flags, UINT64* pToken) override {
+        wlog("WaitFrameEventX(type=%u, timeoutMs=%u, list=%p, flags=0x%x) -> recorded "
+             "(no frame-event scheduler: reported as already signalled)", Type, TimeOutInMs,
+             pAncillaryWaitList, Flags);
+        if (pToken) *pToken = 0;
         return S_OK;
     }
 
