@@ -9,4 +9,8 @@
 add_library(xcrdapi SHARED src/xcrdapi.cpp)
 target_link_libraries(xcrdapi PRIVATE kernel32 scarab_console_mount)
 scarab_configure_shared(xcrdapi "${CMAKE_CURRENT_SOURCE_DIR}/xcrdapi.def")
+# The title imports XCRDAPI.dll with that exact casing, and the launcher resolves
+# a module by explicit path on a case-sensitive filesystem -- a lowercase
+# artifact is invisible to it (error 126). AcpHal does the same thing.
+set_target_properties(xcrdapi PROPERTIES OUTPUT_NAME "XCRDAPI")
 scarab_strict_warnings(xcrdapi)

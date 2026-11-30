@@ -174,7 +174,17 @@ Status: **partial** — Linux-host path evidenced; the Windows-native gate and t
 GameInput/GDK surfaces are open. No tag is placed: the ladder's rule is that a tag
 marks a milestone whose criteria are all met, and this one is not.
 
-The evidence run: `scarab_launch --deps <memory-adapter> --deps <game-runtime> --deps <tests> <title>`
+The evidence run: `scarab_launch --deps <memory-adapter> --deps <game-runtime> `
+`--deps <audio-shim> --deps <xcrdapi> --deps <game-input> --deps <artifacts> <title>`
+-- without the audio shim on the dep path, chad.dll/xapu.dll/AcpHal.dll are not
+loadable and their 19 imports become stubs instead of loading and answering for
+themselves. `xcrdapi` and `game-input` have to be named for the same reason and one
+more: the title imports `XCRDAPI.dll` and `GameInput.dll` with that casing, and the
+launcher resolves a module by explicit path, so a lowercase artifact on a
+case-sensitive filesystem is invisible to it (error 126) -- and the name then falls
+through to Wine's builtin GameInput stub, which answers ordinal 1 with S_OK and a
+NULL pointer that the title dereferences. Built as `XCRDAPI.dll` / `GameInput.dll`
+(OUTPUT_NAME) and on the dep list, 587 of 587 imports bind.
 under Wine, with `T:` mapped to a scratch directory so the title's own `.crash.log`
 and minidump are readable. The loader is an honest runner: what it binds, it prints;
 what it refuses, it names.

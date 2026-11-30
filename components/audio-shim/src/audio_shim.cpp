@@ -34,17 +34,19 @@
 //   block is still true about *when* everything happened: lastSubmitted and
 //   lastProcessed advance together because the "hardware" is this process.
 //
-// WHAT IS NOT (xapu, AcpHal)
-//   The XAPU command/result ring and the ACP/SHAPE/XMA HAL are still refusals:
-//   each names itself and returns E_NOTIMPL. See docs/notimpl-census.md.
+// WHAT IS NOT (the DSPs themselves)
+//   No DSP is modelled, and that is the whole of it: chad records the transform
+//   as silence, and the ACP command channel completes each command it is handed
+//   without executing a flowgraph, so no PCM is produced and audio stays silent.
+//   Everything around the DSPs is real -- sessions, streams, the command/result
+//   ring, the APU heap, the SHAPE/XMA context arrays, the ACP command and
+//   message queues, and the notification writes. See docs/notimpl-census.md.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
-
-static HRESULT refuse_acp(const char* what);   // below, with the channel
 
 // --- chad.dll: XDSP --------------------------------------------------------
 // Declarations, struct layouts and error codes transcribed from the GDK's
@@ -1048,29 +1050,408 @@ extern "C" HRESULT WINAPI ApuHeapGetState(ApuHeapState* state, uint32_t flags) {
     return S_OK;
 }
 
-// --- AcpHal.dll: the SHAPE/XMA command channel -------------------------------
-// AcpHalCreate returns an IAcpHal, the channel a title submits SHAPE/XMA work to
-// and reads completion messages from. There is no SHAPE or XMA decoder here, so
-// the object would have to accept commands it could never complete -- a title
-// waits on those results forever, and reporting success would be a silent
-// failure. It stays refused, by name, and the APU heap above (the other half of
-// this DLL) is real.
-static HRESULT refuse_acp(const char* what) {
-    printf("audio: %s -> E_NOTIMPL (no SHAPE/XMA unit on PC; the command channel cannot be "
-           "honoured, only the APU heap can)\n", what);
+// --- AcpHal.dll: the ACP (SHAPE/XMA) command channel -------------------------
+// IAcpHal is the only way a title talks to the ACP, SHAPE and XMA. The control
+// plane around that DSP is implementable for real and is implemented here:
+//
+//   * the interface itself, with the six methods acphal.h declares (in that
+//     order, and with no IUnknown methods: the header's own Release is a plain
+//     method, so the vtable is exactly Connect, Disconnect, SubmitCommand,
+//     PopMessage, GetNumMessages, Release);
+//   * Connect's command queue and message queue, at the sizes the caller asks
+//     for, with ACP_E_QUEUE_FULL when the queue really is full;
+//   * SubmitCommand's ordering, its command-type validation, and -- the part a
+//     title can actually observe -- the notification: the APU_ADDRESS a command
+//     names is written through the APU heap's real APU<->virtual mapping, so the
+//     caller's volatile UINT32 flips exactly as documented;
+//   * completion messages (ACP_MESSAGE_COMMAND_COMPLETED, 28 bytes, the layout
+//     acphal.h declares) delivered through a real queue, after the caller has
+//     registered for them;
+//   * AcpHalAllocateShapeContexts carving the context arrays out of the real
+//     non-cached APU heap, at the element sizes the header's structures really
+//     have, and AcpHalReleaseShapeContexts giving them back.
+//
+// What is not modelled is the DSP itself: no flowgraph is executed and no PCM is
+// produced, so audio stays silent. That divergence is chad's (the XDSP transform)
+// and is stated once below. A title that polls its notification or its message
+// queue sees the completion it was promised; it hears nothing, and the log says
+// why rather than pretending a decoder ran.
+
+namespace {
+
+// SHAPE_CONTEXTS exactly as acphal.h declares it (pack(1)): six counts, six
+// pointers, six APU addresses, 96 bytes with no padding. Element sizes are
+// measured from the same header (src 32, eq/comp 160, filt/vol 32, dma 16,
+// xma 64, pcm 32): allocating a context array too small would let the title
+// write past the block it was handed.
+#pragma pack(push, 1)
+struct ShapeContexts {
+    uint32_t numSrcContexts;
+    uint32_t numEqCompContexts;
+    uint32_t numFiltVolContexts;
+    uint32_t numDmaContexts;
+    uint32_t numXmaContexts;
+    uint32_t numPcmContexts;
+    void* srcContextArray;
+    void* eqCompContextArray;
+    void* filtVolContextArray;
+    void* dmaContextArray;
+    void* xmaContextArray;
+    void* pcmContextArray;
+    uint32_t apuSrcContextArray;
+    uint32_t apuEqCompContextArray;
+    uint32_t apuFiltVolContextArray;
+    uint32_t apuDmaContextArray;
+    uint32_t apuXmaContextArray;
+    uint32_t apuPcmContextArray;
+};
+#pragma pack(pop)
+static_assert(sizeof(ShapeContexts) == 96, "SHAPE_CONTEXTS layout drifted");
+
+// ACP_MESSAGE (acphal.h, pack(1)): type, droppedMessageCount, usec, then a union
+// whose widest member is ACP_MESSAGE_COMMAND_COMPLETED (u32 commandType, u64
+// commandId, u32 audioFrame) -- 28 bytes. Only that message and DISCONNECTED are
+// ever produced here, and both fit this layout exactly.
+#pragma pack(push, 1)
+struct AcpMessage {
+    uint32_t type;
+    uint32_t droppedMessageCount;
+    uint32_t usec;
+    uint32_t commandType;
+    uint64_t commandId;
+    uint32_t audioFrame;
+};
+#pragma pack(pop)
+static_assert(sizeof(AcpMessage) == 28, "ACP_MESSAGE layout drifted");
+
+constexpr uint32_t kAcpMsgCommandCompleted = 0x10;
+constexpr uint32_t kAcpMsgDisconnected = 0x80;
+constexpr uint32_t kAcpCommandCount = 27;   // ACP_COMMAND_TYPE_COUNT
+constexpr uint32_t kAcpCmdRegisterMessage = 2;
+constexpr uint32_t kAcpCmdUnregisterMessage = 3;
+
+constexpr uint32_t kMaxXmaContexts = 512;
+constexpr uint32_t kMaxPcmContexts = 3584;
+constexpr uint32_t kMaxOtherContexts = 4096;
+constexpr uint32_t kContextBytes[6] = {32, 160, 32, 16, 64, 32};   // src,eq,fv,dma,xma,pcm
+
+// ACPERROR(n) = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ACP=0xAC8, n)
+constexpr HRESULT kAcpAlreadyAllocated = static_cast<HRESULT>(0x8AC80001u);
+constexpr HRESULT kAcpNotAllocated = static_cast<HRESULT>(0x8AC80002u);
+constexpr HRESULT kAcpQueueFull = static_cast<HRESULT>(0x8AC80003u);
+constexpr HRESULT kAcpNotConnected = static_cast<HRESULT>(0x8AC8000Au);
+constexpr HRESULT kAcpStillConnected = static_cast<HRESULT>(0x8AC80010u);
+constexpr HRESULT kAcpInvalidCommandType = static_cast<HRESULT>(0x8AC80011u);
+
+struct AcpHal {
+    const void** vtable;
+    uint32_t queued_commands;      // enqueued but not yet completed
+    uint32_t capacity_commands;    // Connect's numCommands
+    uint32_t message_capacity;     // Connect's numMessages
+    uint32_t registered_mask;      // ACP_MESSAGE_TYPE_* bits the caller asked for
+    uint32_t dropped_messages;
+    AcpMessage* messages;
+    uint32_t msg_head;
+    uint32_t msg_count;
+    bool connected;
+};
+
+const void* ACP_VTBL[6];
+
+uint32_t g_acp_connections = 0;
+bool g_said_no_dsp = false;
+
+void say_no_dsp_once() {
+    if (g_said_no_dsp) return;
+    g_said_no_dsp = true;
+    printf("audio: ACP command channel: commands complete as they are submitted and the "
+           "notification address is written through the APU mapping -- but no flowgraph is "
+           "executed and no PCM is rendered, so audio stays silent [recorded] (the SHAPE/XMA "
+           "DSP is not modelled here; the log says so instead of faking a decoder)\n");
     fflush(stdout);
-    return E_NOTIMPL;
 }
 
-extern "C" HRESULT WINAPI AcpHalCreate(...) { return refuse_acp("AcpHalCreate"); }
-
-extern "C" HRESULT WINAPI AcpHalAllocateShapeContexts(...) {
-    return refuse_acp("AcpHalAllocateShapeContexts");
+void acp_push_message(AcpHal* self, uint32_t type, uint32_t command_type, uint64_t command_id,
+                      uint32_t audio_frame) {
+    if (!self->messages || !self->message_capacity) return;
+    if (self->msg_count == self->message_capacity) {
+        // The queue is full: the oldest message goes, and the count of what was
+        // dropped travels with the next one (that is what the field is for).
+        self->msg_head = (self->msg_head + 1) % self->message_capacity;
+        self->msg_count--;
+        self->dropped_messages++;
+    }
+    const uint32_t at = (self->msg_head + self->msg_count) % self->message_capacity;
+    AcpMessage& m = self->messages[at];
+    m = AcpMessage{};
+    m.type = type;
+    m.droppedMessageCount = self->dropped_messages;
+    m.usec = GetTickCount() * 1000u;
+    m.commandType = command_type;
+    m.commandId = command_id;
+    m.audioFrame = audio_frame;
+    self->dropped_messages = 0;
+    self->msg_count++;
 }
 
-extern "C" HRESULT WINAPI AcpHalReleaseShapeContexts() {
-    return refuse_acp("AcpHalReleaseShapeContexts");
+HRESULT acp_connect(AcpHal* self, uint32_t num_commands, uint32_t num_messages) {
+    if (!num_commands) {
+        printf("audio: IAcpHal::Connect: numCommands 0 -> E_INVALIDARG (the header requires > 0)\n");
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    if (self->connected) {
+        printf("audio: IAcpHal::Connect -> ACP_E_ALREADY_CONNECTED (this instance is connected)\n");
+        fflush(stdout);
+        return static_cast<HRESULT>(0x8AC80009u);
+    }
+    if (num_messages) {
+        self->messages = static_cast<AcpMessage*>(calloc(num_messages, sizeof(AcpMessage)));
+        if (!self->messages) return E_OUTOFMEMORY;
+        self->message_capacity = num_messages;
+    }
+    self->capacity_commands = num_commands;
+    self->queued_commands = 0;
+    self->msg_head = 0;
+    self->msg_count = 0;
+    self->connected = true;
+    g_acp_connections++;
+    printf("audio: IAcpHal::Connect(commands=%u messages=%u) -> S_OK [real: queues "
+           "allocated, ordering honoured]\n",
+           num_commands, num_messages);
+    fflush(stdout);
+    return S_OK;
 }
+
+HRESULT acp_disconnect(AcpHal* self) {
+    if (!self->connected) {
+        printf("audio: IAcpHal::Disconnect -> ACP_E_NOT_CONNECTED\n");
+        fflush(stdout);
+        return kAcpNotConnected;
+    }
+    self->connected = false;
+    if (g_acp_connections) g_acp_connections--;
+    // The header's promise: if a message queue exists and DISCONNECTED was
+    // registered for, it is the last message the ACP sends.
+    if (self->registered_mask & kAcpMsgDisconnected)
+        acp_push_message(self, kAcpMsgDisconnected, 0, 0, 0);
+    printf("audio: IAcpHal::Disconnect -> S_OK (queued commands were already completed at "
+           "submit)\n");
+    fflush(stdout);
+    return S_OK;
+}
+
+HRESULT acp_submit_command(AcpHal* self, uint32_t command, uint64_t command_id,
+                           uint32_t audio_frame, const void* data, uint32_t notification) {
+    if (!self->connected) {
+        printf("audio: IAcpHal::SubmitCommand -> ACP_E_NOT_CONNECTED (Connect first)\n");
+        fflush(stdout);
+        return kAcpNotConnected;
+    }
+    if (command < 1 || command > kAcpCommandCount) {
+        printf("audio: IAcpHal::SubmitCommand: command type %u is not one of the %u the header "
+               "declares -> ACP_E_INVALID_COMMAND_TYPE\n",
+               command, kAcpCommandCount);
+        fflush(stdout);
+        return kAcpInvalidCommandType;
+    }
+    if (self->queued_commands >= self->capacity_commands) {
+        printf("audio: IAcpHal::SubmitCommand -> ACP_E_QUEUE_FULL (%u of %u in flight)\n",
+               self->queued_commands, self->capacity_commands);
+        fflush(stdout);
+        return kAcpQueueFull;
+    }
+    say_no_dsp_once();
+    self->queued_commands++;
+
+    if (command == kAcpCmdRegisterMessage || command == kAcpCmdUnregisterMessage) {
+        // ACP_COMMAND_MESSAGE is a single UINT32 mask of ACP_MESSAGE_TYPE_* bits.
+        const uint32_t mask = data ? *static_cast<const uint32_t*>(data) : 0;
+        if (command == kAcpCmdRegisterMessage)
+            self->registered_mask |= mask;
+        else
+            self->registered_mask &= ~mask;
+    }
+
+    // The notification is the observable half: an APU_ADDRESS the caller holds as
+    // a volatile UINT32, set non-zero when the command completes. Map it through
+    // the real APU heap rather than touching the address as a host pointer.
+    if (notification) {
+        void* virt = ApuMapApuAddress(notification);
+        if (virt)
+            *static_cast<volatile uint32_t*>(virt) = 1;
+        else
+            printf("audio: IAcpHal::SubmitCommand: notification %08x is not an address this "
+                   "layer's APU heap owns -> not written (nothing is invented)\n",
+                   notification);
+    }
+
+    if (command_id && (self->registered_mask & kAcpMsgCommandCompleted))
+        acp_push_message(self, kAcpMsgCommandCompleted, command, command_id, audio_frame);
+
+    // Completed here and now, so the queue drains as fast as it fills.
+    self->queued_commands--;
+    return S_OK;
+}
+
+bool acp_pop_message(AcpHal* self, AcpMessage* out) {
+    if (!self->messages || !self->msg_count || !out) return false;
+    *out = self->messages[self->msg_head];
+    self->msg_head = (self->msg_head + 1) % self->message_capacity;
+    self->msg_count--;
+    return true;
+}
+
+uint32_t acp_get_num_messages(AcpHal* self) { return self->msg_count; }
+
+void acp_release(AcpHal* self) {
+    if (!self) return;
+    if (self->connected && g_acp_connections) g_acp_connections--;
+    free(self->messages);
+    delete self;
+}
+
+// The one allocation of SHAPE/XMA context arrays the header allows per process.
+struct ShapeAllocation {
+    bool allocated;
+    ShapeContexts desc;
+    void* blocks[6];      // what ApuAlloc returned, so ApuFree can take it back
+};
+ShapeAllocation g_shape_allocation{false, {}, {}};
+
+}  // namespace
+
+// HRESULT AcpHalCreate(IAcpHal** acp) -- acphal.h.
+extern "C" HRESULT WINAPI AcpHalCreate(void** acp) {
+    if (!acp) return E_POINTER;
+    *acp = nullptr;
+    auto* self = new AcpHal{};
+    if (!self) return E_OUTOFMEMORY;
+    self->vtable = ACP_VTBL;
+    *acp = self;
+    printf("audio: AcpHalCreate -> IAcpHal %p [real: the interface acphal.h declares, six "
+           "methods]\n",
+           static_cast<void*>(self));
+    fflush(stdout);
+    return S_OK;
+}
+
+// HRESULT AcpHalAllocateShapeContexts(SHAPE_CONTEXTS*) -- acphal.h. The arrays
+// come from the non-cached APU heap, which is where the header says they live.
+extern "C" HRESULT WINAPI AcpHalAllocateShapeContexts(void* context_arrays) {
+    auto* c = static_cast<ShapeContexts*>(context_arrays);
+    if (!c) {
+        printf("audio: AcpHalAllocateShapeContexts(NULL) -> E_INVALIDARG\n");
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    if (g_shape_allocation.allocated) {
+        printf("audio: AcpHalAllocateShapeContexts -> ACP_E_ALREADY_ALLOCATED (one allocation "
+               "per process until AcpHalReleaseShapeContexts)\n");
+        fflush(stdout);
+        return kAcpAlreadyAllocated;
+    }
+    const uint32_t counts[6] = {c->numSrcContexts, c->numEqCompContexts, c->numFiltVolContexts,
+                                c->numDmaContexts, c->numXmaContexts, c->numPcmContexts};
+    const uint32_t maxes[6] = {kMaxOtherContexts, kMaxOtherContexts, kMaxOtherContexts,
+                               kMaxOtherContexts, kMaxXmaContexts, kMaxPcmContexts};
+    for (int i = 0; i < 6; i++) {
+        if (counts[i] > maxes[i]) {
+            printf("audio: AcpHalAllocateShapeContexts: context %d count %u exceeds the "
+                   "header's maximum %u -> E_INVALIDARG\n",
+                   i, counts[i], maxes[i]);
+            fflush(stdout);
+            return E_INVALIDARG;
+        }
+    }
+    // "If numSrcContexts is non-zero, or numPcmContexts is non-zero, then
+    // numSrcContexts must equal numXmaContexts + numPcmContexts."
+    if ((c->numSrcContexts || c->numPcmContexts) &&
+        c->numSrcContexts != c->numXmaContexts + c->numPcmContexts) {
+        printf("audio: AcpHalAllocateShapeContexts: numSrcContexts %u != numXmaContexts %u + "
+               "numPcmContexts %u -> E_INVALIDARG\n",
+               c->numSrcContexts, c->numXmaContexts, c->numPcmContexts);
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+
+    void** fields[6] = {&c->srcContextArray, &c->eqCompContextArray, &c->filtVolContextArray,
+                        &c->dmaContextArray, &c->xmaContextArray, &c->pcmContextArray};
+    uint32_t* apu_fields[6] = {&c->apuSrcContextArray, &c->apuEqCompContextArray,
+                               &c->apuFiltVolContextArray, &c->apuDmaContextArray,
+                               &c->apuXmaContextArray, &c->apuPcmContextArray};
+    uint64_t total = 0;
+    for (int i = 0; i < 6; i++) {
+        if (!counts[i]) continue;
+        void* va = nullptr;
+        uint32_t pa = 0;
+        const HRESULT hr = ApuAlloc(&va, &pa, counts[i] * kContextBytes[i], 256,
+                                    APU_ALLOC_NONCACHED);
+        if (FAILED(hr)) {
+            printf("audio: AcpHalAllocateShapeContexts: %u x %u bytes from the non-cached heap "
+                   "failed -> E_OUTOFMEMORY (rolling back)\n",
+                   counts[i], kContextBytes[i]);
+            fflush(stdout);
+            for (int j = 0; j < i; j++) {
+                if (g_shape_allocation.blocks[j]) ApuFree(g_shape_allocation.blocks[j]);
+                g_shape_allocation.blocks[j] = nullptr;
+            }
+            return E_OUTOFMEMORY;
+        }
+        memset(va, 0, counts[i] * kContextBytes[i]);   // contexts start zeroed
+        *fields[i] = va;
+        *apu_fields[i] = pa;
+        g_shape_allocation.blocks[i] = va;
+        total += counts[i] * kContextBytes[i];
+    }
+    g_shape_allocation.desc = *c;
+    g_shape_allocation.allocated = true;
+    printf("audio: AcpHalAllocateShapeContexts -> S_OK [real: %llu bytes of context arrays on "
+           "the non-cached APU heap; src=%u eq=%u fv=%u dma=%u xma=%u pcm=%u]\n",
+           static_cast<unsigned long long>(total), counts[0], counts[1], counts[2], counts[3],
+           counts[4], counts[5]);
+    fflush(stdout);
+    return S_OK;
+}
+
+// HRESULT AcpHalReleaseShapeContexts(void) -- acphal.h. Cannot run while a
+// connection to the ACP exists; the arrays go back to the APU heap.
+extern "C" HRESULT WINAPI AcpHalReleaseShapeContexts(void) {
+    if (!g_shape_allocation.allocated) {
+        printf("audio: AcpHalReleaseShapeContexts -> ACP_E_NOT_ALLOCATED\n");
+        fflush(stdout);
+        return kAcpNotAllocated;
+    }
+    if (g_acp_connections) {
+        printf("audio: AcpHalReleaseShapeContexts -> ACP_E_STILL_CONNECTED (%u live connection(s))\n",
+               g_acp_connections);
+        fflush(stdout);
+        return kAcpStillConnected;
+    }
+    for (void* b : g_shape_allocation.blocks)
+        if (b) ApuFree(b);
+    g_shape_allocation = ShapeAllocation{false, {}, {}};
+    printf("audio: AcpHalReleaseShapeContexts -> S_OK [real: context arrays freed back to the "
+           "APU heap]\n");
+    fflush(stdout);
+    return S_OK;
+}
+
+// The IAcpHal vtable, in acphal.h's declaration order. There are no IUnknown
+// methods in this interface -- its own Release is method 5 -- so the order is
+// exactly: Connect, Disconnect, SubmitCommand, PopMessage, GetNumMessages,
+// Release. Filled at load time, so any export call finds it ready.
+struct AcpVtableInit {
+    AcpVtableInit() {
+        ACP_VTBL[0] = reinterpret_cast<const void*>(&acp_connect);
+        ACP_VTBL[1] = reinterpret_cast<const void*>(&acp_disconnect);
+        ACP_VTBL[2] = reinterpret_cast<const void*>(&acp_submit_command);
+        ACP_VTBL[3] = reinterpret_cast<const void*>(&acp_pop_message);
+        ACP_VTBL[4] = reinterpret_cast<const void*>(&acp_get_num_messages);
+        ACP_VTBL[5] = reinterpret_cast<const void*>(&acp_release);
+    }
+};
+AcpVtableInit g_acp_vtable_init;
 
 // The host must be able to load these DLLs for a single unrelated export (each
 // .def ships its own subset), so there is nothing else to initialise here.

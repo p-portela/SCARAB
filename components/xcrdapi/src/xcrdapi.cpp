@@ -26,10 +26,11 @@
 //                object are the file's actual bytes.
 //   * recorded-- accepted and remembered, with nothing behind it on a PC
 //                (SetCpuAffinity, SetDebugFlags, SetStagingBufferSize, GetStats).
-//   * refused -- named and counted, never faked (CreateQueue, CreateQueue1,
-//                CreateStatusArray: no queue exists in this shim, so the title
-//                gets E_NOTIMPL and a line naming the method, not a stub object
-//                that would fail later with less information).
+//   * refused -- named and counted, never faked (a queue request that needs
+//                zlib/BCPACK decompression or deswizzle, or that names physical
+//                pages: this shim has no console codec and no page mapper, so
+//                those get E_NOTIMPL and a line saying which, not a fabricated
+//                buffer the title would read as real content).
 //
 // Refusals are bounded: each method logs its first XCRD_LOG_CAP calls with the
 // caller's return address, then only counts, and GetStats reports the counters.
@@ -70,6 +71,8 @@ const GUID IID_IDStorageQueueX1 = {
     0x3c02cb0c, 0xc050, 0x4195, {0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5}};
 const GUID IID_IDStorageStatusArrayX = {
     0xcd66d752, 0x2786, 0x44f7, {0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b}};
+const GUID IID_IDStorageQueueX2 = {
+    0x3af5c948, 0x6297, 0x426c, {0xbf, 0xfc, 0x8f, 0x18, 0x95, 0x9f, 0xb8, 0x7b}};
 
 // --------------------------------------------------------------- DSTORAGE_STATS
 // Transcribed from the console header; GetStats fills it with our own counts
@@ -293,7 +296,7 @@ struct DsRequest {
     const char* Name;
 };
 
-enum PendingKind { kRequest, kStatus, kSignal };
+enum PendingKind { kRequest, kStatus, kSignal, kEvent };
 
 struct PendingOp {
     PendingKind kind;
@@ -302,6 +305,7 @@ struct PendingOp {
     UINT32 index;
     IUnknown* fence;
     UINT64 value;
+    HANDLE event;       // kEvent: the handle EnqueueSetEvent named
     bool cancelled;
 };
 
@@ -311,22 +315,18 @@ struct DStorageQueue {
     HANDLE error_event;         // manual-reset, signalled on the first failure
     UINT16 capacity;
     UINT32 source_type;
+    const char* name;           // the creation desc's Name; Query reports the desc
     PendingOp* ops;
     UINT32 count;
     UINT32 alloc;
     bool closed;
 };
 
-const void* QUEUE_VTBL[12];
-MethodTally g_queue_submit, g_queue_refused_compression;
-
-HRESULT refused(const char* what) {
-    printf("xcrdapi: %s -> E_NOTIMPL [refused] (no storage queue exists in this shim)\n",
-           what);
-    fflush(stdout);
-    return E_NOTIMPL;
-}
-
+// IDStorageQueueX has 12 methods (IUnknown + 9); X1 adds EnqueueSetEvent and X2
+// adds Query1, so a queue that answers X1/X2 in QueryInterface must carry 14.
+const void* QUEUE_VTBL[14];
+MethodTally g_queue_refused_compression;
+uint64_t g_queue_errors = 0;   // requests that really failed at Submit
 // real: a queue object that executes the requests it is given. Serialised on the
 // calling thread, and the divergence is stated on the first Submit.
 HRESULT create_queue(Factory*, const void* desc, const GUID* riid, void** out) {
@@ -342,14 +342,18 @@ HRESULT create_queue(Factory*, const void* desc, const GUID* riid, void** out) {
                static_cast<unsigned long>(riid->Data1));
         return E_NOINTERFACE;
     }
-    // DSTORAGE_QUEUE_DESC { SourceType u32; Capacity u16; Priority u32; Name* }
+    // DSTORAGE_QUEUE_DESC { SourceType u64 @0; Capacity u16 @8; Priority i8 @10;
+    // Name* @16 } -- Capacity is at +8, not +4: SourceType is a UINT64 enum
+    // (gen9/dstorage_xs.h), so the u16 that follows it sits eight bytes in.
     UINT32 source_type = 0;
     UINT16 capacity = 0;
+    const char* name = nullptr;
     if (desc) {
         source_type = *reinterpret_cast<const UINT32*>(desc);
-        capacity = *reinterpret_cast<const UINT16*>(static_cast<const unsigned char*>(desc) + 4);
+        capacity = *reinterpret_cast<const UINT16*>(static_cast<const unsigned char*>(desc) + 8);
+        name = *reinterpret_cast<const char* const*>(static_cast<const unsigned char*>(desc) + 16);
     }
-    auto* q = new DStorageQueue{QUEUE_VTBL, 1, nullptr, capacity, source_type,
+    auto* q = new DStorageQueue{QUEUE_VTBL, 1, nullptr, capacity, source_type, name,
                                 nullptr, 0, 0, false};
     q->error_event = CreateEventW(nullptr, TRUE /* manual reset */, FALSE, nullptr);
     *out = q;
@@ -482,14 +486,14 @@ void get_stats(Factory*, DStorageStats* stats) {
     DStorageStats out{};
     out.normal.total_request_count = static_cast<uint32_t>(g_open_file.calls);
     out.max_title_memory_usage_bytes = g_staging_bytes;  // what the factory really holds
-    out.error_count = static_cast<uint32_t>(g_create_queue.calls + g_create_queue1.calls +
-                                            g_create_status.calls);
+    out.error_count = static_cast<uint32_t>(g_queue_errors);   // real failures, not calls
     *stats = out;
-    printf("xcrdapi: GetStats [recorded] openFiles=%llu refusedQueues=%llu "
-           "refusedStatusArrays=%llu\n",
+    printf("xcrdapi: GetStats [recorded] openFiles=%llu createQueue=%llu "
+           "createStatusArray=%llu requestErrors=%llu\n",
            static_cast<unsigned long long>(g_open_file.calls),
            static_cast<unsigned long long>(g_create_queue.calls + g_create_queue1.calls),
-           static_cast<unsigned long long>(g_create_status.calls));
+           static_cast<unsigned long long>(g_create_status.calls),
+           static_cast<unsigned long long>(g_queue_errors));
     fflush(stdout);
 }
 
@@ -552,7 +556,7 @@ HRESULT queue_qi(DStorageQueue* self, const GUID* riid, void** out) {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (guid_eq(IID_IDStorageQueueX, *riid) || guid_eq(IID_IDStorageQueueX1, *riid) ||
-        guid_eq(IID_IUnknown_, *riid)) {
+        guid_eq(IID_IDStorageQueueX2, *riid) || guid_eq(IID_IUnknown_, *riid)) {
         *out = self;
         InterlockedIncrement(&self->refs);
         return S_OK;
@@ -662,6 +666,7 @@ void queue_submit(DStorageQueue* self) {
         case kRequest:
             if (!op.cancelled) {
                 HRESULT hr = run_request(op.req);
+                if (FAILED(hr)) g_queue_errors++;
                 if (FAILED(hr) && SUCCEEDED(pending_hr)) pending_hr = hr;
                 if (FAILED(hr) && self->error_event) SetEvent(self->error_event);
             }
@@ -679,12 +684,19 @@ void queue_submit(DStorageQueue* self) {
         case kSignal:
             if (op.fence) {
                 // A fence is a device object; it is the title's own, so signalling
-                // it is the real thing, not a modelled one.
+                // it is the real thing, not a modelled one. ID3D12Fence's vtable is
+                // IUnknown{0,1,2} + GetCompletedValue{3}, SetEventOnCompletion{4},
+                // Signal{5} -- Signal is 5, not an invented offset.
                 using SignalFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, UINT64);
                 auto** vt = *reinterpret_cast<void***>(op.fence);
-                reinterpret_cast<SignalFn>(vt[3 + 6])(op.fence, op.value);  // ID3D12Fence::Signal
+                reinterpret_cast<SignalFn>(vt[5])(op.fence, op.value);  // ID3D12Fence::Signal
                 op.fence->Release();
             }
+            break;
+        case kEvent:
+            // EnqueueSetEvent's contract: set it when everything before it is done,
+            // which on a serialized queue is now.
+            if (op.event) SetEvent(op.event);
             break;
         }
     }
@@ -710,15 +722,72 @@ void queue_retrieve_error(DStorageQueue* self, void* record) {
     if (record) memset(record, 0, 32);   // DSTORAGE_ERROR_RECORD: no failure to report
     (void)self;
 }
+// The header's INFO layouts, mirrored with the padding the compiler will insert:
+// DSTORAGE_QUEUE_DESC is 24 bytes (u64 SourceType, u16 Capacity, i8 Priority,
+// 5 bytes pad, Name*). INFO appends two u16s -> 32 (28 rounded up to the struct's
+// 8-byte alignment). DESC1 appends a u64 Options -> 32, INFO1 -> 40. Writing at
+// raw +16/+20 (the old code) landed inside Name*.
+struct DsQueueDesc {
+    UINT64 SourceType;
+    UINT16 Capacity;
+    INT8 Priority;
+    const char* Name;
+};
+struct DsQueueInfo {
+    DsQueueDesc Desc;
+    UINT16 EmptySlotCount;
+    UINT16 RequestCountUntilAutoSubmit;
+};
+struct DsQueueDesc1 {
+    UINT64 SourceType;
+    UINT16 Capacity;
+    INT8 Priority;
+    const char* Name;
+    UINT64 Options;
+};
+struct DsQueueInfo1 {
+    DsQueueDesc1 Desc;
+    UINT16 EmptySlotCount;
+    UINT16 RequestCountUntilAutoSubmit;
+};
+static_assert(sizeof(DsQueueDesc) == 24, "DSTORAGE_QUEUE_DESC layout drifted");
+static_assert(sizeof(DsQueueInfo) == 32, "DSTORAGE_QUEUE_INFO layout drifted");
+static_assert(sizeof(DsQueueDesc1) == 32, "DSTORAGE_QUEUE_DESC1 layout drifted");
+static_assert(sizeof(DsQueueInfo1) == 40, "DSTORAGE_QUEUE_INFO1 layout drifted");
+
 void queue_query(DStorageQueue* self, void* info) {
     if (!info) return;
-    // DSTORAGE_QUEUE_INFO { DSTORAGE_QUEUE_DESC desc; UINT32 empty; UINT32 pending; }
-    auto* bytes = static_cast<unsigned char*>(info);
-    memset(bytes, 0, 32);
-    *reinterpret_cast<UINT32*>(bytes + 0) = self->source_type;
-    *reinterpret_cast<UINT16*>(bytes + 4) = self->capacity;
-    *reinterpret_cast<UINT32*>(bytes + 16) = self->capacity - self->count;
-    *reinterpret_cast<UINT32*>(bytes + 20) = self->count;
+    auto* out = static_cast<DsQueueInfo*>(info);
+    memset(out, 0, sizeof(*out));
+    out->Desc.SourceType = self->source_type;
+    out->Desc.Capacity = self->capacity;
+    out->Desc.Name = self->name;   // the desc the queue was created with
+    // The reserved slot (capacity - 1) is what makes full and empty distinguishable.
+    out->EmptySlotCount = static_cast<UINT16>(self->capacity - self->count);
+    out->RequestCountUntilAutoSubmit = static_cast<UINT16>(self->count);
+}
+
+// X2's addition: same information with the auto-submit flag's struct.
+void queue_query1(DStorageQueue* self, void* info) {
+    if (!info) return;
+    auto* out = static_cast<DsQueueInfo1*>(info);
+    memset(out, 0, sizeof(*out));
+    out->Desc.SourceType = self->source_type;
+    out->Desc.Capacity = self->capacity;
+    out->Desc.Name = self->name;
+    out->Desc.Options = 0;      // auto submit is never disabled here
+    out->EmptySlotCount = static_cast<UINT16>(self->capacity - self->count);
+    out->RequestCountUntilAutoSubmit = static_cast<UINT16>(self->count);
+}
+
+// X1's addition. The event is set by Submit when everything enqueued before it
+// has run, which is the same contract as the fence signal.
+void queue_enqueue_set_event(DStorageQueue* self, HANDLE handle) {
+    if (!self || self->closed || !handle) return;
+    PendingOp op{};
+    op.kind = kEvent;
+    op.event = handle;
+    if (!push_op(self, op)) printf("xcrdapi: queue: out of memory enqueueing an event\n");
 }
 
 void init_vtables() {
@@ -758,6 +827,8 @@ void init_vtables() {
     QUEUE_VTBL[9] = reinterpret_cast<const void*>(&queue_error_event);
     QUEUE_VTBL[10] = reinterpret_cast<const void*>(&queue_retrieve_error);
     QUEUE_VTBL[11] = reinterpret_cast<const void*>(&queue_query);
+    QUEUE_VTBL[12] = reinterpret_cast<const void*>(&queue_enqueue_set_event);
+    QUEUE_VTBL[13] = reinterpret_cast<const void*>(&queue_query1);
 }
 
 Factory& factory() {

@@ -12,4 +12,9 @@
 add_library(gameinput SHARED src/gameinput.cpp)
 target_link_libraries(gameinput PRIVATE kernel32)
 scarab_configure_shared(gameinput "${CMAKE_CURRENT_SOURCE_DIR}/gameinput.def")
+# The title imports GameInput.dll with that casing. Built lowercase (gameinput.dll)
+# the launcher's explicit-path lookup misses it on a case-sensitive filesystem, and
+# the name then resolves to Wine's builtin stub instead -- which answers ordinal 1
+# with S_OK and a NULL IGameInput, crashing the title in its cached-singleton init.
+set_target_properties(gameinput PROPERTIES OUTPUT_NAME "GameInput")
 scarab_strict_warnings(gameinput)

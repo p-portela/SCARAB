@@ -67,7 +67,9 @@ extern "C" void UninitializeApiImpl(void) {}
 // The other families name their slots from the recovered tables and refuse them
 // by name -- nothing they expose is a fake, and nothing claims behavior that is
 // not implemented.
-// shortcut: XUSER / XSYSTEM / XGAME / XNETWORKING refuse every slot. Upgrade:
+// shortcut: XUSER / XSYSTEM / XGAME / XNETWORKING refuse every slot except the
+// three identity/hint answers below. Upgrade: implement the rest as the title
+// reaches them -- each refusal is logged by name, so the list is a work queue.
 // serve the queries (console id, user identity) when a title needs them to boot.
 struct Method;   // recovered slot table entry; defined below
 
@@ -988,6 +990,115 @@ static bool queue_is_current_thread(void* handle) {
 }
 
 // Dispatch for one family slot: name it, then either serve it or refuse it.
+// -------------------------------------------------------------------------
+//  Identity and connectivity: the calls the title makes before it can get anywhere
+// -------------------------------------------------------------------------
+// These refused, and a refusal is not survivable here. Measured: the title asserts
+// on the failed HRESULT (its own int3 at <title>+0x5925915, which --skip-asserts
+// steps over) and then reads the out-parameter it was never given -- a null deref
+// at <title>+0x5925903 with rcx=0, stack through xgameruntime!+0x5a0f8, and a
+// minidump on T:. So they are answered with stand-ins that are *honest* about being
+// stand-ins: this tree carries no title identity and no live sandbox, so the values
+// say so rather than pretending.
+//
+//   XGameGetXboxTitleId         uint32_t*, fourcc 'SCAR' -- obviously not the title's
+//   XSystemGetXboxLiveSandboxId "RETAIL", the value an offline console reports
+//   XNetworkingGetConnectivityHint  offline: level None, cost Unknown, initialised
+
+static const uint32_t kStandInTitleId = 0x53434152u;   // 'SCAR'
+
+static HRESULT title_id_call(void* out) {
+    if (!out) return E_POINTER;
+    *static_cast<uint32_t*>(out) = kStandInTitleId;
+    // A stand-in that cannot be mistaken for the real id is worth the line: it will
+    // show up in logs and dumps of anything keyed on it.
+    printf("xgameruntime: XGameGetXboxTitleId -> 0x%08x (stand-in: 'SCAR')\n",
+           kStandInTitleId);
+    fflush(stdout);
+    return S_OK;
+}
+
+static HRESULT sandbox_id_call(void* sizeArg, void* bufferArg, void* usedArg) {
+    const size_t size = static_cast<size_t>(reinterpret_cast<uintptr_t>(sizeArg));
+    char* buffer = static_cast<char*>(bufferArg);
+    size_t* used = static_cast<size_t*>(usedArg);
+    static const char kSandbox[] = "RETAIL";          // reported size counts the NUL
+    const size_t need = sizeof(kSandbox);
+    if (used) *used = need;
+    if (!buffer || size < need) {
+        printf("xgameruntime: XSystemGetXboxLiveSandboxId -> buffer too small (%zu < %zu)\n",
+               size, need);
+        fflush(stdout);
+        return HRESULT_FROM_WIN32(122);               // ERROR_INSUFFICIENT_BUFFER
+    }
+    for (size_t i = 0; i < need; ++i) buffer[i] = kSandbox[i];
+    printf("xgameruntime: XSystemGetXboxLiveSandboxId -> \"%s\" (stand-in: no live sandbox)\n",
+           kSandbox);
+    fflush(stdout);
+    return S_OK;
+}
+
+static HRESULT connectivity_hint_call(void* out) {
+    if (!out) return E_POINTER;
+    // XNetworkingConnectivityHint, gen9/XNetworking.h: level, cost, interface type,
+    // then four bools that the header packs into one more dword.
+    struct Hint {
+        uint32_t level;          // None = 1
+        uint32_t cost;           // Unknown = 0
+        uint32_t interfaceType;  // 0: no interface
+        uint8_t initialized, approachingDataLimit, overDataLimit, roaming;
+    };
+    Hint hint{1u, 0u, 0u, 1u, 0u, 0u, 0u};
+    *static_cast<Hint*>(out) = hint;
+    printf("xgameruntime: XNetworkingGetConnectivityHint -> offline (None/Unknown, initialised)\n");
+    fflush(stdout);
+    return S_OK;
+}
+
+// -------------------------------------------------------------------------
+//  User change events: a registration that exists but never fires
+// -------------------------------------------------------------------------
+// XUSER slots 33 and 34. Refusing the registration is what stopped the title
+// next: after the refusal it asserts on the failed HRESULT (its own int3 at
+// <title>+0x5925915, stepped over by --skip-asserts) and then reads the token it
+// was never given -- a null deref at <title>+0x5925903 with rcx=0.
+//
+// There are no user changes on this host: GameInput reports one phantom pad, no
+// sign-in, no profile switching. So the honest shape is a real registration with
+// a real token and a callback that is never invoked, not a refusal.
+// XTaskQueueRegistrationToken is a bare uint64_t (gen9/XTaskQueue.h:78), which is
+// why the token goes out as one word and comes back by value.
+
+static const uint64_t kUserChangeToken = 0x53434152u;   // 'SCAR'
+
+static HRESULT user_register_change_event(void* queue, void* context, void* callback,
+                                          void* tokenOut) {
+    if (!tokenOut) return E_POINTER;
+    (void)queue;
+    (void)context;
+    (void)callback;
+    *static_cast<uint64_t*>(tokenOut) = kUserChangeToken;
+    printf("xgameruntime: XUserRegisterForChangeEvent -> token 0x%llx (registered; no user "
+           "changes on this host, so it never fires)\n",
+           static_cast<unsigned long long>(kUserChangeToken));
+    fflush(stdout);
+    return S_OK;
+}
+
+static bool user_unregister_change_event(void* token) {
+    const uint64_t value = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(token));
+    if (value == kUserChangeToken) {
+        printf("xgameruntime: XUserUnregisterForChangeEvent -> true (the token this stub "
+               "handed out)\n");
+        fflush(stdout);
+        return true;
+    }
+    printf("xgameruntime: XUserUnregisterForChangeEvent -> false (token 0x%llx is not ours)\n",
+           static_cast<unsigned long long>(value));
+    fflush(stdout);
+    return false;
+}
+
 static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void* a3,
                             void* a4, void* a5) {
     const char* name = self->methods ? method_name(self->methods, self->n_methods, slot) : nullptr;
@@ -1028,6 +1139,13 @@ static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void*
         default: break;
         }
     }
+    // Identity && connectivity, keyed on the family's own slot table rather than on
+    // its name string: a family object is defined by the table it was built with.
+    if (self->methods == kGameMethods && slot == 3) return title_id_call(a1);
+    if (self->methods == kSystemMethods && slot == 4) return sandbox_id_call(a1, a2, a3);
+    if (self->methods == kNetworkingMethods && slot == 15) return connectivity_hint_call(a1);
+    if (self->methods == kUserMethods && slot == 33)
+        return user_register_change_event(a1, a2, a3, a4);
     printf("xgameruntime: %s::%s (slot offset 0x%02x) -> E_NOTIMPL\n",
            self->name ? self->name : "?", name ? name : "unmapped", slot * 8);
     fflush(stdout);
@@ -1039,6 +1157,8 @@ static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void*
 // byte of the HRESULT -- a true that looks like false. These have their own
 // thunks, and a refusal is still logged by name.
 static bool gdk_dispatch_bool(GdkObject* self, int slot, void* a1, void* a2, void* a3) {
+    if (self->methods == kUserMethods && slot == 34)
+        return user_unregister_change_event(a1);
     if (slot == 16) return queue_dispatch(a1, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)),
                                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a3)));
     if (slot == 25) return queue_get_process(reinterpret_cast<void**>(a1));
