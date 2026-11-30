@@ -111,7 +111,12 @@ SCARAB_XG_REFUSE(XGValidateDescriptor)
 // ---------------------------------------------------------------------------
 extern "C" uint8_t WINAPI XGValidateDepthStencilSwizzleMode(uint64_t, uint64_t,
                                                             uint32_t mode) {
-    return static_cast<uint8_t>(scarab_validate_depth_stencil_swizzle_mode(mode) == 0);
+    // The vendor's convention is 0 = valid, non-zero = refused (it returns 5);
+    // the port is 0 / -1, so pass it through unchanged. Converting to a boolean
+    // would make every valid mode read as a failure to a caller testing == 0.
+    // Gate G9 normalises both sides to a boolean, so it cannot see that -- the
+    // exported entries are compared against the vendor directly instead.
+    return static_cast<uint8_t>(scarab_validate_depth_stencil_swizzle_mode(mode));
 }
 
 extern "C" uint32_t WINAPI XGComputeOptimalSwizzleMode(int param_1, int param_2,

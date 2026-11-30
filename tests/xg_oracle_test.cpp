@@ -147,6 +147,56 @@ int main(int argc, char** argv) {
         check(hr_ok && out_ok, "XGComputeTileShape", hr_ok ? 1 : 0, out_ok ? 1 : 0, 0);
     }
 
+    // --- the exported shim itself, not just the ports ------------------------
+    // Everything above calls the ports in memory_adapter.cpp. That is not what
+    // the title loads: the exported entry points carry the vendor's positional
+    // argument order and its return convention. Compare them against the vendor
+    // directly, so an adapter that disagrees cannot hide behind the ports being
+    // right -- which is exactly how the validation adapter came to answer a
+    // boolean where the vendor answers 0 for valid and non-zero for refused.
+    if (argc > 2) {
+        HMODULE shim = LoadLibraryA(argv[2]);
+        if (!shim) {
+            printf("FAIL cannot load the built shim '%s'\n", argv[2]);
+            fails++;
+        } else {
+            static const char* names[] = {
+                "XGComputeBufferLayout", "XGComputeOptimalDepthStencilSwizzleMode",
+                "XGComputeOptimalSwizzleMode", "XGComputeTexture1DLayout",
+                "XGComputeTexture2DLayout", "XGComputeTexture3DLayout", "XGComputeTileShape",
+                "XGCreateBVHComputer", "XGCreateBVHComputer2", "XGCreateTexture1DComputer",
+                "XGCreateTexture2DComputer", "XGCreateTexture3DComputer",
+                "XGCreateTextureComputer", "XGCreateTextureComputerFromDescriptor",
+                "XGDecodeDCC", "XGDecodeDCCSurface", "XGEnableExclusiveLocking", "XGEncodeDCC",
+                "XGEnterExclusiveLock", "XGInitializeLibrary", "XGLeaveExclusiveLock",
+                "XGSetHardwareVersion", "XGShuffleTextureBufferForDirectStorage",
+                "XGSuggestSwizzleMode", "XGTerminateLibrary",
+                "XGValidateDepthStencilSwizzleMode", "XGValidateDescriptor",
+            };
+            int missing = 0, bad = 0;
+            for (const char* n : names)
+                if (!GetProcAddress(shim, n)) { printf("   missing export: %s\n", n); missing++; }
+            check(missing == 0, "the built xg_xs.dll exports every name the vendor does",
+                  missing, 0, 0);
+
+            auto shim_validate =
+                (PFN_Validate)GetProcAddress(shim, "XGValidateDepthStencilSwizzleMode");
+            for (uint32_t m : modes)
+                if ((shim_validate(0, 0, m) == 0) != (validate(0, 0, m) == 0)) bad++;
+            check(bad == 0,
+                  "exported XGValidateDepthStencilSwizzleMode: valid/refused matches the vendor",
+                  bad, 0, 0);
+
+            auto shim_optimal =
+                (PFN_Optimal)GetProcAddress(shim, "XGComputeOptimalSwizzleMode");
+            bad = 0;
+            for (auto& t : tuples)
+                if (shim_optimal(t.layout, 0, t.w, t.h, 0, 0, t.flags, 0) !=
+                    optimal(t.layout, 0, t.w, t.h, 0, 0, t.flags, 0)) bad++;
+            check(bad == 0, "exported XGComputeOptimalSwizzleMode matches the vendor", bad, 0, 0);
+        }
+    }
+
     printf(fails == 0 ? "RESULT: PASS\n" : "RESULT: FAIL\n");
     return fails;
 }

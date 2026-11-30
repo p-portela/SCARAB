@@ -139,9 +139,15 @@ target_include_directories(xg_oracle_test PRIVATE
 target_link_libraries(xg_oracle_test PRIVATE scarab_memory_adapter kernel32 user32)
 scarab_configure_exe(xg_oracle_test)
 
+# The built shim is passed as a third argument: the ports compared above live in
+# memory_adapter.cpp, but what the title loads is the exported entry points, and
+# those carry the vendor's positional argument order and return convention.
+# Comparing them against the vendor directly is what caught the validation
+# adapter answering a boolean where the vendor answers 0/non-zero.
+add_dependencies(xg_oracle_test xg_xs)
 add_test(NAME G9_xg_oracle
   COMMAND ${_launch} "$<TARGET_FILE:xg_oracle_test>"
-          "${SCARAB_VENDOR}/x64_dx12/xg_xs.dll")
+          "${SCARAB_VENDOR}/x64_dx12/xg_xs.dll" "$<TARGET_FILE:xg_xs>")
 set_tests_properties(G9_xg_oracle PROPERTIES
   SKIP_RETURN_CODE 77
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:xg_oracle_test>")
