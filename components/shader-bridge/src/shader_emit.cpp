@@ -492,9 +492,19 @@ const char* special_scalar(unsigned code) {
 
 bool writes_discard(unsigned code) { return code == 125; }   // null dst
 
-std::string sgpr(unsigned index, const std::map<unsigned, std::string>& scalars) {
+const bool kMaskData = true;      // EXEC/VCC modelled as a pair of dwords
+
+std::string sgpr(unsigned index, const std::map<unsigned, std::string>& scalars,
+                 bool allow_mask = false) {
     if (const char* name = special_scalar(index)) {
         if (index == 125) return "0u";
+        if (allow_mask && (index == 126 || index == 127 || index == 106 || index == 107)) {
+            const auto m = scalars.find(index);
+            if (m == scalars.end())
+                refuse("%s read before a modelled instruction writes it (a lane mask "
+                       "is data only once something wrote it)", name);
+            return m->second;
+        }
         refuse("%s is not scalar data: reading it needs the lane-mask model the "
                "emitted subset does not have", name);
     }
@@ -512,14 +522,14 @@ std::string sgpr(unsigned index, const std::map<unsigned, std::string>& scalars)
 // 256+ vgpr.
 std::string operand(uint32_t code, const std::map<unsigned, std::string>& regs,
                     const std::map<unsigned, std::string>& scalars,
-                    long long literal = -1) {
+                    long long literal = -1, bool allow_mask = false) {
     if (code == 0xFFu) {                       // the literal dword after the instruction
         if (literal < 0) refuse("a literal operand with no dword after it");
         char buf[16];
         std::snprintf(buf, sizeof(buf), "0x%08llxu", (unsigned long long)literal);
         return buf;
     }
-    if (code < 128) return sgpr(code, scalars);
+    if (code < 128) return sgpr(code, scalars, allow_mask);
     const int n = inline_int(code);
     if (n >= 0) {
         char buf[16];
@@ -539,9 +549,13 @@ std::string operand(uint32_t code, const std::map<unsigned, std::string>& regs,
 Body emit_body(const std::vector<uint32_t>& in) {
     const std::vector<uint32_t> words = strip_record(in);
     std::map<unsigned, std::string> regs;
-    std::map<unsigned, std::string> scalars;
+    // EXEC at entry is every lane enabled: the ISA's state, not a guess. It is
+    // carried as data so a save/restore round-trip survives; predication is not
+    // honoured, and the note below says so.
+    std::map<unsigned, std::string> scalars{{126, "0xFFFFFFFFu"}, {127, "0xFFFFFFFFu"}};
     Body out;
     bool have_output = false;
+    bool mask_data = false;
     unsigned scalar_ops = 0;
 
     // The instruction's ordinal, for the refusal. "instruction 412/620" is the
@@ -664,10 +678,63 @@ Body emit_body(const std::vector<uint32_t>& in) {
                        "the stream that executes", nm.c_str(), idx, total);
             const unsigned sdst = (w >> 16) & 0x7Fu;
             if (writes_discard(sdst)) { i += len; continue; }
-            if (special_scalar(sdst))
+            // A mask register is data here (EXEC/VCC are carried as pairs), so a
+            // write to one is allowed and the scope note is emitted.
+            if (sdst == 106u || sdst == 107u || sdst == 126u || sdst == 127u) mask_data = true;
+            else if (special_scalar(sdst))
                 refuse("writing %s is not modelled: it is a lane mask or a non-data "
                        "register, not scalar data", special_scalar(sdst));
             if (!std::strcmp(fam, "SOPC")) { ++scalar_ops; i += len; continue; }
+            // 64-bit scalar ops are two 32-bit halves: bitwise work is per-bit, so
+            // the pair carries it exactly. EXEC and VCC are the pairs at 126/127
+            // and 106/107, which is what a mask write becomes here.
+            {
+                static const struct { const char* name; const char* expr; } kPair[] = {
+                    {"S_MOV_B64", "{0}"}, {"S_NOT_B64", "~({0})"},
+                    {"S_AND_B64", "({0} & {1})"}, {"S_OR_B64", "({0} | {1})"},
+                    {"S_XOR_B64", "({0} ^ {1})"}, {"S_NAND_B64", "~({0} & {1})"},
+                    {"S_NOR_B64", "~({0} | {1})"}, {"S_XNOR_B64", "~({0} ^ {1})"},
+                    {"S_ANDN2_B64", "({0} & ~({1}))"}, {"S_ORN2_B64", "({0} | ~({1}))"},
+                };
+                static const struct { const char* name; const char* op; } kSave[] = {
+                    {"S_AND_SAVEEXEC_B64", "&"}, {"S_OR_SAVEEXEC_B64", "|"},
+                    {"S_XOR_SAVEEXEC_B64", "^"},
+                };
+                const char* pair = nullptr;
+                for (const auto& e : kPair) if (nm == e.name) pair = e.expr;
+                const char* save = nullptr;
+                for (const auto& e : kSave) if (nm == e.name) save = e.op;
+                if (pair || save) {
+                    if (save) {
+                        if (sdst == 126u || sdst > 126u)
+                            refuse("%s at instruction %u/%u would overwrite the mask it "
+                                   "reads", nm.c_str(), idx, total);
+                        const uint32_t src = w & 0xFFu;
+                        const std::string a_lo = operand(src, regs, scalars, -1, kMaskData);
+                        const std::string a_hi = operand(src + 1, regs, scalars, -1, kMaskData);
+                        const std::string old_lo = sgpr(126, scalars, kMaskData);
+                        const std::string old_hi = sgpr(127, scalars, kMaskData);
+                        scalars[126] = "(" + old_lo + " " + save + " " + a_lo + ")";
+                        scalars[127] = "(" + old_hi + " " + save + " " + a_hi + ")";
+                        scalars[sdst] = old_lo;
+                        scalars[sdst + 1] = old_hi;
+                    } else {
+                        const bool two = std::strstr(pair, "{1}") != nullptr;
+                        for (unsigned half = 0; half < 2; ++half) {
+                            std::vector<std::string> args;
+                            args.push_back(operand((w & 0xFFu) + half, regs, scalars, -1, kMaskData));
+                            if (two)
+                                args.push_back(operand(((w >> 8) & 0xFFu) + half, regs,
+                                                       scalars, -1, kMaskData));
+                            scalars[sdst + half] = apply_expr(pair, args, nullptr);
+                        }
+                    }
+                    if ((sdst >= 106 && sdst <= 107) || (sdst >= 126 && sdst <= 127))
+                        mask_data = true;
+                    i += len;
+                    continue;
+                }
+            }
             const bool sop2 = !std::strcmp(fam, "SOP2");
             const bool sop1 = !std::strcmp(fam, "SOP1");
             const unsigned op = sop1 ? sop1_opcode(w) : (sop2 ? sop2_opcode(w) : sopk_opcode(w));
@@ -690,7 +757,7 @@ Body emit_body(const std::vector<uint32_t>& in) {
             }
             std::vector<std::string> args;
             for (unsigned k = 0; k < entry->arity; ++k)
-                args.push_back(operand(srcs[k], regs, scalars, literal));
+                args.push_back(operand(srcs[k], regs, scalars, literal, kMaskData));
             scalars[sdst] = apply_expr(entry->expr, args, imm);
             i += len;
             continue;
@@ -700,6 +767,13 @@ Body emit_body(const std::vector<uint32_t>& in) {
     }
 
     if (!have_output) refuse("no export: the shader would write nothing");
+    if (mask_data) {
+        // Honest scope: the mask is carried as a 64-bit value, but the emitted
+        // subset never predicates on it; a producer of a real mask (v_cmp/v_cmpx)
+        // is unmodelled and refused, and so is every branch.
+        out.lines.insert(out.lines.begin(),
+                         "// exec/vcc carried as data: per-lane predication is not honoured");
+    }
     if (scalar_ops) {
         // A recorded divergence, stated where it applies rather than in a log.
         char note[160];

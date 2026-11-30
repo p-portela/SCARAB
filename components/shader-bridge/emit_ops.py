@@ -125,6 +125,29 @@ EXPRS = {
 }
 
 
+# 64-bit scalar ops are modelled as their two 32-bit halves: bitwise work is
+# per-bit, so (lo, hi) pairs carry it exactly. This is also how EXEC and VCC stop
+# being a wall -- they are just the pairs at 126/127 and 106/107.
+PAIR_BITWISE = {
+    "S_MOV_B64": "{0}",
+    "S_NOT_B64": "~({0})",
+    "S_AND_B64": "({0} & {1})",
+    "S_OR_B64": "({0} | {1})",
+    "S_XOR_B64": "({0} ^ {1})",
+    "S_NAND_B64": "~({0} & {1})",
+    "S_NOR_B64": "~({0} | {1})",
+    "S_XNOR_B64": "~({0} ^ {1})",
+    "S_ANDN2_B64": "({0} & ~({1}))",
+    "S_ORN2_B64": "({0} | ~({1}))",
+}
+
+# The saveexec forms read the old EXEC into sdst and then update EXEC itself.
+SAVEEXEC = {"S_AND_SAVEEXEC_B64": "&", "S_OR_SAVEEXEC_B64": "|",
+            "S_XOR_SAVEEXEC_B64": "^"}
+
+EXEC_LO, EXEC_HI = 126, 127
+
+
 def arity_of(template):
     """How many sources a template reads."""
     n = 1 if "{0}" in template else 0

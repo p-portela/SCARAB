@@ -210,10 +210,14 @@ def emit_body(words):
     """
     words = rc.strip_record(words)
     regs = {}
-    scalars = {}
+    # EXEC at entry is every lane enabled: that is the ISA's state, not a guess.
+    # Modelling it as data means the mask a shader saves and restores is carried
+    # correctly; it does not mean predication is honoured (see the note below).
+    scalars = {emit_ops.EXEC_LO: "0xFFFFFFFFu", emit_ops.EXEC_HI: "0xFFFFFFFFu"}
     lines = []
     output = None
     scalar_ops = 0
+    mask_data = False
     total = 1 + sum(1 for _ in rc.walk(words))
     for idx, (i, _, fam) in enumerate(rc.walk(words), 1):
         w = words[i]
@@ -272,10 +276,38 @@ def emit_body(words):
                 raise EmitterError("%s at instruction %d/%d is control flow: a taken "
                                    "branch is not the stream that executes" % (nm, idx, total))
             sdst = (w >> 16) & 0x7F
-            if _scalar_dst(sdst) is None:      # writing null discards
+            if _scalar_dst(sdst, allow_mask=True) is None:   # writing null discards
                 continue
+            if sdst in (106, 107, 126, 127):   # a mask register: its value is data
+                mask_data = True
             if fam == "SOPC":                  # writes SCC only: recorded
                 scalar_ops += 1
+                continue
+            # 64-bit scalar ops are two 32-bit halves. EXEC and VCC live here, so
+            # this is what a mask write becomes: a value, not a wall.
+            if nm in emit_ops.PAIR_BITWISE or nm in emit_ops.SAVEEXEC:
+                if nm in emit_ops.SAVEEXEC:
+                    if sdst == emit_ops.EXEC_LO or sdst > 126:
+                        raise EmitterError("%s at instruction %d/%d would overwrite the "
+                                           "mask it reads" % (nm, idx, total))
+                    src = w & 0xFF
+                    a_lo = _operand(src, regs, scalars, allow_mask=True)
+                    a_hi = _operand(src + 1, regs, scalars, allow_mask=True)
+                    old_lo = _sgpr(emit_ops.EXEC_LO, scalars, allow_mask=True)
+                    old_hi = _sgpr(emit_ops.EXEC_HI, scalars, allow_mask=True)
+                    op = emit_ops.SAVEEXEC[nm]
+                    scalars[emit_ops.EXEC_LO] = "(%s %s %s)" % (old_lo, op, a_lo)
+                    scalars[emit_ops.EXEC_HI] = "(%s %s %s)" % (old_hi, op, a_hi)
+                    scalars[sdst], scalars[sdst + 1] = old_lo, old_hi
+                else:
+                    template = emit_ops.PAIR_BITWISE[nm]
+                    src = [w & 0xFF] if "{1}" not in template else [w & 0xFF, (w >> 8) & 0xFF]
+                    for half in (0, 1):
+                        args = [_operand(c + half, regs, scalars, allow_mask=True)
+                                for c in src]
+                        scalars[sdst + half] = emit_ops.apply(template, args)
+                if 106 <= sdst <= 107 or 126 <= sdst <= 127:
+                    mask_data = True
                 continue
             op = _SOP_OPCODE[fam](w)
             entry = _OP_TABLE.get((fam, op))
@@ -293,7 +325,8 @@ def emit_body(words):
             imm = None
             if fam == "SOPK":      # a 16-bit immediate in the low half
                 imm = (w & 0xFFFF) - 0x10000 if (w & 0x8000) else (w & 0xFFFF)
-            args = [_operand(c, regs, scalars, lit) for c in srcs[:arity]]
+            args = [_operand(c, regs, scalars, lit, allow_mask=True)
+                    for c in srcs[:arity]]
             scalars[sdst] = emit_ops.apply(template, args,
                                            None if imm is None else "%d" % imm)
             continue
@@ -303,6 +336,11 @@ def emit_body(words):
 
     if output is None:
         raise EmitterError("no export: the shader would write nothing")
+    if mask_data:
+        # Honest scope: the mask is carried as a 64-bit value, but the emitted
+        # subset never predicates on it, so a shader that branches on it is
+        # refused elsewhere (VCC producers are unmodelled, branches are refused).
+        lines.insert(0, "// exec/vcc carried as data: per-lane predication is not honoured")
     if scalar_ops:
         # A recorded divergence, stated where it applies rather than in a log.
         lines.insert(0, "// %d scalar-register op(s) recorded, not honoured: they "
@@ -333,24 +371,33 @@ def _vgpr(index, regs):
     return regs[index]
 
 
-def _scalar_dst(index):
-    """None when writing this scalar dst discards (null), else the name to key
-    on; a special code refuses by name because it is not general data."""
+def _scalar_dst(index, allow_mask=False):
+    """None when writing this scalar dst discards (null), else the key to store
+    under; a special code refuses by name unless it is a mask, which is data."""
     kind, name = rc.scalar_operand(index) or (None, None)
     if kind is None:
         raise EmitterError("scalar dst code 0x%02x is not a register" % index)
     if name == "null":
         return None
+    if kind == "special" and allow_mask and index in (106, 107, 126, 127):
+        return index
     if kind == "special":
         raise EmitterError("writing %s is not modelled: it is a lane mask or a "
                            "non-data register, not scalar data" % name)
     return name
 
 
-def _sgpr(index, scalars):
+def _sgpr(index, scalars, allow_mask=False):
     kind, name = rc.scalar_operand(index)
     if kind == "special" and name == "null":
         return "0u"
+    if kind == "special" and allow_mask and index in (126, 127, 106, 107):
+        # EXEC and VCC are 64-bit masks: modelled as data here, in two halves.
+        if index not in scalars:
+            raise EmitterError("%s read before a modelled instruction writes it "
+                               "(a lane mask is data only once something wrote it)"
+                               % name)
+        return scalars[index]
     if kind == "special":
         raise EmitterError("%s is not scalar data: reading it needs the lane-mask "
                            "model the emitted subset does not have" % name)
@@ -361,7 +408,7 @@ def _sgpr(index, scalars):
     return scalars[index]
 
 
-def _operand(code, regs, scalars, lit=None):
+def _operand(code, regs, scalars, lit=None, allow_mask=False):
     """A source operand: an SGPR, an inline integer, or a written vgpr.
 
     The three spaces are distinct in the encoding: 0..127 SGPR, 128..192 the
@@ -373,7 +420,7 @@ def _operand(code, regs, scalars, lit=None):
             raise EmitterError("a literal operand with no dword after it")
         return "0x%08xu" % lit
     if code < 128:
-        return _sgpr(code, scalars)
+        return _sgpr(code, scalars, allow_mask)
     if code >= 256:
         return _vgpr(code - 256, regs)
     n = rc.inline_int(code)
@@ -493,20 +540,13 @@ def selftest():
     # A special scalar code is not data. 126/127 are exec_lo/hi, so both reading
     # one and writing one must refuse by name -- "s126" would put a per-lane mask
     # into the body as a plain value, which is the silent-success bug this caught.
-    #   s_mov_b32 s2, exec_lo   (op 3, src0 = 126)
-    try:
-        emit_body([0xBE82037E, 0xF8001C0F, 0x02020202, S_ENDPGM])
-    except EmitterError as ex:
-        assert "exec_lo" in str(ex), ex
-    else:
-        raise AssertionError("reading exec_lo must be refused by name")
-    #   s_mov_b32 exec_lo, 0    (op 3, sdst = 126)
-    try:
-        emit_body([0xBE7E0380, 0xF8001C0F, 0x02020202, S_ENDPGM])
-    except EmitterError as ex:
-        assert "exec_lo" in str(ex), ex
-    else:
-        raise AssertionError("writing exec_lo must be refused by name")
+    # EXEC is data here: at entry it is every lane enabled, and a write is carried.
+    #   s_mov_b32 s2, exec_lo ; v_mov_b32 v2, s2
+    lines, _ = emit_body([0xBE82037E, 0x7E040202, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    assert lines[0] == "uint v2 = 0xFFFFFFFFu;", lines
+    #   s_mov_b32 exec_lo, 0 -- a mask write, carried, with its scope stated
+    lines, _ = emit_body([0xBEFE0380, 0x7E040280, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    assert "per-lane predication is not honoured" in lines[0], lines
     # null (125) is the one code that is usable: it reads 0 and discards writes
     lines, _ = emit_body([0x7E04027D, 0xF8001C0F, 0x02020202, S_ENDPGM])
     assert lines[0] == "uint v2 = 0u;", lines      # v_mov_b32 v2, null
