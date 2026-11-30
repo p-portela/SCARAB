@@ -61,6 +61,10 @@ static const GUID kIDStorageFactoryX =
     {0xfb3b54ac, 0xbf82, 0x463a, {0xb7, 0x77, 0x73, 0x19, 0x58, 0x37, 0x86, 0x4d}};
 static const GUID kIDStorageFileX =
     {0x43704f9f, 0x27c6, 0x4a9f, {0x88, 0x15, 0xd1, 0x65, 0x27, 0x89, 0x4d, 0xf4}};
+static const GUID kIDStorageQueueX =
+    {0xa3f6649a, 0x8c2c, 0x4b3a, {0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc}};
+static const GUID kIDStorageStatusArrayX =
+    {0xcd66d752, 0x2786, 0x44f7, {0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b}};
 static const GUID kIUnknown =
     {0x00000000, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 static const GUID kBogusIID =
@@ -69,6 +73,40 @@ static const GUID kBogusIID =
 // ---------------------------------------------------------------------------
 // A real file on disk, so "OpenFile is real" is testable by its bytes.
 // ---------------------------------------------------------------------------
+// Mirrors the console request layout the shim reads (gen9/dstorage_xs.h).
+union DsOptions {
+    struct {
+        UINT64 ZlibDecompress : 1;
+        UINT64 BcpackMode : 4;
+        UINT64 SwizzleMode : 16;
+        UINT64 DestinationIsPhysicalPages : 1;
+        UINT64 SourceType : 1;
+        UINT64 SourceIsPhysicalPages : 1;
+        UINT64 Reserved : 40;
+    };
+    UINT64 AsUINT64;
+};
+struct DsRequest {
+    DsOptions Options;
+    union { void* Destination; struct { ULONG_PTR* DestinationPageArray; UINT16 DestinationPageOffset; }; };
+    UINT32 DestinationSize;
+    union { struct { void* File; UINT64 FileOffset; }; void* Source;
+            struct { ULONG_PTR* SourcePageArray; UINT16 SourcePageOffset; }; };
+    UINT32 SourceSize;
+    UINT32 IntermediateSize;
+    UINT64 CancellationTag;
+    const char* Name;
+};
+
+typedef void (*EnqueueRequestFn)(void*, const DsRequest*);
+typedef void (*EnqueueStatusFn)(void*, void*, UINT32);
+typedef void (*SubmitFn)(void*);
+typedef void (*CancelFn)(void*, UINT64, UINT64);
+typedef void* (*ErrorEventFn)(void*);
+typedef unsigned long (*ReleaseFn)(void*);
+typedef bool (*StatusCompleteFn)(void*, UINT32);
+typedef long (*StatusResultFn)(void*, UINT32);
+
 static const char kBody[] = "SCARAB-G13: the bytes this gate wrote and read back.";
 static wchar_t g_path[MAX_PATH];
 static wchar_t g_missing[MAX_PATH];
@@ -143,19 +181,102 @@ int main(int argc, char** argv) {
     check(set_affinity(factory, 0xff) == S_OK,
           "slot 6 (SetCpuAffinity) accepts a mask");
 
-    // ---- the refused slots: named, E_NOTIMPL, out pointer nulled -----------
-    void* q = reinterpret_cast<void*>(0x1);
+    // ---- slot 3: a real queue, and the status array it completes against ---
+    void* q = nullptr;
     auto create_queue = reinterpret_cast<Slot3Fn>(vt[F_CREATE_QUEUE]);
-    check(create_queue(factory, nullptr, &kIUnknown, &q) == E_NOTIMPL && q == nullptr,
-          "slot 3 (CreateQueue) refuses with E_NOTIMPL and nulls the out pointer");
-    q = reinterpret_cast<void*>(0x1);
+    check(create_queue(factory, nullptr, &kIDStorageQueueX, &q) == S_OK && q != nullptr,
+          "slot 3 (CreateQueue) returns a real IDStorageQueueX");
+    void* queue_x1 = nullptr;
     auto create_queue1 = reinterpret_cast<Slot3Fn>(vt[F_CREATE_QUEUE1]);
-    check(create_queue1(factory, nullptr, &kIUnknown, &q) == E_NOTIMPL && q == nullptr,
-          "slot 10 (CreateQueue1, X2's own) refuses with E_NOTIMPL, out nulled");
-    q = reinterpret_cast<void*>(0x1);
+    check(create_queue1(factory, nullptr, &kIDStorageQueueX, &queue_x1) == S_OK && queue_x1 != nullptr,
+          "slot 10 (CreateQueue1, X2's own) returns the same real queue");
+    void* sa = nullptr;
     auto create_status = reinterpret_cast<CreateStatusFn>(vt[F_CREATE_STATUS]);
-    check(create_status(factory, 64, nullptr, &kIUnknown, &q) == E_NOTIMPL && q == nullptr,
-          "slot 5 (CreateStatusArray) refuses with E_NOTIMPL, out nulled");
+    check(create_status(factory, 64, "gate", &kIDStorageStatusArrayX, &sa) == S_OK && sa != nullptr,
+          "slot 5 (CreateStatusArray) returns a real IDStorageStatusArrayX");
+    auto qvt = *reinterpret_cast<void***>(q);
+    auto svt = *reinterpret_cast<void***>(sa);
+    auto enqueue_request = reinterpret_cast<EnqueueRequestFn>(qvt[3]);
+    auto enqueue_status = reinterpret_cast<EnqueueStatusFn>(qvt[4]);
+    auto submit = reinterpret_cast<SubmitFn>(qvt[6]);
+    auto cancel = reinterpret_cast<CancelFn>(qvt[7]);
+    auto queue_error_event = reinterpret_cast<ErrorEventFn>(qvt[9]);
+    auto status_complete = reinterpret_cast<StatusCompleteFn>(svt[3]);
+    auto status_result = reinterpret_cast<StatusResultFn>(svt[4]);
+
+    make_fixture();
+    auto open_file_q = reinterpret_cast<OpenFileFn>(vt[F_OPEN_FILE]);
+    void* qfile = nullptr;
+    check(open_file_q(factory, g_path, &kIDStorageFileX, &qfile) == S_OK && qfile != nullptr,
+          "OpenFile for the queue's source file succeeds");
+
+    // memory -> memory, then a status entry
+    char dst[8] = {};
+    DsRequest req{};
+    req.Options.SourceType = 1;
+    req.Destination = dst;
+    req.DestinationSize = sizeof(dst);
+    req.Source = const_cast<char*>("SCARAB!!");
+    req.SourceSize = sizeof(dst);
+    enqueue_request(q, &req);
+    enqueue_status(q, static_cast<void*>(sa), 0);
+    submit(q);
+    check(status_complete(sa, 0) && status_result(sa, 0) == S_OK,
+          "memory request completes and writes S_OK into the status array");
+    check(memcmp(dst, "SCARAB!!", sizeof(dst)) == 0, "the bytes really arrive in the destination");
+
+    // file -> memory at a non-zero offset
+    char part[5] = {};
+    DsRequest fq{};
+    fq.Options.SourceType = 0;
+    fq.Destination = part;
+    fq.DestinationSize = sizeof(part);
+    fq.File = qfile;
+    fq.FileOffset = 7;
+    fq.SourceSize = sizeof(part);
+    enqueue_request(q, &fq);
+    enqueue_status(q, static_cast<void*>(sa), 1);
+    submit(q);
+    check(status_result(sa, 1) == S_OK && memcmp(part, kBody + 7, sizeof(part)) == 0,
+          "file request reads the file's own bytes at the offset it names");
+    // the shim's file object owns the only handle; release it before the fixture
+    // is reopened below, or the next create sees a sharing violation
+    {
+        auto file_vt = *reinterpret_cast<void***>(qfile);
+        reinterpret_cast<ReleaseFn>(file_vt[2])(qfile);
+    }
+
+    // cancellation: a matching tag must skip the copy, and the status still lands
+    char untouched[4] = {1, 2, 3, 4};
+    DsRequest cq{};
+    cq.Options.SourceType = 1;
+    cq.Destination = untouched;
+    cq.DestinationSize = sizeof(untouched);
+    cq.Source = const_cast<char*>("XXXX");
+    cq.SourceSize = sizeof(untouched);
+    cq.CancellationTag = 0xAB;
+    enqueue_request(q, &cq);
+    cancel(q, 0xFF, 0xAB);
+    enqueue_status(q, static_cast<void*>(sa), 2);
+    submit(q);
+    check(status_result(sa, 2) == S_OK && untouched[0] == 1,
+          "a cancelled request completes without touching its destination");
+
+    // a request this shim cannot honour: named refusal, and the error event fires
+    char squeezed[4] = {};
+    DsRequest zq = {};
+    zq.Options.ZlibDecompress = 1;
+    zq.Destination = squeezed;
+    zq.DestinationSize = sizeof(squeezed);
+    zq.Source = const_cast<char*>("aaaa");
+    zq.SourceSize = sizeof(squeezed);
+    enqueue_request(q, &zq);
+    enqueue_status(q, static_cast<void*>(sa), 3);
+    submit(q);
+    check(status_result(sa, 3) == E_NOTIMPL,
+          "a compressed request is refused by the queue, not silently copied");
+    check(WaitForSingleObject(queue_error_event(q), 0) == WAIT_OBJECT_0,
+          "the refused request signals the queue's error event");
 
     // ---- slot 4: OpenFile, against a real file ----------------------------
     make_fixture();

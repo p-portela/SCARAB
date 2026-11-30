@@ -64,6 +64,12 @@ const GUID IID_IDStorageFactoryX1 = {
     0xc74c2a5b, 0x1e43, 0x46a5, {0xa2, 0x24, 0x91, 0x16, 0x35, 0x8e, 0x11, 0x18}};
 const GUID IID_IDStorageFactoryX2 = {
     0x62959d11, 0xd45f, 0x4884, {0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae}};
+const GUID IID_IDStorageQueueX = {
+    0xa3f6649a, 0x8c2c, 0x4b3a, {0x8b, 0x6e, 0x10, 0x18, 0x6a, 0x04, 0xb9, 0xbc}};
+const GUID IID_IDStorageQueueX1 = {
+    0x3c02cb0c, 0xc050, 0x4195, {0x99, 0xa1, 0xa1, 0xce, 0x94, 0xba, 0x33, 0xc5}};
+const GUID IID_IDStorageStatusArrayX = {
+    0xcd66d752, 0x2786, 0x44f7, {0x90, 0x70, 0xe2, 0xa6, 0xfd, 0xad, 0x3f, 0x1b}};
 
 // --------------------------------------------------------------- DSTORAGE_STATS
 // Transcribed from the console header; GetStats fills it with our own counts
@@ -234,6 +240,86 @@ HRESULT factory_qi(Factory* self, const GUID* riid, void** out) {
     return E_NOINTERFACE;
 }
 
+struct StatusEntry {
+    volatile LONG done;
+    LONG hr;
+};
+
+struct StatusArray {
+    const void** vtable;
+    LONG refs;
+    UINT32 capacity;
+    StatusEntry* entries;
+};
+
+const void* STATUS_VTBL[5];
+union DsRequestOptions {
+    struct {
+        UINT64 ZlibDecompress : 1;
+        UINT64 BcpackMode : 4;
+        UINT64 SwizzleMode : 16;
+        UINT64 DestinationIsPhysicalPages : 1;
+        UINT64 SourceType : 1;          // 0 = file, 1 = memory
+        UINT64 SourceIsPhysicalPages : 1;
+        UINT64 Reserved : 40;
+    };
+    UINT64 AsUINT64;
+};
+
+struct DsRequest {
+    DsRequestOptions Options;
+    union {
+        void* Destination;
+        struct {
+            PULONG_PTR DestinationPageArray;
+            UINT16 DestinationPageOffset;
+        };
+    };
+    UINT32 DestinationSize;
+    union {
+        struct {
+            IUnknown* File;             // IDStorageFileX
+            UINT64 FileOffset;
+        };
+        void* Source;
+        struct {
+            PULONG_PTR SourcePageArray;
+            UINT16 SourcePageOffset;
+        };
+    };
+    UINT32 SourceSize;
+    UINT32 IntermediateSize;
+    UINT64 CancellationTag;
+    const char* Name;
+};
+
+enum PendingKind { kRequest, kStatus, kSignal };
+
+struct PendingOp {
+    PendingKind kind;
+    DsRequest req;
+    StatusArray* status;
+    UINT32 index;
+    IUnknown* fence;
+    UINT64 value;
+    bool cancelled;
+};
+
+struct DStorageQueue {
+    const void** vtable;
+    LONG refs;
+    HANDLE error_event;         // manual-reset, signalled on the first failure
+    UINT16 capacity;
+    UINT32 source_type;
+    PendingOp* ops;
+    UINT32 count;
+    UINT32 alloc;
+    bool closed;
+};
+
+const void* QUEUE_VTBL[12];
+MethodTally g_queue_submit, g_queue_refused_compression;
+
 HRESULT refused(const char* what) {
     printf("xcrdapi: %s -> E_NOTIMPL [refused] (no storage queue exists in this shim)\n",
            what);
@@ -241,20 +327,40 @@ HRESULT refused(const char* what) {
     return E_NOTIMPL;
 }
 
+// real: a queue object that executes the requests it is given. Serialised on the
+// calling thread, and the divergence is stated on the first Submit.
 HRESULT create_queue(Factory*, const void* desc, const GUID* riid, void** out) {
-    if (out) *out = nullptr;
+    if (!out) return E_POINTER;
+    *out = nullptr;
     log_call("IDStorageFactoryX2::CreateQueue", g_create_queue,
              __builtin_return_address(0), reinterpret_cast<uint64_t>(desc),
              reinterpret_cast<uint64_t>(riid), reinterpret_cast<uint64_t>(out), 0);
-    return refused("IDStorageFactoryX2::CreateQueue");
+    if (!riid) return E_INVALIDARG;
+    if (!guid_eq(IID_IDStorageQueueX, *riid) && !guid_eq(IID_IDStorageQueueX1, *riid) &&
+        !guid_eq(IID_IUnknown_, *riid)) {
+        printf("xcrdapi: CreateQueue: riid %08lx is not IDStorageQueueX -- refusing\n",
+               static_cast<unsigned long>(riid->Data1));
+        return E_NOINTERFACE;
+    }
+    // DSTORAGE_QUEUE_DESC { SourceType u32; Capacity u16; Priority u32; Name* }
+    UINT32 source_type = 0;
+    UINT16 capacity = 0;
+    if (desc) {
+        source_type = *reinterpret_cast<const UINT32*>(desc);
+        capacity = *reinterpret_cast<const UINT16*>(static_cast<const unsigned char*>(desc) + 4);
+    }
+    auto* q = new DStorageQueue{QUEUE_VTBL, 1, nullptr, capacity, source_type,
+                                nullptr, 0, 0, false};
+    q->error_event = CreateEventW(nullptr, TRUE /* manual reset */, FALSE, nullptr);
+    *out = q;
+    printf("xcrdapi: CreateQueue(sourceType=%u capacity=%u) -> IDStorageQueueX [real, serialized]\n",
+           source_type, static_cast<unsigned>(capacity));
+    fflush(stdout);
+    return S_OK;
 }
 
 HRESULT create_queue1(Factory*, const void* desc, const GUID* riid, void** out) {
-    if (out) *out = nullptr;
-    log_call("IDStorageFactoryX2::CreateQueue1", g_create_queue1,
-             __builtin_return_address(0), reinterpret_cast<uint64_t>(desc),
-             reinterpret_cast<uint64_t>(riid), reinterpret_cast<uint64_t>(out), 0);
-    return refused("IDStorageFactoryX2::CreateQueue1");
+    return create_queue(nullptr, desc, riid, out);
 }
 
 // real: a genuine handle on the real file. A path that will not open is
@@ -298,13 +404,30 @@ HRESULT open_file(Factory*, const wchar_t* path, const GUID* riid, void** out) {
     return S_OK;
 }
 
+// real: the array is the queue's completion channel; entries start incomplete and
+// the queue writes one HResult each time an EnqueueStatus reaches the front.
 HRESULT create_status_array(Factory*, uint32_t capacity, const char* name,
                             const GUID* riid, void** out) {
-    if (out) *out = nullptr;
+    if (!out) return E_POINTER;
+    *out = nullptr;
     log_call("IDStorageFactoryX2::CreateStatusArray", g_create_status,
              __builtin_return_address(0), capacity, reinterpret_cast<uint64_t>(name),
              reinterpret_cast<uint64_t>(riid), reinterpret_cast<uint64_t>(out));
-    return refused("IDStorageFactoryX2::CreateStatusArray");
+    if (!riid) return E_INVALIDARG;
+    if (!guid_eq(IID_IDStorageStatusArrayX, *riid) && !guid_eq(IID_IUnknown_, *riid)) {
+        printf("xcrdapi: CreateStatusArray: riid %08lx is not IDStorageStatusArrayX -- refusing\n",
+               static_cast<unsigned long>(riid->Data1));
+        return E_NOINTERFACE;
+    }
+    if (!capacity) capacity = 1;
+    auto* entries = static_cast<StatusEntry*>(calloc(capacity, sizeof(StatusEntry)));
+    if (!entries) return E_OUTOFMEMORY;
+    auto* a = new StatusArray{STATUS_VTBL, 1, capacity, entries};
+    *out = a;
+    printf("xcrdapi: CreateStatusArray(capacity=%u%s%s) -> IDStorageStatusArrayX [real]\n", capacity,
+           name ? " name=" : "", name ? name : "");
+    fflush(stdout);
+    return S_OK;
 }
 
 // The three configuration calls: the console accepts and stores them. There is
@@ -348,6 +471,232 @@ void get_stats(Factory*, DStorageStats* stats) {
 
 // ------------------------------------------------------------------ vtables
 
+// ---------------------------------------------------- IDStorageStatusArrayX
+// The console's status array is a capacity and an index; the queue writes one
+// HResult per entry when the requests before it have completed. Layout from
+// gen9/dstorage_xs.h: IsComplete(UINT32), GetHResult(UINT32).
+
+
+
+HRESULT status_qi(StatusArray* self, const GUID* riid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (guid_eq(IID_IDStorageStatusArrayX, *riid) || guid_eq(IID_IUnknown_, *riid)) {
+        *out = self;
+        InterlockedIncrement(&self->refs);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+ULONG status_add_ref(StatusArray* self) { return static_cast<ULONG>(InterlockedIncrement(&self->refs)); }
+ULONG status_release(StatusArray* self) {
+    LONG r = InterlockedDecrement(&self->refs);
+    if (r == 0) { free(self->entries); delete self; }
+    return static_cast<ULONG>(r);
+}
+bool status_is_complete(StatusArray* self, UINT32 index) {
+    if (!self || index >= self->capacity) return false;
+    return InterlockedCompareExchange(&self->entries[index].done, 1, 1) != 0;
+}
+HRESULT status_get_hresult(StatusArray* self, UINT32 index) {
+    if (!self || index >= self->capacity) return E_INVALIDARG;
+    if (!status_is_complete(self, index)) return E_PENDING;
+    return static_cast<HRESULT>(self->entries[index].hr);
+}
+
+// --------------------------------------------------------- IDStorageQueueX
+// The request/queue structures below are transcribeds of the console header's
+// layout (gen9/dstorage_xs.h). They are mirrors, not the vendor header: this
+// repository ships no vendor code, and the layout is the contract the title was
+// compiled against.
+
+
+
+bool push_op(DStorageQueue* q, const PendingOp& op) {
+    if (q->count == q->alloc) {
+        UINT32 next = q->alloc ? q->alloc * 2 : 16;
+        auto* grown = static_cast<PendingOp*>(realloc(q->ops, sizeof(PendingOp) * next));
+        if (!grown) return false;
+        q->ops = grown;
+        q->alloc = next;
+    }
+    q->ops[q->count++] = op;
+    return true;
+}
+
+HRESULT queue_qi(DStorageQueue* self, const GUID* riid, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (guid_eq(IID_IDStorageQueueX, *riid) || guid_eq(IID_IDStorageQueueX1, *riid) ||
+        guid_eq(IID_IUnknown_, *riid)) {
+        *out = self;
+        InterlockedIncrement(&self->refs);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+ULONG queue_add_ref(DStorageQueue* self) { return static_cast<ULONG>(InterlockedIncrement(&self->refs)); }
+ULONG queue_release(DStorageQueue* self) {
+    LONG r = InterlockedDecrement(&self->refs);
+    if (r == 0) {
+        if (self->error_event) CloseHandle(self->error_event);
+        free(self->ops);
+        delete self;
+    }
+    return static_cast<ULONG>(r);
+}
+
+void queue_enqueue_request(DStorageQueue* self, const DsRequest* request) {
+    if (!self || !request || self->closed) return;
+    PendingOp op{};
+    op.kind = kRequest;
+    op.req = *request;      // copied: the console's contract says the queue owns it
+    if (!push_op(self, op)) printf("xcrdapi: queue: out of memory enqueueing a request\n");
+}
+void queue_enqueue_status(DStorageQueue* self, StatusArray* array, UINT32 index) {
+    if (!self || self->closed) return;
+    PendingOp op{};
+    op.kind = kStatus;
+    op.status = array;
+    op.index = index;
+    if (array) InterlockedIncrement(&array->refs);
+    if (!push_op(self, op)) printf("xcrdapi: queue: out of memory enqueueing a status\n");
+}
+void queue_enqueue_signal(DStorageQueue* self, IUnknown* fence, UINT64 value) {
+    if (!self || self->closed) return;
+    PendingOp op{};
+    op.kind = kSignal;
+    op.fence = fence;
+    op.value = value;
+    if (fence) fence->AddRef();
+    if (!push_op(self, op)) printf("xcrdapi: queue: out of memory enqueueing a signal\n");
+}
+
+// One request, executed on this thread. Returns the HResult the title will read
+// back through the status array -- a real failure is reported, never swallowed.
+HRESULT run_request(const DsRequest& r) {
+    const auto& o = r.Options;
+    if (o.ZlibDecompress || o.BcpackMode || o.SwizzleMode) {
+        if (g_queue_refused_compression.should_log())
+            printf("xcrdapi: queue: request needs decompression/deswizzle (zlib=%llu bcpack=%llu "
+                   "swizzle=%llu) -> E_NOTIMPL [refused] (no console codec in this shim)\n",
+                   static_cast<unsigned long long>(o.ZlibDecompress),
+                   static_cast<unsigned long long>(o.BcpackMode),
+                   static_cast<unsigned long long>(o.SwizzleMode));
+        return E_NOTIMPL;
+    }
+    if (o.DestinationIsPhysicalPages || o.SourceIsPhysicalPages) {
+        printf("xcrdapi: queue: request names physical pages -> E_NOTIMPL [refused] "
+               "(no page mapping in this shim)\n");
+        return E_NOTIMPL;
+    }
+    if (!r.Destination || !r.DestinationSize) return E_INVALIDARG;
+
+    const UINT32 bytes = r.SourceSize < r.DestinationSize ? r.SourceSize : r.DestinationSize;
+    if (bytes == 0) return S_OK;
+
+    if (o.SourceType) {  // memory -> memory
+        if (!r.Source) return E_INVALIDARG;
+        memcpy(r.Destination, r.Source, bytes);
+        return S_OK;
+    }
+
+    // file -> memory, at the file offset the request names
+    if (!r.File) return E_INVALIDARG;
+    HANDLE h = reinterpret_cast<HANDLE>(static_cast<StorageFile*>(
+                    reinterpret_cast<void*>(r.File))->handle);
+    OVERLAPPED ov{};
+    ov.Offset = static_cast<DWORD>(r.FileOffset & 0xffffffffu);
+    ov.OffsetHigh = static_cast<DWORD>(r.FileOffset >> 32);
+    DWORD read = 0;
+    if (!ReadFile(h, r.Destination, bytes, &read, &ov))
+        return HRESULT_FROM_WIN32(GetLastError());
+    if (read != bytes) {
+        printf("xcrdapi: queue: short read at %llu (%lu of %lu bytes) -> E_FAIL [real]\n",
+               static_cast<unsigned long long>(r.FileOffset),
+               static_cast<unsigned long>(read), static_cast<unsigned long>(bytes));
+        return E_FAIL;
+    }
+    return S_OK;
+}
+
+// Submit executes serially on the calling thread: the queue's contract is about
+// completion ordering, not about concurrency, and a serialized run keeps that
+// ordering exact. The divergence (no DMA, no overlap) is stated once.
+void queue_submit(DStorageQueue* self) {
+    if (!self || self->closed) return;
+    static bool said = false;
+    if (!said) {
+        printf("xcrdapi: queue: Submit -> serialized reads [recorded] (no DMA engine here; "
+               "completion order is exact, throughput is not the console's)\n");
+        said = true;
+    }
+    HRESULT pending_hr = S_OK;
+    for (UINT32 i = 0; i < self->count; i++) {
+        PendingOp& op = self->ops[i];
+        switch (op.kind) {
+        case kRequest:
+            if (!op.cancelled) {
+                HRESULT hr = run_request(op.req);
+                if (FAILED(hr) && SUCCEEDED(pending_hr)) pending_hr = hr;
+                if (FAILED(hr) && self->error_event) SetEvent(self->error_event);
+            }
+            break;
+        case kStatus:
+            if (op.status) {
+                if (op.index < op.status->capacity) {
+                    op.status->entries[op.index].hr = pending_hr;
+                    InterlockedExchange(&op.status->entries[op.index].done, 1);
+                }
+                pending_hr = S_OK;
+                status_release(op.status);
+            }
+            break;
+        case kSignal:
+            if (op.fence) {
+                // A fence is a device object; it is the title's own, so signalling
+                // it is the real thing, not a modelled one.
+                using SignalFn = HRESULT(STDMETHODCALLTYPE*)(IUnknown*, UINT64);
+                auto** vt = *reinterpret_cast<void***>(op.fence);
+                reinterpret_cast<SignalFn>(vt[3 + 6])(op.fence, op.value);  // ID3D12Fence::Signal
+                op.fence->Release();
+            }
+            break;
+        }
+    }
+    self->count = 0;
+}
+
+void queue_cancel(DStorageQueue* self, UINT64 mask, UINT64 value) {
+    if (!self) return;
+    UINT32 cancelled = 0;
+    for (UINT32 i = 0; i < self->count; i++) {
+        if (self->ops[i].kind != kRequest) continue;
+        if ((self->ops[i].req.CancellationTag & mask) == value) {
+            self->ops[i].cancelled = true;
+            cancelled++;
+        }
+    }
+    printf("xcrdapi: queue: CancelRequestsWithTag(mask=%llx value=%llx) -> %u pending cancelled\n",
+           static_cast<unsigned long long>(mask), static_cast<unsigned long long>(value), cancelled);
+}
+void queue_close(DStorageQueue* self) { if (self) self->closed = true; }
+HANDLE queue_error_event(DStorageQueue* self) { return self ? self->error_event : nullptr; }
+void queue_retrieve_error(DStorageQueue* self, void* record) {
+    if (record) memset(record, 0, 32);   // DSTORAGE_ERROR_RECORD: no failure to report
+    (void)self;
+}
+void queue_query(DStorageQueue* self, void* info) {
+    if (!info) return;
+    // DSTORAGE_QUEUE_INFO { DSTORAGE_QUEUE_DESC desc; UINT32 empty; UINT32 pending; }
+    auto* bytes = static_cast<unsigned char*>(info);
+    memset(bytes, 0, 32);
+    *reinterpret_cast<UINT32*>(bytes + 0) = self->source_type;
+    *reinterpret_cast<UINT16*>(bytes + 4) = self->capacity;
+    *reinterpret_cast<UINT32*>(bytes + 16) = self->capacity - self->count;
+    *reinterpret_cast<UINT32*>(bytes + 20) = self->count;
+}
+
 void init_vtables() {
     FILE_VTBL[0] = reinterpret_cast<const void*>(&file_qi);
     FILE_VTBL[1] = reinterpret_cast<const void*>(&file_add_ref);
@@ -366,6 +715,25 @@ void init_vtables() {
     FACTORY_VTBL[8] = reinterpret_cast<const void*>(&set_staging_buffer_size);
     FACTORY_VTBL[9] = reinterpret_cast<const void*>(&get_stats);
     FACTORY_VTBL[10] = reinterpret_cast<const void*>(&create_queue1);
+
+    STATUS_VTBL[0] = reinterpret_cast<const void*>(&status_qi);
+    STATUS_VTBL[1] = reinterpret_cast<const void*>(&status_add_ref);
+    STATUS_VTBL[2] = reinterpret_cast<const void*>(&status_release);
+    STATUS_VTBL[3] = reinterpret_cast<const void*>(&status_is_complete);
+    STATUS_VTBL[4] = reinterpret_cast<const void*>(&status_get_hresult);
+
+    QUEUE_VTBL[0] = reinterpret_cast<const void*>(&queue_qi);
+    QUEUE_VTBL[1] = reinterpret_cast<const void*>(&queue_add_ref);
+    QUEUE_VTBL[2] = reinterpret_cast<const void*>(&queue_release);
+    QUEUE_VTBL[3] = reinterpret_cast<const void*>(&queue_enqueue_request);
+    QUEUE_VTBL[4] = reinterpret_cast<const void*>(&queue_enqueue_status);
+    QUEUE_VTBL[5] = reinterpret_cast<const void*>(&queue_enqueue_signal);
+    QUEUE_VTBL[6] = reinterpret_cast<const void*>(&queue_submit);
+    QUEUE_VTBL[7] = reinterpret_cast<const void*>(&queue_cancel);
+    QUEUE_VTBL[8] = reinterpret_cast<const void*>(&queue_close);
+    QUEUE_VTBL[9] = reinterpret_cast<const void*>(&queue_error_event);
+    QUEUE_VTBL[10] = reinterpret_cast<const void*>(&queue_retrieve_error);
+    QUEUE_VTBL[11] = reinterpret_cast<const void*>(&queue_query);
 }
 
 Factory& factory() {
