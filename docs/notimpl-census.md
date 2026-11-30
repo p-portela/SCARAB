@@ -22,30 +22,28 @@ updated in the same commit.
 | extension-wrapper: ID3D12DeviceX | 34 | generated slot stubs (39 slots) |
 | extension-wrapper: ID3D12GraphicsCommandListX | 44 | generated slot stubs (45 slots) |
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
-| extension-wrapper: console-only slots (list + queue) | 40 | generated slot stubs (40 slots) |
+| extension-wrapper: ID3D12GraphicsCommandListX (console-only slots) | 21 | generated slot stubs (21 slots) |
 | components/audio-shim | 23 | 23 exported stub, 1 log-only |
-| components/extension-wrapper | 2 | 2 return, 4 log-only, 5 gate assertion |
+| components/extension-wrapper | 2 | 2 return, 4 log-only, 4 gate assertion |
 | components/game-input | 22 | 22 return, 2 log-only |
 | components/game-runtime | 4 | 4 return, 1 log-only |
 | components/memory-adapter | 16 | 16 exported stub, 1 log-only |
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 2 | 2 return, 3 log-only |
 | tests | 0 | 9 gate assertion |
-| **total** | **195** | 123 slots, 39 exports, 33 returns, 0 named refusals |
+| **total** | **176** | 104 slots, 39 exports, 33 returns, 0 named refusals |
 
 Not entry points: 13 log-only refusals (void methods), 14 gate assertions that *require* a refusal.
 signal), 18 gate assertions that **require** a refusal.
 
 Reading the units:
 
-- **123 slots** — 83 of the 94 console extension positions are emitted as
+- **104 slots** — 83 of the 94 console extension positions are emitted as
   `refuse_slot(n)` stubs; 11 are implemented (5 device methods, `RSSetDepthBiasX`,
-  and 5 DMA-list methods covered by a base override). The other 40 are console
-  positions the PC header has no method for at all — 21 on the graphics list
-  (`DispatchRaysX`, `SyncTopOfPipeX`, `PrefetchMemoryX`), 19 on the queue
-  (`PresentX`, `Signal2X`, `SuspendX`, the `PIXGpu*` captures, ...) — emitted as
-  generated refusal thunks from `docs/console-graphics-list.tsv` and
-  `docs/console-command-queue.tsv`.
+  and 5 DMA-list methods covered by a base override). The other 21 are console
+  graphics-list positions the PC header has no method for at all (`DispatchRaysX`,
+  `SyncTopOfPipeX`, `PrefetchMemoryX`, ...), emitted as generated refusal thunks
+  from `docs/console-graphics-list.tsv`.
 - **39 exports** — 23 audio (`chad`/`xapu`/`AcpHal`) and 16 `xg_xs`. `xg_xs`
   implements 11 of its 27 exports; audio implements none, by construction.
 - **31 returns** — 22 `IGameInput*`, 4 game-runtime, 3 d3d12_xs free functions,
