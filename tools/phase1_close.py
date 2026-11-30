@@ -20,6 +20,8 @@ pass -- the same convention as tools/decoder_gap.py):
     SCARAB_DXC_TEST  dxc_emit_test.exe  (default: build/components/shader-bridge/)
     SCARAB_DXC_DLL   dxcompiler.dll     (default: artifacts/vendor/x64_dx12/)
     WINEPREFIX       wine prefix        (default: ~/.wine-scarab)
+    SCARAB_DXC_TIMEOUT  seconds per compile (default: 600). A corpus sweep sets it
+                     low, so one pathological shader cannot stall the whole run.
 
 Stdlib only. Part of SCARAB (GPL-3.0-only).
 """
@@ -69,7 +71,12 @@ def zpath(path):
 
 
 def compile_hlsl(wine, exe, dll, hlsl):
-    """(container bytes, log) from the vendor compiler, or (None, log)."""
+    """(container bytes, log) from the vendor compiler, or (None, log).
+
+    A compile that exceeds SCARAB_DXC_TIMEOUT is a failed compile, not an
+    exception: one shader the compiler cannot finish must not end a sweep.
+    """
+    timeout = float(os.environ.get("SCARAB_DXC_TIMEOUT", "600"))
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "in.hlsl")
         out = os.path.join(td, "out.dxbc")
@@ -77,9 +84,12 @@ def compile_hlsl(wine, exe, dll, hlsl):
             fh.write(hlsl)
         env = dict(os.environ, WINEPREFIX=os.environ.get(
             "WINEPREFIX", os.path.expanduser("~/.wine-scarab")))
-        r = subprocess.run([wine, os.path.abspath(exe), zpath(dll), zpath(out),
-                            "--src", zpath(src)],
-                           capture_output=True, text=True, env=env, timeout=600)
+        try:
+            r = subprocess.run([wine, os.path.abspath(exe), zpath(dll), zpath(out),
+                                "--src", zpath(src)],
+                               capture_output=True, text=True, env=env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None, "DXC timed out after %.0fs" % timeout
         log = (r.stdout or "") + (r.stderr or "")
         if "RESULT: PASS" not in log or not os.path.exists(out):
             return None, log
