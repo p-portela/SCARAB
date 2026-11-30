@@ -84,6 +84,11 @@ int scarab_shader_synthesise_bindings(const void* root_signature, size_t root_si
 // what is refused, and the named reason. Never NULL.
 const char* scarab_shader_chain_status(void);
 
+// The diagnostic a refusal code carries. Shared by the live refusal path and by
+// the warm-up cache, so a cached refusal reads exactly like a fresh one instead
+// of drifting into a second wording.
+const char* scarab_shader_refusal_text(int code);
+
 // Extract the shader-local binding manifest from an FSSM payload into `out` as a
 // short text line: the shader name, the code span, and the byte length of the
 // binding record that follows the code region. The *layout inside* that record is

@@ -12,22 +12,34 @@
 //                  walk. Mirrors components/shader-bridge/fssm_to_rdna2.py
 //                  (parse_fssm + code_words), which produced and verified the
 //                  25,321-stream corpus.
-//   translate    : refused, loudly. RDNA2 -> DXIL needs the gfx1013 decoder, and
-//                  that decoder rejects RDNA2 native VOP3 source modifiers in
-//                  ~every real shader (docs/isa/decoder-gap.md). Pretending
-//                  otherwise would hand the PC runtime junk.
+//   translate    : refused, loudly -- nothing produces DXIL here yet. Not because
+//                  the streams do not decode (this repo's decoder and boundary
+//                  model cover the whole corpus, docs/shader-phase1.md) but
+//                  because the front end that would emit DXIL rejects RDNA2
+//                  native VOP3 source modifiers (docs/isa/decoder-gap.md) and the
+//                  IR -> HLSL body emitter covers a measured opcode subset.
+//                  Pretending otherwise would hand the PC runtime junk.
 //   bindings     : refused, loudly. The synthetic console ABI record
 //                  (docs/shader-abi-notes.md) is not built yet.
 //
-// Host-independent and dependency-free: it touches bytes, never a driver, a
-// compiler or a GPU, so it links into the test binaries and runs anywhere.
+// The byte-level half (unwrap, stage, manifest) is host-independent: it touches
+// bytes, never a driver, a compiler or a GPU. The one Windows dependency is the
+// optional warm-up cache lookup in translate() -- a file and an environment
+// variable, nothing that needs a device.
 
 #include "shader_bridge.h"
+
+#include "shader_cache.h"
+
+#include <windows.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 namespace {
 
@@ -138,6 +150,47 @@ Walk walk_stream(const std::uint32_t* w, std::size_t n) {
 
 }  // namespace
 
+// ------------------------- the warm-up cache, lazily ------------------------
+// Opened once, from the file the launcher names, and only when a translation is
+// actually asked for. A process with no cache (the tests, an embedder) pays one
+// failed CreateFile and nothing else.
+namespace {
+
+ScarabShaderCache* g_cache = nullptr;
+std::wstring g_cache_env;          // the value g_cache was opened from
+std::mutex g_cache_mutex;
+
+// Not a call_once: the launcher's warm-up pass runs in this process too, and it
+// translates before the cache exists. A latch on the first call would leave the
+// process permanently cache-blind, so the environment value is compared instead
+// and a change re-opens.
+ScarabShaderCache* translate_cache() {
+    wchar_t path[MAX_PATH] = L"";
+    const bool configured =
+        GetEnvironmentVariableW(L"SCARAB_SHADER_CACHE", path, MAX_PATH) != 0 && path[0] != 0;
+
+    std::lock_guard<std::mutex> lock(g_cache_mutex);
+    if (g_cache_env == (configured ? std::wstring(path) : std::wstring())) return g_cache;
+    scarab_shader_cache_close(g_cache);
+    g_cache = nullptr;
+    g_cache_env = configured ? std::wstring(path) : std::wstring();
+    if (configured) {
+        char diag[160] = {0};
+        g_cache = scarab_shader_cache_open(path, diag, sizeof(diag));
+    }
+    return g_cache;
+}
+
+void write_diag(char* out, std::size_t capacity, const char* msg) {
+    if (!out || !capacity) return;
+    std::size_t n = std::strlen(msg);
+    if (n >= capacity) n = capacity - 1;
+    std::memcpy(out, msg, n);
+    out[n] = '\0';
+}
+
+}  // namespace
+
 extern "C" int scarab_shader_unwrap(const void* fssm, std::size_t fssm_size,
                                     const void** out_rdna2, std::size_t* out_rdna2_size,
                                     XtlShaderTranslateStats* out_stats) {
@@ -195,27 +248,38 @@ extern "C" int scarab_shader_translate(const void* fssm, std::size_t fssm_size,
     if (out_pc_blob) *out_pc_blob = nullptr;
     if (out_pc_blob_size) *out_pc_blob_size = 0;
 
+    // The warm-up cache is read-only here. It is written by the launcher's
+    // first-boot pass, never by a draw call: rewriting a 500 MB file from
+    // inside the runtime is not a trade anyone wants.
+    if (fssm && fssm_size) {
+        std::uint8_t key[SCARAB_SHADER_KEY_BYTES];
+        scarab_shader_key(fssm, fssm_size, key);
+        ScarabShaderCache* cache = translate_cache();
+        if (const ScarabShaderEntry* e = scarab_shader_cache_find(cache, key)) {
+            if (e->status == SCARAB_SHADER_TRANSLATED && out_pc_blob && out_pc_blob_size) {
+                void* mem = std::malloc(e->blob_size);
+                if (mem && scarab_shader_cache_read(cache, e, mem, e->blob_size) == 0) {
+                    *out_pc_blob = mem;
+                    *out_pc_blob_size = e->blob_size;
+                    return 0;
+                }
+                std::free(mem);   // an entry that will not read is not a success
+            } else if (e->status == SCARAB_SHADER_REFUSED) {
+                const int code = e->code ? e->code : 15;
+                write_diag(out_diagnostic, diagnostic_capacity, scarab_shader_refusal_text(code));
+                return code;
+            }
+        }
+    }
+
     const void* rdna2 = nullptr;
     std::size_t rdna2_size = 0;
     XtlShaderTranslateStats stats{};
     const int unwrapped = scarab_shader_unwrap(fssm, fssm_size, &rdna2, &rdna2_size, &stats);
 
-    if (out_diagnostic && diagnostic_capacity) {
-        const char* msg;
-        if (unwrapped != 0) {
-            msg = "refused: not a parseable FSSM container (see scarab_shader_unwrap)";
-        } else {
-            msg = "refused: RDNA2 -> DXIL is not implemented. The gfx1013 decoder "
-                  "rejects RDNA2 native VOP3 source modifiers, which appear in "
-                  "essentially every console shader (docs/isa/decoder-gap.md), so "
-                  "no stream decodes to IR yet.";
-        }
-        std::size_t n = std::strlen(msg);
-        if (n >= diagnostic_capacity) n = diagnostic_capacity - 1;
-        std::memcpy(out_diagnostic, msg, n);
-        out_diagnostic[n] = '\0';
-    }
-    return unwrapped != 0 ? unwrapped : 10;  // refuse, never a fake blob
+    const int code = unwrapped != 0 ? unwrapped : 10;
+    write_diag(out_diagnostic, diagnostic_capacity, scarab_shader_refusal_text(code));
+    return code;   // refuse, never a fake blob
 }
 
 extern "C" int scarab_shader_synthesise_bindings(const void* root_signature,
@@ -230,9 +294,27 @@ extern "C" int scarab_shader_synthesise_bindings(const void* root_signature,
 }
 
 extern "C" const char* scarab_shader_chain_status(void) {
-    return "shader chain: FSSM unwrap=done; RDNA2->DXIL=blocked (gfx1013 decoder "
-           "rejects RDNA2 VOP3 source modifiers, docs/isa/decoder-gap.md); "
-           "binding synthesis=not built";
+    return "shader chain: FSSM unwrap=done; this repo's decoder and boundary model="
+           "done (25,321/25,321, tools/decoder_baseline.py); RDNA2->DXIL=not wired "
+           "(the upstream recompiler's gfx1013 front end rejects RDNA2 native VOP3 source modifiers, "
+           "docs/isa/decoder-gap.md; IR->HLSL covers a measured opcode subset, "
+           "docs/shader-phase1.md); binding synthesis=not built";
+}
+
+extern "C" const char* scarab_shader_refusal_text(int code) {
+    if (code >= 1 && code <= 6)
+        return "refused: not a parseable FSSM container (see scarab_shader_unwrap)";
+    if (code == 10)
+        return "refused: no RDNA2 -> DXIL translator is wired into this seam yet. "
+               "The corpus decodes with this repo's own decoder (25,321/25,321), "
+               "but the upstream recompiler front end that would emit DXIL rejects "
+               "RDNA2 native VOP3 source modifiers (docs/isa/decoder-gap.md), and "
+               "the IR -> HLSL body emitter covers a measured opcode subset "
+               "(docs/shader-phase1.md).";
+    if (code == 11)
+        return "refused: the console binding record is not synthesised yet "
+               "(docs/shader-abi-notes.md)";
+    return "refused: the shader chain produced no blob";
 }
 
 // The verified tail structure after the code region:

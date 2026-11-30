@@ -129,6 +129,25 @@ set_tests_properties(G8_memory_adapter PROPERTIES
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:memory_adapter_selftest>")
 
 # ---------------------------------------------------------------------------
+# G15: the shader warm-up pass and its cache. The archive is built in-process
+# from the documented framing (deflate is vendored for exactly this), so the gate
+# needs no game data. It asserts the walk counts, the cache round-trip, that the
+# seam really answers from the cache rather than re-deriving a refusal, and that
+# a truncated / wrong-magic / stale cache is refused by name instead of being
+# served as empty.
+# ---------------------------------------------------------------------------
+add_executable(shader_cache_test "${_t}/shader_cache_test.cpp")
+target_include_directories(shader_cache_test PRIVATE
+  "${CMAKE_SOURCE_DIR}/components/shader-bridge/include")
+target_link_libraries(shader_cache_test PRIVATE scarab_shader_warmup kernel32)
+scarab_configure_exe(shader_cache_test)
+
+add_test(NAME G15_shader_warmup
+  COMMAND ${_launch} "$<TARGET_FILE:shader_cache_test>")
+set_tests_properties(G15_shader_warmup PROPERTIES
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_cache_test>")
+
+# ---------------------------------------------------------------------------
 # xg oracle: compare the shim against the vendor xg_xs.dll. The vendor library
 # is the only answer this project has -- reading its decompiled C is not
 # proof, calling it is. Exits 77 (skip) when the vendor DLL is absent.
