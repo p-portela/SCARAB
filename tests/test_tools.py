@@ -103,10 +103,20 @@ def test_gen_wrappers_matches_the_real_header():
     ifaces = g.interfaces(g.load())
     body_dev, n_dev = g.emit(ifaces, "ID3D12Device4")
     body_cl, n_cl = g.emit(ifaces, "ID3D12GraphicsCommandList6")
-    assert n_dev == 53, "ID3D12Device4 forwarding count changed: %d" % n_dev
+    body_q, n_q = g.emit(ifaces, "ID3D12CommandQueue")
+    # 53 methods minus CreateCommandQueue, which is hand-written in wrap.cpp
+    # because that is where the queue gets wrapped and console lists are unwrapped
+    # before submission (see AGENTS.md §10: a list the runtime will not accept is
+    # not a forwarding problem).
+    assert n_dev == 52, "ID3D12Device4 forwarding count changed: %d" % n_dev
     assert n_cl == 76, "ID3D12GraphicsCommandList6 forwarding count changed: %d" % n_cl
+    # The queue's own methods minus ExecuteCommandLists, hand-written for the unwrap;
+    # the IUnknown/DeviceChild members are hand-written with it.
+    assert n_q == 14, "ID3D12CommandQueue forwarding count changed: %d" % n_q
+    assert "ExecuteCommandLists" not in body_q, "queue ExecuteCommandLists must be hand-written"
+    assert "CreateCommandQueue" not in body_dev, "device CreateCommandQueue must be hand-written"
     # no half-parsed declarations may survive
-    for body in (body_dev, body_cl):
+    for body in (body_dev, body_cl, body_q):
         assert "= 0;" not in body, "generator emitted an unparsed declaration"
         for line in body.splitlines():
             if "STDMETHODCALLTYPE" in line and "override" not in line and "//" not in line:
@@ -812,7 +822,7 @@ def test_notimpl_census_matches_this_doc():
     total = (con["refused"]
              + sum(len(m["exports"]) + len(m["direct"]) + len(m["named"])
                    for m in mods.values()))
-    assert total == 162, total
+    assert total == 156, total
 
     doc = open(os.path.join(ROOT, "docs", "notimpl-census.md")).read()
     for line in notimpl_census.render(c).splitlines():

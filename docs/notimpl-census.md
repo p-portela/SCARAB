@@ -1,8 +1,9 @@
 # E_NOTIMPL census
 
 Every place this layer refuses a call, counted from the tree rather than typed by
-hand. AGENTS.md §4 grades each shim call real / recorded / **refused**; this file
-is the receipt for the third word. Regenerate with:
+hand. AGENTS.md §4 grades each shim call real / recorded / **refused**, and §10
+says a refusal that names its blocker is finished work while a half-implementation
+is not; this file is the receipt for both. Regenerate with:
 
     tools/notimpl_census.py            # the table below
     tools/notimpl_census.py --list     # plus every refused name
@@ -22,17 +23,17 @@ updated in the same commit.
 | extension-wrapper: ID3D12GraphicsCommandListX | 44 | generated slot stubs (45 slots) |
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
 | components/audio-shim | 23 | 23 exported stub, 1 log-only |
-| components/extension-wrapper | 1 | 1 return, 4 log-only, 2 gate assertion |
+| components/extension-wrapper | 1 | 1 return, 2 log-only, 2 gate assertion |
 | components/game-input | 23 | 23 return |
 | components/game-runtime | 5 | 5 return, 2 log-only |
-| components/memory-adapter | 22 | 22 exported stub, 1 log-only |
+| components/memory-adapter | 16 | 16 exported stub, 1 log-only |
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 3 | 3 named refusal, 1 log-only |
-| tests | 0 | 12 gate assertion |
-| **total** | **162** | 82 slots, 45 exports, 32 returns, 3 named refusals |
+| tests | 0 | 13 gate assertion |
+| **total** | **156** | 82 slots, 39 exports, 32 returns, 3 named refusals |
 
-Not entry points: 10 log-only refusals (void methods — the log *is* the only
-signal), 14 gate assertions that **require** a refusal.
+Not entry points: 8 log-only refusals (void methods — the log *is* the only
+signal), 15 gate assertions that **require** a refusal.
 
 Reading the units:
 
@@ -41,8 +42,8 @@ Reading the units:
   methods, `RSSetDepthBiasX`, and 5 DMA-list methods whose declarations are
   covered by a base override). The share of the console surface this layer
   actually serves is therefore **11/93**, not "most of it".
-- **45 exports** — 23 audio (`chad`/`xapu`/`AcpHal`) and 22 `xg_xs`. `xg_xs`
-  implements 5 of its 27 exports; audio implements none, by construction.
+- **39 exports** — 23 audio (`chad`/`xapu`/`AcpHal`) and 16 `xg_xs`. `xg_xs`
+  implements 11 of its 27 exports; audio implements none, by construction.
 - **32 returns** — 23 `IGameInput*`, 5 game-runtime, 3 d3d12_xs free functions,
   1 `CreateCommandQueueX`.
 - **3 named** — `xcrdapi`'s `CreateQueue`, `CreateQueue1`, `CreateStatusArray`
@@ -68,10 +69,11 @@ descriptor tables not recoverable from the artifacts in hand.
 
 `XGComputeBufferLayout`, the three `XGComputeTexture*Layout`, `XGEncode/DecodeDCC`,
 `XGShuffleTextureBufferForDirectStorage`, `XGValidateDescriptor`,
-`XGSetHardwareVersion` and the two computer creators refuse because their
-signatures are not recovered. `XGCreateTextureComputer` is the milestone v0.6.0
-blocker. These are not "impossible", they are "not yet known"; each needs the
-same evidence the five implemented `xg_xs` entries got (vendor DLL + oracle).
+`XGCreateTextureComputer`/`FromDescriptor` and the per-dimension computer
+creators refuse because their signatures or table semantics are not recovered.
+`XGCreateTextureComputer` is the milestone v0.6.0 blocker. These are not
+"impossible", they are "not yet known"; each needs the same evidence the
+implemented `xg_xs` entries got (vendor DLL + oracle, or the shipped header).
 
 **Cheapest item in the whole census:** the five game-input reading methods
 (`GetCurrentReading`, `GetNextReading`, `GetPreviousReading`,
@@ -79,27 +81,53 @@ same evidence the five implemented `xg_xs` entries got (vendor DLL + oracle).
 `IGameInputReading` layout, and that interface is not console-specific —
 Microsoft ships GameInput on PC as a redistributable using the same header. An
 XInput-backed reading would replace a dead phantom pad with live input, which is
-the largest gameplay-visible gap in this list.
+the largest gameplay-visible gap in this list. It is **not implemented here**:
+doing it properly means reconstructing the `IGameInput`/`IGameInputDevice`/
+`IGameInputReading` vtables from that header, which is a milestone, not a patch.
 
-### C. Implementable with what is already here — work items
+### C. Implemented, and what it took
 
-1. **`FillRawBuffer` / `FillMemoryWithPattern`** (2 sites, both `void`, so the
-   title currently gets *no* signal at all). The destination is a uniform 4-byte
-   value: a mapped UPLOAD-heap buffer pre-filled once, then `CopyBufferRegion`
-   in chunks under a `COPY_DEST` transition. No compute shader, no shader
-   compiler — `shader-bridge` is not on the critical path for this.
-2. **The DMA-list hands** (`CopyMemoryToMemoryX`, `FillMemoryWith32BitValueX`,
+- **`FillRawBuffer`, `FillMemoryWithPattern`** — `real`. A 64 KiB mapped UPLOAD
+  buffer holds the value once; `CopyBufferRegion` writes it across the range with
+  `COMMON → COPY_DEST → COMMON` barriers. Verified end to end in gate G4: 49 152
+  words filled on the GPU through the wrapper and read back through a READBACK
+  buffer, including a partial range at a 4-byte offset and a pattern write.
+  `FillMemoryWithPattern` refuses a size that is not a multiple of 4 (a 32-bit
+  pattern cannot fill a partial word); `FillRawBuffer` keeps the UMD's own
+  DWORD-alignment rule.
+- **The queue wrapper** (`QueueWrapper`) — the fill work surfaced a defect that
+  had nothing to do with fills: `ExecuteCommandLists` only accepts objects the
+  runtime created, and a wrapper list is not one. Before this, a console list
+  could be created, filled and closed and **never executed** (vkd3d: "unsafe
+  `impl_from_ID3D12CommandList` Failed assertion"). `CreateCommandQueue` is now
+  hand-written (removed from the generated set in `tools/gen_wrappers.py`) and
+  returns a queue that swaps each wrapper list for the PC list behind it, asking
+  through a private `IScarabPcObject` interface rather than guessing from
+  pointers.
+- **`XGInitializeLibrary`, `XGTerminateLibrary`, `XGEnableExclusiveLocking`,
+  `XGEnterExclusiveLock`, `XGLeaveExclusiveLock`, `XGSetHardwareVersion`** —
+  `real`, from the declarations in the XG header. S_OK/S_FALSE on repeat calls,
+  locking off by default with Enter returning FALSE, and a real critical section
+  once enabled. Gated in G9, including the `E_NOTIMPL` that `XGValidateDescriptor`
+  still returns.
+
+### D. Still the same shape, not yet done
+
+1. **The DMA-list hands** (`CopyMemoryToMemoryX`, `FillMemoryWith32BitValueX`,
    `Write64BitValueBottomOfPipeX`, `Wait64BitValueX`, `KickoffX`) are already
-   implemented and are the model the graphics-list equivalents should copy:
-   `CopyMemoryToMemoryX`, `CopyTextureRegionX`, `CopyResourceX`,
-   `ExecuteCommandListsX`, `CloseBundleX` are 1:1 PC operations refused only
-   because their console signatures are declared `(...)`. Each one needs a call
-   site measured (the same `tools/device_slot_usage.py` route used for slots
-   78–80), not a guess.
+   implemented and are the model the graphics-list equivalents should copy.
+   `CopyResourceX` and `CopyTextureRegionX` are 1:1 PC operations whose declared
+   console signatures are in the header (`D3D12XBOX_COPY_FLAGS` last), so they are
+   the next two slots that can be closed with evidence — not done here because
+   each also needs its `console_slots.json` entry promoted to a real signature and
+   a GPU-side verification like the fill one.
+2. **`CopyMemoryToMemoryX` on the graphics list** is *not* implementable as a
+   copy: it takes `D3D12_GPU_VIRTUAL_ADDRESS` pairs, and PC `CopyBufferRegion`
+   needs resources. It needs a VA→resource registry, which this layer does not
+   have. Refused, and it should stay refused until the registry exists.
 3. **`xcrdapi` queues** — `DStorageGetFactory` is real; `CreateQueue`/
    `CreateQueue1`/`CreateStatusArray` could map onto a DirectStorage queue.
-   Blocked on the same header knowledge as B, so it belongs after the queue
-   descriptor is recovered.
+   Blocked on the same header knowledge as B.
 
 ## The item that gates everything else
 
@@ -119,15 +147,8 @@ it:
 
 | Gate | Asserts |
 |---|---|
-| G3 `wrapper_selftest` (in `wrap.cpp`) | `CreateCommandQueueX` and device slot 37 `CreateCounterSetX` return `E_NOTIMPL` |
+| G3 `wrapper_selftest` (in `wrap.cpp`) | `CreateCommandQueueX` and device slot 37 `CreateCounterSetX` return `E_NOTIMPL`; a fill without a PC list is refused without crashing |
+| G4 `integration_test` | the fill path writes the right bytes (READBACK, GPU-side), and misaligned calls change nothing |
+| G9 `xg_oracle_test` | the library-state contract above, and that `XGValidateDescriptor` still refuses |
 | G12 `game_runtime_selftest` | unmapped XASYNC slots (3, 20) and unnamed slots (3, 30) refuse |
 | G13 `xcrdapi_selftest` | `CreateQueue`, `CreateQueue1`, `CreateStatusArray` refuse and null the out pointer |
-
-Also worth a decision rather than a patch: `XGInitializeLibrary`,
-`XGTerminateLibrary`, `XGEnterExclusiveLock`, `XGLeaveExclusiveLock`,
-`XGEnableExclusiveLocking` are refused with `E_NOTIMPL`, but this shim has no
-library state to initialise and no lock to take. A title that tests the HRESULT
-reads that as "the tiling library failed to start". §4 calls that *recorded*
-(understood, not honoured, divergence stated), not *refused* — but the exported
-prototype is `(void)`, so the change needs signature evidence first. Do not flip
-them to `S_OK` on the strength of this note alone.

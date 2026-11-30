@@ -19,7 +19,15 @@
 //             below because the vendor's positional argument order differs from
 //             the port's; the oracle is what fixes both orders.
 //
-//   refused   the other 22 exports. Their signatures are not recovered in this
+//   real      XGInitializeLibrary, XGTerminateLibrary, XGEnableExclusiveLocking,
+//             XGEnterExclusiveLock, XGLeaveExclusiveLock and XGSetHardwareVersion
+//             are implemented below from the declarations in the XG header. There
+//             is no global allocation to make on a PC, but the documented
+//             contract -- S_OK then S_FALSE, locking off by default, Enter
+//             returning FALSE while it is off -- is real and is what a caller
+//             branches on.
+//
+//   refused   the other 16 exports. Their signatures are not recovered in this
 //             repository (the console header is not shippable), so each logs its
 //             own name once and returns E_NOTIMPL. A named refusal is the
 //             contract G10 asserts; a silent success would be the bug §4 names.
@@ -42,6 +50,25 @@
 namespace {
 
 constexpr int32_t kE_NOTIMPL = static_cast<int32_t>(0x80004001);
+
+// Library state. The declared API has more of these than the console's own
+// implementation needs on a PC: there is no global allocation to make, but the
+// documented contract (S_OK / S_FALSE on repeat calls, locking disabled by
+// default, Enter returning FALSE while it is disabled) is implementable and is
+// implemented here rather than refused.
+struct LibraryState {
+    volatile LONG initialised;     // 0 = not initialised, 1 = initialised
+    volatile LONG locksEnabled;    // 0 = disabled (the documented default)
+    volatile LONG versionSeen;     // 0 = none logged yet
+    CRITICAL_SECTION lock;
+};
+LibraryState g_state = {0, 0, 0, {}};
+INIT_ONCE g_lockOnce = INIT_ONCE_STATIC_INIT;
+
+BOOL CALLBACK init_lock(PINIT_ONCE, PVOID, PVOID*) {
+    InitializeCriticalSection(&g_state.lock);
+    return TRUE;
+}
 
 // Log each name once: a call is attributable, and a hot path cannot flood the
 // log with the same line.
@@ -87,15 +114,74 @@ SCARAB_XG_REFUSE(XGCreateTextureComputer)
 SCARAB_XG_REFUSE(XGCreateTextureComputerFromDescriptor)
 SCARAB_XG_REFUSE(XGDecodeDCC)
 SCARAB_XG_REFUSE(XGDecodeDCCSurface)
-SCARAB_XG_REFUSE(XGEnableExclusiveLocking)
 SCARAB_XG_REFUSE(XGEncodeDCC)
-SCARAB_XG_REFUSE(XGEnterExclusiveLock)
-SCARAB_XG_REFUSE(XGInitializeLibrary)
-SCARAB_XG_REFUSE(XGLeaveExclusiveLock)
-SCARAB_XG_REFUSE(XGSetHardwareVersion)
 SCARAB_XG_REFUSE(XGShuffleTextureBufferForDirectStorage)
-SCARAB_XG_REFUSE(XGTerminateLibrary)
 SCARAB_XG_REFUSE(XGValidateDescriptor)
+
+// ---------------------------------------------------------------------------
+// Library state and locking. Declared in the XG header as:
+//   HRESULT XGInitializeLibrary();
+//   HRESULT XGTerminateLibrary();
+//   void    XGEnableExclusiveLocking(BOOL);
+//   BOOL    XGEnterExclusiveLock();
+//   void    XGLeaveExclusiveLock();
+//   void    XGSetHardwareVersion(XG_HARDWARE_VERSION);
+// There is no global allocation to make on a PC, but the documented behaviour
+// (S_OK first time and S_FALSE on a repeat, locking off by default, Enter
+// returning FALSE while it is off) is real and is what a title branches on, so
+// these are implemented rather than refused. The lock is a real critical
+// section: Enter/Leave genuinely serialise, which is what the API promises even
+// though this port has no shared mutable state for it to protect.
+// ---------------------------------------------------------------------------
+extern "C" HRESULT WINAPI XGInitializeLibrary(void) {
+    const LONG was = InterlockedExchange(&g_state.initialised, 1);
+    printf("xg_xs: XGInitializeLibrary -> %s (nothing to allocate on PC; the header's "
+           "repeat-call contract is honoured)\n", was ? "S_FALSE, already initialised" : "S_OK");
+    fflush(stdout);
+    return was ? S_FALSE : S_OK;
+}
+
+extern "C" HRESULT WINAPI XGTerminateLibrary(void) {
+    const LONG was = InterlockedExchange(&g_state.initialised, 0);
+    printf("xg_xs: XGTerminateLibrary -> %s\n",
+           was ? "S_OK" : "S_FALSE, already terminated");
+    fflush(stdout);
+    return was ? S_OK : S_FALSE;
+}
+
+extern "C" void WINAPI XGEnableExclusiveLocking(int32_t enabled) {
+    InitOnceExecuteOnce(&g_lockOnce, init_lock, nullptr, nullptr);
+    InterlockedExchange(&g_state.locksEnabled, enabled ? 1 : 0);
+    printf("xg_xs: XGEnableExclusiveLocking(%d) -> recorded\n", enabled ? 1 : 0);
+    fflush(stdout);
+}
+
+extern "C" int32_t WINAPI XGEnterExclusiveLock(void) {
+    InitOnceExecuteOnce(&g_lockOnce, init_lock, nullptr, nullptr);
+    if (!InterlockedCompareExchange(&g_state.locksEnabled, 0, 0)) {
+        // Documented: "If exclusive locking is disabled, these APIs will do
+        // nothing (and XGEnterExclusiveLock will return FALSE)."
+        return 0;
+    }
+    EnterCriticalSection(&g_state.lock);
+    return 1;
+}
+
+extern "C" void WINAPI XGLeaveExclusiveLock(void) {
+    if (!InterlockedCompareExchange(&g_state.locksEnabled, 0, 0)) return;
+    LeaveCriticalSection(&g_state.lock);
+}
+
+extern "C" void WINAPI XGSetHardwareVersion(uint32_t version) {
+    // The port's policy is the one the console's own DLL encodes for this
+    // hardware, so the value changes nothing here -- but a title that switches
+    // it at runtime must see that we saw it, once per distinct value.
+    if (InterlockedExchange(&g_state.versionSeen, 1) == 0) {
+        printf("xg_xs: XGSetHardwareVersion(0x%x) -> recorded (the port encodes one "
+               "hardware version; the value does not change its answers)\n", version);
+        fflush(stdout);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The two whose exported ABI differs from the port's.

@@ -6,13 +6,17 @@
 ; (artifacts/vendor/x64_dx12/xg_xs.dll) with tools/peinfo.py. None is invented,
 ; and the two the title itself imports are among them.
 ;
-; Five are implemented: XGComputeOptimalSwizzleMode, XGComputeTileShape,
+; Eleven are implemented: XGComputeOptimalSwizzleMode, XGComputeTileShape,
 ; XGComputeOptimalDepthStencilSwizzleMode, XGSuggestSwizzleMode and
 ; XGValidateDepthStencilSwizzleMode -- all ports in memory_adapter.cpp, pinned
-; against this same vendor DLL by gate G9. Two of them are adapted here because
-; the vendor's argument order differs from the port's (see src/xg_xs_shim.cpp).
+; against this same vendor DLL by gate G9; plus XGInitializeLibrary,
+; XGTerminateLibrary, XGEnableExclusiveLocking, XGEnterExclusiveLock,
+; XGLeaveExclusiveLock and XGSetHardwareVersion, implemented in
+; src/xg_xs_shim.cpp from the declarations the XG header carries. Two of the
+; ports are adapted here because the vendor's argument order differs from the
+; port's (see src/xg_xs_shim.cpp).
 ;
-; The remaining 22 are refusals in src/xg_xs_shim.cpp: each logs its own name
+; The remaining 16 are refusals in src/xg_xs_shim.cpp: each logs its own name
 ; once and returns E_NOTIMPL. Their signatures are not recovered in this
 ; repository, and a name that is exported but silently returns success would be
 ; the bug AGENTS.md §4 names -- so they refuse loudly instead.

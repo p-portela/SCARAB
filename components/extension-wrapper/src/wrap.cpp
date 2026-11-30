@@ -105,16 +105,160 @@ static const IID* const kListPcIids[] = {
 // console DMA IID is the one console interface IID that is *proven* - it is
 // exported by the console runtime at ordinal 100 - so this needs no guessing.
 // --------------------------------------------------------------------------
-struct CommandListWrapper : public ID3D12ConsDmaCommandList {
+// Private unwrap interface (never exported)
+//
+// The PC runtime only accepts objects it created: ExecuteCommandLists downcasts
+// its arguments to its own vtable and asserts otherwise (measured -- vkd3d says
+// "unsafe_impl_from_ID3D12CommandList Failed assertion"). A wrapper list is not
+// one of its objects, so the queue has to swap it back for the PC list behind
+// it. This interface is how it asks, without guessing from pointers.
+// --------------------------------------------------------------------------
+static const IID IID_IScarabPcObject =
+    {0x9d3f0a51, 0x2b6c, 0x4e8a, {0x9c, 0x11, 0x7f, 0x3e, 0x52, 0xaa, 0x0d, 0x41}};
+
+struct IScarabPcObject : public IUnknown {
+    virtual void* STDMETHODCALLTYPE ScarabPcObject() = 0;
+};
+
+struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObject {
     ID3D12GraphicsCommandList6* m_pc;
     ID3D12DeviceX*              m_device;   // owning wrapper, not addref'd
+    ID3D12Device4*              m_pcDevice; // PC device, not addref'd; backs fills
     LONG m_ref;
     bool m_isDma;
     UINT m_backStencilRef;                  // PC has a front reference only
 
-    CommandListWrapper(ID3D12GraphicsCommandList6* pc, ID3D12DeviceX* dev, bool isDma)
-        : m_pc(pc), m_device(dev), m_ref(1), m_isDma(isDma), m_backStencilRef(0) {}
-    virtual ~CommandListWrapper() {}
+    // Fill sources stay alive until this list is destroyed: a fill only
+    // *records* the copy, so releasing the upload before the GPU runs the list
+    // would be a use-after-free. Dropping them with the list is the same
+    // lifetime D3D12 already requires of the list relative to its execution.
+    struct FillUpload { ID3D12Resource* res; FillUpload* next; };
+    FillUpload* m_fillUploads;
+
+    CommandListWrapper(ID3D12GraphicsCommandList6* pc, ID3D12DeviceX* dev, bool isDma,
+                       ID3D12Device4* pcDevice = nullptr)
+        : m_pc(pc), m_device(dev), m_pcDevice(pcDevice), m_ref(1), m_isDma(isDma),
+          m_backStencilRef(0), m_fillUploads(nullptr) {}
+    virtual ~CommandListWrapper() {
+        while (m_fillUploads) {
+            FillUpload* n = m_fillUploads->next;
+            if (m_fillUploads->res) m_fillUploads->res->Release();
+            delete m_fillUploads;
+            m_fillUploads = n;
+        }
+    }
+
+    // Record `SizeBytes` of `Value` at `Offset` into a buffer.
+    //
+    // D3D12 has no pattern fill -- the console's command processor does it in
+    // hardware -- so the PC equivalent is the one this runtime does have: the
+    // value materialised once in a mapped UPLOAD buffer and copied into the
+    // destination by the copy engine in chunks. That is a real translation of
+    // the documented semantics (every 4-byte word of the range becomes Value),
+    // not a stand-in for it.
+    bool record_uniform_fill(ID3D12Resource* pResource, UINT64 Offset, UINT64 SizeBytes,
+                             UINT32 Value, const char* what) {
+        if (!pResource) {
+            wlog("%s: null resource -> refused (nothing recorded)", what);
+            return false;
+        }
+        if (SizeBytes == 0) {
+            wlog("%s: zero size -> nothing to do", what);
+            return true;
+        }
+        if (!m_pc || !m_pcDevice) {
+            wlog("%s: no PC command list/device bound -> refused (nothing recorded)", what);
+            return false;
+        }
+
+        const UINT64 kChunk = 64ull * 1024ull;
+        const UINT64 chunk = SizeBytes < kChunk ? SizeBytes : kChunk;
+
+        D3D12_HEAP_PROPERTIES heap = {};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        heap.CreationNodeMask = 1;
+        heap.VisibleNodeMask = 1;
+
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = chunk;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.Format = DXGI_FORMAT_UNKNOWN;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        ID3D12Resource* up = nullptr;
+        HRESULT hr = m_pcDevice->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_ID3D12Resource, (void**)&up);
+        if (FAILED(hr) || !up) {
+            wlog("%s: upload buffer creation failed (0x%08lx) -> refused, nothing recorded",
+                 what, (unsigned long)hr);
+            return false;
+        }
+
+        void* p = nullptr;
+        D3D12_RANGE noRead = {0, 0};
+        hr = up->Map(0, &noRead, &p);
+        if (FAILED(hr) || !p) {
+            wlog("%s: upload buffer Map failed (0x%08lx) -> refused, nothing recorded",
+                 what, (unsigned long)hr);
+            up->Release();
+            return false;
+        }
+        for (UINT64 i = 0; i + 4 <= chunk; i += 4) memcpy((unsigned char*)p + i, &Value, 4);
+        if (chunk & 3ull)
+            memcpy((unsigned char*)p + (chunk & ~3ull), &Value, (size_t)(chunk & 3ull));
+        up->Unmap(0, nullptr);
+
+        // The console call states no resource-state requirement because its
+        // command processor handles coherence; on PC the copy engine needs
+        // COPY_DEST. COMMON is the state a buffer is created in and the state it
+        // is left in afterwards; a resource already in another state is a
+        // caller error the debug layer reports rather than one this code guesses
+        // its way out of.
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        b.Transition.pResource = pResource;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        m_pc->ResourceBarrier(1, &b);
+
+        UINT64 done = 0, copies = 0;
+        while (done < SizeBytes) {
+            const UINT64 n = (SizeBytes - done < chunk) ? (SizeBytes - done) : chunk;
+            m_pc->CopyBufferRegion(pResource, Offset + done, up, 0, n);
+            done += n;
+            copies++;
+        }
+
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        m_pc->ResourceBarrier(1, &b);
+
+        // Lease the upload. If even the lease node cannot be allocated the
+        // buffer is leaked on purpose rather than released: the recorded copy
+        // would otherwise read freed memory when the GPU runs it.
+        FillUpload* node = new (std::nothrow) FillUpload;
+        if (!node) {
+            wlog("%s: could not track the upload buffer -> leaking it on purpose so the "
+                 "recorded copy stays valid", what);
+        } else {
+            node->res = up;
+            node->next = m_fillUploads;
+            m_fillUploads = node;
+        }
+
+        wlog("%s(res=%p, off=%llu, size=%llu, value=0x%x) -> real: %llu-byte upload, "
+             "%llu CopyBufferRegion, COMMON->COPY_DEST->COMMON",
+             what, pResource, (unsigned long long)Offset, (unsigned long long)SizeBytes,
+             Value, (unsigned long long)chunk, (unsigned long long)copies);
+        return true;
+    }
 
     // ---- IUnknown: hand-written, QI is where the console IIDs are served -----
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -129,6 +273,11 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList {
         if (m_isDma && eq(riid, IID_ID3D12ConsDmaCommandList)) {
             *ppv = static_cast<ID3D12ConsDmaCommandList*>(this);
             AddRef(); audit_qi("dma-list", riid, S_OK);
+            return S_OK;
+        }
+        if (eq(riid, IID_IScarabPcObject)) {
+            *ppv = static_cast<IScarabPcObject*>(this);
+            AddRef();
             return S_OK;
         }
         // Unknown IID. If we serve it from the PC object the caller gets an
@@ -152,6 +301,7 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList {
         if (r == 0) { if (m_pc) m_pc->Release(); delete this; }
         return (ULONG)r;
     }
+    void* STDMETHODCALLTYPE ScarabPcObject() override { return m_pc; }
 
     // ---- generated ABI-exact forwarding (76 methods) -------------------------
     // Includes CopyResource, which the DMA interface also declares: the forward
@@ -181,12 +331,16 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList {
 
     void STDMETHODCALLTYPE FillMemoryWithPattern(ID3D12Resource* pResource, UINT64 Offset,
                                                  UINT64 SizeBytes, UINT Pattern) override {
-        // No PC equivalent: D3D12 has no pattern fill. The console command
-        // processor does it in hardware. Emulating it needs a compute shader (or
-        // a pre-filled staging buffer), which is real work, not a forward.
-        wlog("FillMemoryWithPattern(res=%p, off=%llu, size=%llu, pattern=0x%x) -> E_NOTIMPL "
-             "(needs compute-shader emulation)", pResource, (unsigned long long)Offset,
-             (unsigned long long)SizeBytes, Pattern);
+        // The pattern is one 32-bit value repeated, so a size that is not a
+        // multiple of 4 would need a partial write of the pattern. The console
+        // does not define one; refusing is the only answer that cannot be wrong.
+        if ((SizeBytes & 3ull) != 0) {
+            wlog("FillMemoryWithPattern: SizeBytes %llu is not a multiple of 4 -> refused "
+                 "(a 32-bit pattern cannot be written to a partial word)",
+                 (unsigned long long)SizeBytes);
+            return;
+        }
+        record_uniform_fill(pResource, Offset, SizeBytes, Pattern, "FillMemoryWithPattern");
     }
 
     void STDMETHODCALLTYPE OMSetSampleMaskX(UINT SampleMask) override {
@@ -220,10 +374,121 @@ struct CommandListWrapper : public ID3D12ConsDmaCommandList {
                  (unsigned long long)SizeBytes);
             return;
         }
-        wlog("FillRawBuffer(res=%p, off=%llu, size=%llu, value=0x%x) -> E_NOTIMPL "
-             "(needs compute-shader emulation)", pResource, (unsigned long long)Offset,
-             (unsigned long long)SizeBytes, Value);
+        record_uniform_fill(pResource, Offset, SizeBytes, Value, "FillRawBuffer");
     }
+};
+
+// --------------------------------------------------------------------------
+// Command queue wrapper
+//
+// Why it exists: ID3D12CommandQueue::ExecuteCommandLists only accepts objects the
+// runtime itself created. A wrapper list is not one of its objects -- the PC
+// runtime downcasts the pointer to its own vtable and asserts (measured under
+// vkd3d: "unsafe_impl_from_ID3D12CommandList Failed assertion"). So the queue is
+// where a wrapper list is swapped back for the PC list behind it. Without this a
+// console list can be created, filled and closed -- and never executed, which
+// made every command-list work in this layer unobservable.
+// --------------------------------------------------------------------------
+struct QueueWrapper : public ID3D12CommandQueue {
+    ID3D12CommandQueue* m_pc;
+    LONG m_ref;
+
+    explicit QueueWrapper(ID3D12CommandQueue* pc) : m_pc(pc), m_ref(1) {}
+    virtual ~QueueWrapper() {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        static const IID* const kIids[] = {
+            &IID_IUnknown, &IID_ID3D12Object, &IID_ID3D12DeviceChild,
+            &IID_ID3D12Pageable, &IID_ID3D12CommandQueue,
+        };
+        for (auto* iid : kIids)
+            if (eq(riid, *iid)) {
+                *ppv = static_cast<ID3D12CommandQueue*>(this);
+                AddRef();
+                audit_qi("queue", riid, S_OK);
+                return S_OK;
+            }
+        if (m_pc) {
+            HRESULT hr = m_pc->QueryInterface(riid, ppv);
+            audit_qi("queue", riid, hr);
+            if (SUCCEEDED(hr))
+                wlog("QI queue: UNKNOWN IID %08lx-%04x served unwrapped by the PC object",
+                     riid.Data1, riid.Data2);
+            return hr;
+        }
+        audit_qi("queue", riid, E_NOINTERFACE);
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG r = InterlockedDecrement(&m_ref);
+        if (r == 0) { if (m_pc) m_pc->Release(); delete this; }
+        return (ULONG)r;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppvDevice) override {
+        if (!ppvDevice) return E_POINTER;
+        *ppvDevice = nullptr;
+        if (m_pc) return m_pc->GetDevice(riid, ppvDevice);
+        return E_NOINTERFACE;
+    }
+
+    // The point of the wrapper: replace every list we own with the PC object it
+    // forwards to, and pass anything else through untouched (a title may hold a
+    // plain PC list it created itself).
+    void STDMETHODCALLTYPE ExecuteCommandLists(UINT NumCommandLists,
+                                               ID3D12CommandList* const* ppCommandLists) override {
+        if (!m_pc) {
+            wlog("ExecuteCommandLists(%u) with no PC queue -> refused", NumCommandLists);
+            return;
+        }
+        if (NumCommandLists == 0) {
+            m_pc->ExecuteCommandLists(0, ppCommandLists);
+            return;
+        }
+        if (!ppCommandLists) {
+            wlog("ExecuteCommandLists(%u): null array -> refused", NumCommandLists);
+            return;
+        }
+
+        ID3D12CommandList* onStack[32];
+        ID3D12CommandList** lists = onStack;
+        if (NumCommandLists > 32) {
+            lists = new (std::nothrow) ID3D12CommandList*[NumCommandLists];
+            if (!lists) {
+                wlog("ExecuteCommandLists(%u): out of memory unwrapping -> refused",
+                     NumCommandLists);
+                return;
+            }
+        }
+
+        UINT swapped = 0;
+        for (UINT i = 0; i < NumCommandLists; i++) {
+            ID3D12CommandList* l = ppCommandLists[i];
+            lists[i] = l;
+            if (!l) continue;
+            IScarabPcObject* u = nullptr;
+            if (SUCCEEDED(l->QueryInterface(IID_IScarabPcObject, (void**)&u)) && u) {
+                void* pc = u->ScarabPcObject();
+                u->Release();
+                if (pc) {
+                    lists[i] = static_cast<ID3D12CommandList*>(pc);
+                    swapped++;
+                }
+            }
+        }
+
+        m_pc->ExecuteCommandLists(NumCommandLists, lists);
+        if (swapped)
+            wlog("ExecuteCommandLists(%u) -> %u wrapper list(s) replaced by their PC list",
+                 NumCommandLists, swapped);
+        if (lists != onStack) delete[] lists;
+    }
+
+    // ---- generated ABI-exact forwarding (ID3D12CommandQueue) -----------------
+#include "gen_queue.inc"
 };
 
 // --------------------------------------------------------------------------
@@ -265,7 +530,32 @@ struct DeviceWrapper : public ID3D12DeviceX {
         return (ULONG)r;
     }
 
-    // ---- generated ABI-exact forwarding (53 methods) -------------------------
+    // Hand-written (removed from the generated set in tools/gen_wrappers.py):
+    // this is where a queue enters the process, and the wrapper is the only
+    // place that can unwrap a console list before submission.
+    HRESULT STDMETHODCALLTYPE CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC* pDesc,
+                                                 REFIID riid, void** ppCommandQueue) override {
+        if (!ppCommandQueue) return E_POINTER;
+        *ppCommandQueue = nullptr;
+        if (!m_pc) return E_FAIL;
+
+        ID3D12CommandQueue* pc = nullptr;
+        HRESULT hr = m_pc->CreateCommandQueue(pDesc, IID_ID3D12CommandQueue, (void**)&pc);
+        if (FAILED(hr) || !pc) {
+            wlog("CreateCommandQueue: PC runtime refused (0x%08lx)", (unsigned long)hr);
+            return hr;
+        }
+        QueueWrapper* w = new (std::nothrow) QueueWrapper(pc);
+        if (!w) { pc->Release(); return E_OUTOFMEMORY; }
+        hr = w->QueryInterface(riid, ppCommandQueue);
+        w->Release();
+        if (FAILED(hr)) pc->Release();
+        wlog("CreateCommandQueue(type=%u) -> wrapper, riid %08lx -> 0x%08lx",
+             pDesc ? (unsigned)pDesc->Type : 0u, riid.Data1, (unsigned long)hr);
+        return hr;
+    }
+
+    // ---- generated ABI-exact forwarding (52 methods) -------------------------
 #include "gen_device.inc"
 
     // ---- interception: CreateCommandList -----------------------------------
@@ -315,7 +605,7 @@ struct DeviceWrapper : public ID3D12DeviceX {
         if (viaCreate1 && (pCommandAllocator || pInitialState))
             pc->Reset(pCommandAllocator, pInitialState);
 
-        CommandListWrapper* w = new (std::nothrow) CommandListWrapper(pc, this, isDmaIid);
+        CommandListWrapper* w = new (std::nothrow) CommandListWrapper(pc, this, isDmaIid, m_pc);
         if (!w) { pc->Release(); return E_OUTOFMEMORY; }
         hr = w->QueryInterface(riid, ppCommandList);
         w->Release();
@@ -487,7 +777,7 @@ extern "C" int scarab_wrapper_selftest(void) {
     l2->RSSetDepthBiasX(10, 1.0f, 2.0f);        // recorded only
     l2->FillMemoryWithPattern(nullptr, 0, 16, 0xdeadbeef);
     l2->FillRawBuffer(nullptr, 0, 6, 0);        // 6 is not DWORD aligned -> rejected
-    l2->FillRawBuffer(nullptr, 0, 8, 0);        // aligned -> E_NOTIMPL path
+    l2->FillRawBuffer(nullptr, 0, 8, 0);        // aligned, but no PC list -> refused, no crash
     // slots are void-returning, so reaching the next line is the assertion:
     // NopX is list slot 22 and must refuse quietly rather than jump anywhere.
     l2->NopX();

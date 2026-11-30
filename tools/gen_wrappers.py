@@ -29,6 +29,16 @@ SKIP = {
     # hand-written: interception points (list.GetDevice must return the *wrapped*
     # device; device.CreateCommandList is where console command lists are created)
     "GetDevice", "CreateCommandList",
+    # hand-written: device.CreateCommandQueue is where the queue gets wrapped, so
+    # ExecuteCommandLists can replace a wrapper list with the PC list it forwards
+    # to -- the runtime only accepts its own objects there.
+    "CreateCommandQueue",
+}
+
+# Per-target extra skips, so a wrapper can hand-write one interception point
+# without taking it away from every other interface.
+SKIP_BY_TARGET = {
+    "ID3D12CommandQueue": {"ExecuteCommandLists"},
 }
 
 
@@ -181,10 +191,11 @@ def split_params(params):
 def emit(ifaces, target, wrapper_member="m_pc", indent="    "):
     lines = []
     total = 0
+    skip = SKIP | SKIP_BY_TARGET.get(target, set())
     for ifname, methods in chain(ifaces, target):
         lines.append("%s// ---- from %s ----" % (indent, ifname))
         for ret, name, params in methods:
-            if name in SKIP:
+            if name in skip:
                 continue
             args = []
             for p in split_params(params):

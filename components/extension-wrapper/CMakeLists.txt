@@ -20,11 +20,13 @@ file(MAKE_DIRECTORY "${_gen}")
 # the ABI. Note the -o form rather than shell redirection: `>` does not exist in
 # cmd.exe, so a redirect here would make the Windows build impossible.
 add_custom_command(
-  OUTPUT "${_gen}/gen_device.inc" "${_gen}/gen_clist.inc"
+  OUTPUT "${_gen}/gen_device.inc" "${_gen}/gen_clist.inc" "${_gen}/gen_queue.inc"
   COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/gen_wrappers.py"
           ID3D12Device4 --output "${_gen}/gen_device.inc"
   COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/gen_wrappers.py"
           ID3D12GraphicsCommandList6 --output "${_gen}/gen_clist.inc"
+  COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/gen_wrappers.py"
+          ID3D12CommandQueue --output "${_gen}/gen_queue.inc"
   DEPENDS "${CMAKE_SOURCE_DIR}/tools/gen_wrappers.py"
           "${SCARAB_VENDOR}/d3d12/include/d3d12.h"
   COMMENT "Generating ABI-exact forwarding stubs from d3d12.h"
@@ -54,7 +56,7 @@ add_custom_command(
 # somewhere on the include path gets used instead - exactly the silent drift this
 # generator exists to prevent.
 set_source_files_properties(
-  "${_gen}/gen_device.inc" "${_gen}/gen_clist.inc" ${_slots}
+  "${_gen}/gen_device.inc" "${_gen}/gen_clist.inc" "${_gen}/gen_queue.inc" ${_slots}
   PROPERTIES HEADER_FILE_ONLY TRUE)
 
 # Object library so the self-test can exercise the same code the DLL ships.
@@ -63,6 +65,7 @@ add_library(scarab_wrapper_impl OBJECT
   src/guid_defs.cpp
   "${_gen}/gen_device.inc"
   "${_gen}/gen_clist.inc"
+  "${_gen}/gen_queue.inc"
   ${_slots}
 )
 target_include_directories(scarab_wrapper_impl PUBLIC

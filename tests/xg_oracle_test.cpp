@@ -187,6 +187,61 @@ int main(int argc, char** argv) {
                   "exported XGValidateDepthStencilSwizzleMode: valid/refused matches the vendor",
                   bad, 0, 0);
 
+            // --- the library-state contract, which the shim implements itself
+            // (the vendor cannot be asked: its state is process-global and the
+            // oracle must not initialise it). The header pins each answer, so
+            // these are checked against the header's wording, not against the
+            // vendor's current state.
+            typedef HRESULT (WINAPI *PFN_Lib)(void);
+            typedef BOOL (WINAPI *PFN_Enter)(void);
+            typedef void (WINAPI *PFN_Leave)(void);
+            typedef void (WINAPI *PFN_LockEnable)(int32_t);
+            typedef void (WINAPI *PFN_SetVersion)(uint32_t);
+
+            auto p_init = (PFN_Lib)GetProcAddress(shim, "XGInitializeLibrary");
+            auto p_term = (PFN_Lib)GetProcAddress(shim, "XGTerminateLibrary");
+            auto p_enter = (PFN_Enter)GetProcAddress(shim, "XGEnterExclusiveLock");
+            auto p_leave = (PFN_Leave)GetProcAddress(shim, "XGLeaveExclusiveLock");
+            auto p_enable = (PFN_LockEnable)GetProcAddress(shim, "XGEnableExclusiveLocking");
+            auto p_version = (PFN_SetVersion)GetProcAddress(shim, "XGSetHardwareVersion");
+            if (!p_init || !p_term || !p_enter || !p_leave || !p_enable || !p_version) {
+                printf("FAIL shim is missing a library-state export\n");
+                fails++;
+            } else {
+                // "if XG_XS is already initialised, XGInitializeLibrary will
+                // return S_FALSE instead of S_OK" -- both directions, in order.
+                check(p_init() == S_OK, "XGInitializeLibrary: first call is S_OK", 0, 0, 0);
+                check(p_init() == S_FALSE, "XGInitializeLibrary: repeat call is S_FALSE", 0, 0, 0);
+                check(p_term() == S_OK, "XGTerminateLibrary: call after init is S_OK", 0, 0, 0);
+                check(p_term() == S_FALSE, "XGTerminateLibrary: repeat call is S_FALSE", 0, 0, 0);
+
+                // "If exclusive locking is disabled, these APIs will do nothing
+                // (and XGEnterExclusiveLock will return FALSE)."
+                check(p_enter() == FALSE, "XGEnterExclusiveLock: FALSE while locking is disabled",
+                      0, 0, 0);
+                p_enable(1);
+                check(p_enter() == TRUE, "XGEnterExclusiveLock: TRUE once locking is enabled",
+                      0, 0, 0);
+                p_leave();
+                check(p_enter() == TRUE, "XGEnterExclusiveLock: re-entrant after Leave", 0, 0, 0);
+                p_leave();
+                p_enable(0);
+                check(p_enter() == FALSE, "XGEnterExclusiveLock: FALSE again after disabling",
+                      0, 0, 0);
+
+                // void, 4-byte version: the call must exist and survive any value.
+                p_version(0x2u);
+                p_version(0xffffffffu);
+                check(true, "XGSetHardwareVersion: accepts a version and returns", 0, 0, 0);
+
+                // Refused, and still named as such: the descriptor validation
+                // needs the table semantics this repo does not have.
+                typedef int32_t (WINAPI *PFN_ValidateDesc)(uint32_t, const uint32_t*, uint32_t);
+                auto p_vd = (PFN_ValidateDesc)GetProcAddress(shim, "XGValidateDescriptor");
+                check(p_vd && p_vd(0, nullptr, 0) == (int32_t)0x80004001,
+                      "XGValidateDescriptor: still refuses with E_NOTIMPL", 0, 0, 0);
+            }
+
             auto shim_optimal =
                 (PFN_Optimal)GetProcAddress(shim, "XGComputeOptimalSwizzleMode");
             bad = 0;

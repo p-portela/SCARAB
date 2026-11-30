@@ -25,11 +25,21 @@
 #include "console_extensions.h"
 #include "iid_console.inc"                  // the console IIDs (proven set)
 
+#include <cstring>
+
 typedef HRESULT (WINAPI *PFN_CreateDevice)(void*, D3D_FEATURE_LEVEL, const IID*, void**);
+
+// One 4-byte word of the destination, as the fill calls left it.
+static unsigned expected_word(unsigned i) {
+    if (i >= 2 && i < 5) return 0xCAFEBABEu;              // FillMemoryWithPattern, 12 bytes @8
+    if (i >= (65540u / 4) && i < (65548u / 4)) return 0x11223344u;  // FillRawBuffer, 8 bytes
+    return 0xDEADBEEFu;                                   // FillRawBuffer, whole buffer
+}
 
 int main(int argc, char** argv) {
     const char* dll = (argc > 1) ? argv[1] : "d3d12_xs.dll";
     setvbuf(stdout, nullptr, _IONBF, 0);   // unbuffered: output survives a crash
+    int failures = 0;
     printf("== integration test ==\n");
     HMODULE h = LoadLibraryA(dll);
     if (!h) { printf("FAIL LoadLibrary(%s) err=%lu\n", dll, GetLastError()); return 2; }
@@ -99,10 +109,125 @@ int main(int argc, char** argv) {
                 printf("WARN command list GetDevice did not return the wrapper device\n");
             gcl->Release();
         }
+        // 4. E2E: FillRawBuffer / FillMemoryWithPattern must actually write.
+        //    The value is uploaded and copied by the real PC copy engine, then
+        //    read back through a READBACK buffer -- this checks bytes the GPU
+        //    produced, not that a function returned.
+        {
+            ID3D12ConsDmaCommandList* fdma = nullptr;
+            ID3D12GraphicsCommandList* fgcl = nullptr;
+            ID3D12Resource *dst = nullptr, *rd = nullptr;
+            ID3D12CommandQueue* queue = nullptr;
+            ID3D12Fence* fence = nullptr;
+            HANDLE ev = nullptr;
+            const UINT64 kSize = 3ull * 65536ull;
+
+            D3D12_HEAP_PROPERTIES hp = {};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            hp.CreationNodeMask = 1;
+            hp.VisibleNodeMask = 1;
+            D3D12_HEAP_PROPERTIES hpr = hp;
+            hpr.Type = D3D12_HEAP_TYPE_READBACK;
+
+            D3D12_RESOURCE_DESC bd = {};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = kSize;
+            bd.Height = 1;
+            bd.DepthOrArraySize = 1;
+            bd.MipLevels = 1;
+            bd.Format = DXGI_FORMAT_UNKNOWN;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                              D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              IID_ID3D12Resource, (void**)&dst);
+            if (SUCCEEDED(hr))
+                hr = dev->CreateCommittedResource(&hpr, D3D12_HEAP_FLAG_NONE, &bd,
+                                                  D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                  IID_ID3D12Resource, (void**)&rd);
+            if (SUCCEEDED(hr) && dst && rd)
+                hr = ((IUnknown*)list)->QueryInterface(IID_ID3D12ConsDmaCommandList, (void**)&fdma);
+            if (SUCCEEDED(hr) && fdma)
+                hr = ((IUnknown*)list)->QueryInterface(IID_ID3D12GraphicsCommandList, (void**)&fgcl);
+            if (SUCCEEDED(hr) && fgcl) {
+                D3D12_COMMAND_QUEUE_DESC qd = {};
+                qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+                hr = dev->CreateCommandQueue(&qd, IID_ID3D12CommandQueue, (void**)&queue);
+            }
+            if (SUCCEEDED(hr) && queue)
+                hr = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_ID3D12Fence, (void**)&fence);
+            if (FAILED(hr) || !queue || !fence) {
+                printf("FAIL fill test setup (0x%08lx)\n", (unsigned long)hr);
+                failures++;
+            } else {
+                // whole buffer, a partial range at a 4-byte (not 512-byte)
+                // offset, and a pattern -- the last is what a misaligned size
+                // must refuse, so the call after it changes nothing.
+                fdma->FillRawBuffer(dst, 0, kSize, 0xDEADBEEF);
+                fdma->FillRawBuffer(dst, 65540, 8, 0x11223344);
+                fdma->FillMemoryWithPattern(dst, 8, 12, 0xCAFEBABE);
+                fdma->FillMemoryWithPattern(dst, 16, 6, 0x55555555);   // 6 not a multiple of 4
+
+                D3D12_RESOURCE_BARRIER b = {};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition.pResource = dst;
+                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                fgcl->ResourceBarrier(1, &b);
+                fgcl->CopyBufferRegion(rd, 0, dst, 0, kSize);
+                fgcl->Close();
+
+                ID3D12CommandList* exec = (ID3D12CommandList*)list;
+                queue->ExecuteCommandLists(1, &exec);
+                ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                queue->Signal(fence, 1);
+                bool done = false;
+                if (ev && fence->SetEventOnCompletion(1, ev) == S_OK)
+                    done = WaitForSingleObject(ev, 30000) == WAIT_OBJECT_0;
+                else
+                    done = fence->GetCompletedValue() >= 1;
+
+                void* p = nullptr;
+                D3D12_RANGE rr = {0, (SIZE_T)kSize};
+                if (!done) {
+                    printf("FAIL fill test: the GPU never finished (fence)\n");
+                    failures++;
+                } else if (FAILED(rd->Map(0, &rr, &p)) || !p) {
+                    printf("FAIL fill test: readback Map failed\n");
+                    failures++;
+                } else {
+                    const unsigned* got = (const unsigned*)p;
+                    unsigned bad = 0, first = 0;
+                    for (unsigned i = 0; i < (unsigned)(kSize / 4); i++)
+                        if (got[i] != expected_word(i)) {
+                            if (!bad) first = i;
+                            bad++;
+                        }
+                    printf("%s fill: %u words read back from the copy engine, %u wrong\n",
+                           bad ? "FAIL" : "ok  ", (unsigned)(kSize / 4), bad);
+                    if (bad) {
+                        printf("     first wrong word %u: got 0x%08x, want 0x%08x\n",
+                               first, got[first], expected_word(first));
+                        failures++;
+                    }
+                    D3D12_RANGE none = {0, 0};
+                    rd->Unmap(0, &none);
+                }
+            }
+            if (ev) CloseHandle(ev);
+            if (fence) fence->Release();
+            if (queue) queue->Release();
+            if (fgcl) fgcl->Release();
+            if (fdma) fdma->Release();
+            if (rd) rd->Release();
+            if (dst) dst->Release();
+        }
         ((IUnknown*)list)->Release();
     }
     if (alloc) alloc->Release();
     dev->Release();
     printf("== done ==\n");
-    return 0;
+    return failures ? 1 : 0;
 }
