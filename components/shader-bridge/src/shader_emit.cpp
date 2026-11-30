@@ -555,9 +555,12 @@ std::string operand(uint32_t code, const std::map<unsigned, std::string>& regs,
            "are not constants)", code);
 }
 
-Body emit_body(const std::vector<uint32_t>& in) {
+Body emit_body(const std::vector<uint32_t>& in,
+               const std::map<unsigned, std::string>& seed = {}) {
     const std::vector<uint32_t> words = strip_record(in);
-    std::map<unsigned, std::string> regs;
+    // Seeded from the input signature: a vGPR the interface lands in is readable
+    // without any instruction having written it.
+    std::map<unsigned, std::string> regs = seed;
     // EXEC at entry is every lane enabled: the ISA's state, not a guess. It is
     // carried as data so a save/restore round-trip survives; predication is not
     // honoured, and the note below says so.
@@ -794,6 +797,31 @@ Body emit_body(const std::vector<uint32_t>& in) {
     return out;
 }
 
+// {vgpr: expression}: the values the input signature lands in. The ISG1 element
+// carries the register and a component mask, so this is read, not assumed. A float
+// input is viewed as bits; a one-component element is declared as a scalar and is
+// used without a swizzle.
+std::map<unsigned, std::string> input_seed(const std::vector<Elem>& isg) {
+    std::map<unsigned, std::string> seed;
+    for (const Elem& e : isg) {
+        const bool is_float = e.component == "float32";
+        if (!is_float && e.component != "uint32" && e.component != "int32" &&
+            e.component != "sint32")
+            continue;
+        const std::string name = "input." + field_name(e);
+        std::vector<unsigned> bits;
+        for (unsigned i = 0; i < 4; ++i) if ((e.mask >> i) & 1u) bits.push_back(i);
+        for (size_t k = 0; k < bits.size(); ++k) {
+            static const char* kAxis = "xyzw";
+            const std::string ref = bits.size() == 1
+                ? name
+                : name + "." + std::string(1, kAxis[k]);
+            seed[e.reg + bits[k]] = is_float ? "asuint(" + ref + ")" : ref;
+        }
+    }
+    return seed;
+}
+
 // The code words of the payload, exactly the span scarab_shader_unwrap reports.
 std::vector<uint32_t> code_words(const void* fssm, size_t fssm_size) {
     const void* span = nullptr;
@@ -841,7 +869,7 @@ extern "C" int scarab_shader_emit_hlsl(const void* container, size_t container_s
         lines.push_back("");
 
         try {
-            const Body body_out = emit_body(code_words(fssm, fssm_size));
+            const Body body_out = emit_body(code_words(fssm, fssm_size), input_seed(isg));
             lines.push_back("float4 main(PSInput input) : SV_Target {");
             for (const std::string& l : body_out.lines) lines.push_back("    " + l);
             lines.push_back("    return " + body_out.output + ";");

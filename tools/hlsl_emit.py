@@ -128,6 +128,33 @@ def interface(container):
     return sigs["ISG1"]["elements"], sigs["OSG1"]["elements"]
 
 
+_COMPONENT_TYPE = {"float32": "float", "uint32": "uint", "int32": "int",
+                   "sint32": "int"}
+
+
+def input_seed(isg):
+    """{vgpr: expression} for the values the input signature lands in.
+
+    The ISG1 element carries the register the input arrives in and a component
+    mask, so this is read from the container rather than assumed. A float input is
+    viewed as bits (registers hold bits); a one-component element is declared as a
+    scalar, so it is used without a swizzle.
+    """
+    seed = {}
+    for elem in isg:
+        ty = _COMPONENT_TYPE.get(elem["component"])
+        if ty is None:
+            continue
+        name = elem["semantic"] + (str(elem["semantic_index"])
+                                   if elem["semantic_index"] else "")
+        bits = [i for i in range(4) if (elem["mask"] >> i) & 1]
+        for ordinal, i in enumerate(bits):
+            ref = ("input." + name if len(bits) == 1
+                   else "input.%s.%s" % (name, "xyzw"[ordinal]))
+            seed[elem["register"] + i] = "asuint(%s)" % ref if ty == "float" else ref
+    return seed
+
+
 def code_words(container):
     code = fssm_bindings.code_bytes(fssm_bindings.load_payload(container))[0]
     return list(struct.unpack("<%dI" % (len(code) // 4), code[:len(code) // 4 * 4]))
@@ -205,7 +232,7 @@ def _sop_literal(fam, w):
     return (w & 0xFF) == LITERAL or ((w >> 8) & 0xFF) == LITERAL
 
 
-def emit_body(words):
+def emit_body(words, seed=None):
     """(lines, output) for the modelled instruction subset.
 
     Operand fields come from rdna2_classify's measured layout, and the inline
@@ -215,7 +242,9 @@ def emit_body(words):
     measured yet. Same for every opcode outside the subset below.
     """
     words = rc.strip_record(words)
-    regs = {}
+    # Seeded from the input signature: a vGPR the interface lands in is readable
+    # without any instruction having written it.
+    regs = dict(seed or {})
     # EXEC at entry is every lane enabled: that is the ISA's state, not a guess.
     # Modelling it as data means the mask a shader saves and restores is carried
     # correctly; it does not mean predication is honoured (see the note below).
@@ -453,7 +482,7 @@ def emit(container, check=False):
     lines.append(CBUFFER)
     lines.append("")
     try:
-        body, output = emit_body(code_words(container))
+        body, output = emit_body(code_words(container), input_seed(isg))
     except EmitterError as ex:
         lines.append("%s %s" % (WITHHELD, ex))
     else:
