@@ -134,6 +134,7 @@ WITHHELD = "// entry point withheld:"
 # the modelled instruction subset, by opcode
 SOPP_NO_EFFECT = {0x00, 0x0C, 0x1F, 0x20}   # s_nop, s_waitcnt, s_code_end, s_inst_prefetch
 VOP1_MOV_B32 = 0x01
+VOP1_CVT_U32_F32 = 0x07
 VOP2_MIN_U16 = 0x2F
 
 
@@ -150,6 +151,7 @@ def emit_body(words):
     regs = {}
     lines = []
     output = None
+    scalar_ops = 0
     for i, _, fam in rc.walk(words):
         w = words[i]
         if fam == "SOPP":
@@ -171,11 +173,17 @@ def emit_body(words):
                                    % (rc.sopp_opcode(w), rc.name_of("SOPP", w)))
             continue
         if fam == "VOP1":
-            if rc.vop1_opcode(w) != VOP1_MOV_B32:
-                raise EmitterError("VOP1 opcode 0x%x not modelled (%s)"
-                                   % (rc.vop1_opcode(w), rc.name_of("VOP1", w)))
+            op = rc.vop1_opcode(w)
             dst, src0 = rc.vop1_fields(w)
-            lines.append("uint v%d = %s;" % (dst, _operand(src0, regs)))
+            if op == VOP1_MOV_B32:
+                lines.append("uint v%d = %s;" % (dst, _operand(src0, regs)))
+            elif op == VOP1_CVT_U32_F32:
+                # A register holds a bit pattern here, so the float view is
+                # asfloat(); the cast itself is D3D's saturating one.
+                lines.append("uint v%d = (uint)asfloat(%s);" % (dst, _operand(src0, regs)))
+            else:
+                raise EmitterError("VOP1 opcode 0x%x not modelled (%s)"
+                                   % (op, rc.name_of("VOP1", w)))
             regs[dst] = "v%d" % dst
             continue
         if fam == "VOP2":
@@ -196,11 +204,33 @@ def emit_body(words):
             output = "float4(%s)" % ", ".join(comps)
             lines.append("// exp mrt, %s" % ", ".join(comps))
             continue
+        # Scalar-register families: SOP1/SOP2/SOPC/SOPK write SGPRs, SCC and
+        # hardware mode registers. The modelled subset consumes only vGPRs,
+        # inline integers and the EXP payload, and _operand refuses any source it
+        # cannot account for -- so a scalar-only instruction cannot change a value
+        # the output depends on. Branches and calls are control flow and stay
+        # refused: the words after a taken branch are not the words that execute.
+        if fam in ("SOP1", "SOP2", "SOPC", "SOPK"):
+            if fam == "SOP1" and _opcode_of(fam, w) in rc.SOP1_FLOW:
+                raise EmitterError("SOP1 opcode 0x%x (%s) is control flow: a taken "
+                                   "branch is not the stream that executes"
+                                   % (_opcode_of(fam, w), rc.name_of(fam, w)))
+            if fam == "SOPK" and _opcode_of(fam, w) in rc.SOPK_FLOW:
+                raise EmitterError("SOPK opcode 0x%x (%s) is a call: control flow"
+                                   % (_opcode_of(fam, w), rc.name_of(fam, w)))
+            scalar_ops += 1
+            continue
+
         raise EmitterError("%s opcode 0x%x (%s) not modelled: word 0x%08x"
                            % (fam, _opcode_of(fam, w), rc.name_of(fam, w), w))
 
     if output is None:
         raise EmitterError("no export: the shader would write nothing")
+    if scalar_ops:
+        # A recorded divergence, stated where it applies rather than in a log.
+        lines.insert(0, "// %d scalar-register op(s) recorded, not honoured: they "
+                        "write SGPRs/SCC, which the emitted subset does not read"
+                     % scalar_ops)
     return lines, output
 
 

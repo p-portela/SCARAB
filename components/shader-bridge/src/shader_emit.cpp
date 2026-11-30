@@ -418,6 +418,7 @@ Body emit_body(const std::vector<uint32_t>& in) {
     std::map<unsigned, std::string> regs;
     Body out;
     bool have_output = false;
+    unsigned scalar_ops = 0;
 
     for (size_t i = 0; i < words.size();) {
         const char* fam = nullptr;
@@ -445,12 +446,21 @@ Body emit_body(const std::vector<uint32_t>& in) {
             continue;
         }
         if (!std::strcmp(fam, "VOP1")) {
-            if (vop1_opcode(w) != 0x01)
-                refuse("VOP1 opcode 0x%x not modelled (%s)",
-                       vop1_opcode(w), name_of(fam, w).c_str());
+            const uint32_t op = vop1_opcode(w);
             const unsigned dst = (w >> 17) & 0xFFu;
             const uint32_t src0 = w & 0x1FFu;
-            out.lines.push_back("uint v" + std::to_string(dst) + " = " + operand(src0, regs) + ";");
+            if (op == 0x01u) {              // v_mov_b32
+                out.lines.push_back("uint v" + std::to_string(dst) + " = " +
+                                    operand(src0, regs) + ";");
+            } else if (op == 0x07u) {       // v_cvt_u32_f32
+                // A register holds a bit pattern here, so the float view is
+                // asfloat(); the cast is D3D's saturating one, which is exactly
+                // what the hardware does (checked on RX 6700 XT and WARP).
+                out.lines.push_back("uint v" + std::to_string(dst) + " = (uint)asfloat(" +
+                                    operand(src0, regs) + ");");
+            } else {
+                refuse("VOP1 opcode 0x%x not modelled (%s)", op, name_of(fam, w).c_str());
+            }
             regs[dst] = "v" + std::to_string(dst);
             i += len;
             continue;
@@ -484,11 +494,37 @@ Body emit_body(const std::vector<uint32_t>& in) {
             i += len;
             continue;
         }
+        if (!std::strcmp(fam, "SOP1") || !std::strcmp(fam, "SOP2") ||
+            !std::strcmp(fam, "SOPC") || !std::strcmp(fam, "SOPK")) {
+            // Scalar-register families write SGPRs, SCC and mode registers; the
+            // modelled subset reads only vGPRs and refuses any operand it cannot
+            // account for, so they cannot change the output. Control flow stays
+            // refused: the words after a taken branch are not the words that run.
+            const uint32_t op = opcode_of(fam, w);
+            if (!std::strcmp(fam, "SOP1") &&
+                (op == 0x20 || op == 0x21 || op == 0x22 || op == 0x23))
+                refuse("SOP1 opcode 0x%x (%s) is control flow: a taken branch is "
+                       "not the stream that executes", op, name_of(fam, w).c_str());
+            if (!std::strcmp(fam, "SOPK") && op == 0x16)
+                refuse("SOPK opcode 0x%x (%s) is a call: control flow",
+                       op, name_of(fam, w).c_str());
+            ++scalar_ops;
+            i += len;
+            continue;
+        }
         refuse("%s opcode 0x%x (%s) not modelled: word 0x%08x",
                fam, opcode_of(fam, w), name_of(fam, w).c_str(), w);
     }
 
     if (!have_output) refuse("no export: the shader would write nothing");
+    if (scalar_ops) {
+        // A recorded divergence, stated where it applies rather than in a log.
+        char note[160];
+        std::snprintf(note, sizeof(note),
+                      "// %u scalar-register op(s) recorded, not honoured: they write "
+                      "SGPRs/SCC, which the emitted subset does not read", scalar_ops);
+        out.lines.insert(out.lines.begin(), note);
+    }
     return out;
 }
 

@@ -106,6 +106,11 @@ VOP2_FIXED_EXTRA = {"V_MADMK_F32", "V_MADAK_F32", "V_FMAMK_F32", "V_FMAAK_F32",
 # boundary bug in the corpus (12,171 streams stopped there).
 SOPK_IMM32 = 0x15   # S_SETREG_IMM32_B32
 
+# SOP1/SOPK instructions that move control flow. Everything else in those families
+# writes SGPRs/SCC only, which the emitter never reads (see docs/shader-phase1.md).
+SOP1_FLOW = {0x20, 0x21, 0x22, 0x23}   # s_getpc_b64, s_setpc_b64, s_swappc_b64, s_rfe_b64
+SOPK_FLOW = {0x16}                      # s_call_b64
+
 
 def src0_of(fam, word):
     """The SRC0 field for the 1-dword families that can carry a literal.
