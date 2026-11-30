@@ -36,15 +36,29 @@ def load():
     return open(H, encoding="utf-8", errors="replace").read()
 
 
+class ConditionalError(RuntimeError):
+    """A preprocessor conditional this parser cannot decide.
+
+    Raised, never guessed: silently evaluating an unknown directive to False takes
+    the #else branch, which is how a header bump would quietly change the set of
+    methods we forward.
+    """
+
+
 def eval_cond(expr, defined):
     """Evaluate a simple #if condition for our target (clang, _WIN32, C++)."""
     e = re.sub(r"defined\s*\(\s*(\w+)\s*\)",
                lambda m: "True" if m.group(1) in defined else "False", expr)
-    e = e.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+    e = re.sub(r"defined\s+(\w+)",
+               lambda m: "True" if m.group(1) in defined else "False", e)
+    e = e.replace("&&", " and ").replace("||", " or ")
+    # Replace a bare `!` only: turning `!=` into ` not =` is a syntax error that
+    # the old `except: return False` swallowed.
+    e = re.sub(r"!(?!=)", " not ", e)
     try:
         return bool(eval(e, {"__builtins__": {}}, {}))
-    except Exception:
-        return False
+    except Exception as exc:  # noqa: BLE001
+        raise ConditionalError(f"cannot evaluate #if {expr!r}: {exc}") from exc
 
 
 def resolve_conditionals(body, defined=("__cplusplus", "_WIN32")):
@@ -55,12 +69,18 @@ def resolve_conditionals(body, defined=("__cplusplus", "_WIN32")):
     #else branch (23 occurrences). We compile with clang on Windows, so the
     else branch is the live one. Without this step the parser sees both and
     emits two conflicting declarations of the same method.
+
+    Only #if/#else/#endif are understood. #ifdef/#ifndef/#elif are refused rather
+    than folded into the wrong branch.
     """
     ds = set(defined)
     lines = body.split("\n")
     out, i = [], 0
     while i < len(lines):
         s = lines[i].strip()
+        if s.startswith(("#ifdef", "#ifndef", "#elif")):
+            raise ConditionalError(
+                "unhandled preprocessor directive inside an interface body: %r" % s)
         if s.startswith("#if"):
             cond = eval_cond(s[3:].strip(), ds)
             depth, j, haselse, elsej = 1, i + 1, False, None
@@ -202,16 +222,22 @@ def main():
             out_path = a.split("=", 1)[1]
 
     txt = load()
-    ifaces = interfaces(txt)
     target = args[0] if args else "ID3D12Device4"
-    body, n = emit(ifaces, target)
+    try:
+        ifaces = interfaces(txt)
+        body, n = emit(ifaces, target)
+    except ConditionalError as exc:
+        # Fail the build loudly rather than emit a method set we guessed at.
+        sys.stderr.write("FAIL %s\n" % exc)
+        return 1
     sys.stderr.write("parsed %d interfaces; emitted %d methods for %s\n" % (len(ifaces), n, target))
     if out_path:
         with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(body + "\n")
     else:
         print(body)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

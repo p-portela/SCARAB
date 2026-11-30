@@ -86,6 +86,21 @@ def derive_token(console_names, shared_names):
     return best, appear[best], [r for r in ranked[1:] if appear[r] == appear[best]]
 
 
+def code_only(text):
+    """`text` with comments and string/char literals blanked out.
+
+    The check below asks "does this repository define that symbol?", and a name
+    that survives only inside a comment or a log message must not answer yes:
+    otherwise a rename that leaves the old name in a comment passes silently and
+    the .def exports a symbol nothing defines.
+    """
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)     # /* block comments */
+    text = re.sub(r"//[^\n]*", " ", text)                  # // line comments
+    text = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text)      # string literals
+    text = re.sub(r"'(?:\\.|[^'\\\n])*'", "''", text)      # char literals
+    return text
+
+
 def source_symbols():
     """Every identifier this repository defines that looks like an export symbol."""
     pat = re.compile(r"\b(?:IID_)?(?:ID3D12|D3D12)[A-Za-z0-9_]+\b")
@@ -99,7 +114,7 @@ def source_symbols():
                 text = open(os.path.join(root, name), encoding="utf-8").read()
             except OSError:
                 continue
-            found.update(pat.findall(text))
+            found.update(pat.findall(code_only(text)))
     return found
 
 
