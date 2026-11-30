@@ -494,6 +494,13 @@ bool writes_discard(unsigned code) { return code == 125; }   // null dst
 
 const bool kMaskData = true;      // EXEC/VCC modelled as a pair of dwords
 
+// A shader's entry scalars are the dispatch's user data: SGPR n carries user
+// dword n, which the host binds. Declared where it is used so a body that reads
+// sN is not silently reading a zero.
+const unsigned kUserDataDwords = 32;
+const char* const kUserDataDecl =
+    "cbuffer ScarabUserData : register(b0) { uint scarab_user_data[32]; };";
+
 std::string sgpr(unsigned index, const std::map<unsigned, std::string>& scalars,
                  bool allow_mask = false) {
     if (const char* name = special_scalar(index)) {
@@ -511,6 +518,8 @@ std::string sgpr(unsigned index, const std::map<unsigned, std::string>& scalars,
     if (index >= 108 && index <= 123)
         refuse("ttmp%u is not scalar data: it is compiler scratch, not an SGPR", index - 108);
     const auto it = scalars.find(index);
+    if (it == scalars.end() && index < kUserDataDwords)
+        return "scarab_user_data[" + std::to_string(index) + "]";
     if (it == scalars.end())
         refuse("s%u read before a modelled instruction writes it (scalar data flow is "
                "only modelled for mov/not/add/sub/and/or/xor/shift/movk/addk)", index);
@@ -827,6 +836,8 @@ extern "C" int scarab_shader_emit_hlsl(const void* container, size_t container_s
         emit_struct(lines, "PSInput", isg);
         lines.push_back("");
         emit_struct(lines, "PSOutput", osg);
+        lines.push_back("");
+        lines.push_back(kUserDataDecl);
         lines.push_back("");
 
         try {

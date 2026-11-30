@@ -46,6 +46,12 @@ SCALARS = {"float32": "float", "uint32": "uint", "int32": "int",
            "sint32": "int", "float16": "min16float", "uint16": "min16uint",
            "sint16": "min16int"}
 EXP_TOP = 0x3E
+# A shader's entry scalars are the dispatch's user data: SGPR n carries user dword
+# n. That is the contract the host has to honour, declared where it is used, so a
+# body that reads sN is not silently reading a zero.
+USER_DATA_DWORDS = 32
+CBUFFER = ("cbuffer ScarabUserData : register(b0) { uint scarab_user_data[%d]; };"
+           % USER_DATA_DWORDS)
 S_ENDPGM = 0xBF810000
 PAD = 0xBF9F0000
 
@@ -401,6 +407,9 @@ def _sgpr(index, scalars, allow_mask=False):
     if kind == "special":
         raise EmitterError("%s is not scalar data: reading it needs the lane-mask "
                            "model the emitted subset does not have" % name)
+    if index not in scalars and index < USER_DATA_DWORDS:
+        # Entry state: the value the host binds as user dword `index`.
+        return "scarab_user_data[%d]" % index
     if index not in scalars:
         raise EmitterError("s%d read before a modelled instruction writes it "
                            "(scalar data flow is only modelled for mov/not/"
@@ -440,6 +449,8 @@ def emit(container, check=False):
     the emitted declarations are exactly the container's interface."""
     isg, osg = interface(container)
     lines = emit_struct("PSInput", isg) + [""] + emit_struct("PSOutput", osg)
+    lines.append("")
+    lines.append(CBUFFER)
     lines.append("")
     try:
         body, output = emit_body(code_words(container))
