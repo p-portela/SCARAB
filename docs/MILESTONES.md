@@ -206,18 +206,61 @@ Exit criteria
 
 ---
 
-## Where the current tree sits
+## Tag scheme (applied 2026-11-30)
 
-Between the pre-milestone tags and **v0.1.0**: six of seven criteria met. The outstanding
-one is the Windows-native build (#2), which needs a Windows host — the same host the
-sample set's bring-up work will need for v0.2.0. Separately, **v0.7.0** (the loader's
-entry point) is in partial: the title runs to System Init with the known fatal surface
-named (GameInput, GDK families). Nothing tagged is placed for it yet.
+- **A milestone is a MINOR.** The ladder's numbers are minors: `v0.1.0` … `v0.7.0`,
+  `v1.0.0`. A sub-milestone is a patch of the minor it belongs to (`v0.5.1`).
+- **Annotated, always**, and the message names the exit criteria it closes.
+- **Only a fully met milestone is tagged.** A partial one is not "nearly" tagged:
+  the tag is the claim, and there is no claim to make.
+- **Pre-ladder history lives under `pre-ladder/`** so it cannot be read as a
+  milestone: `pre-ladder/v0.1.0`, `pre-ladder/v0.2.0`, `pre-ladder/v0.3.0` (the
+  original 2026-11-21 tags, same commits, re-pointed under the namespace and
+  retired from the top level, locally and on the remote).
 
-## Existing tags
+Tags that exist today: `pre-ladder/*` (history) and **`v0.5.1`** — placed at
+`c2508fc`, the commit that ported `XGComputeTileShape` for the fast paths and
+compared every decision against the vendor in gate G9, with the table-dependent
+paths documented as refused. It is the only milestone in the ladder whose exit
+criteria are all met. The next tag is `v0.1.0`, released by a Windows-native `ctest`
+run (see below), and after that the ladder proceeds in order.
 
-`v0.1.0`, `v0.2.0`, `v0.3.0` were placed before this ladder existed and each marks a
-commit, not a milestone. They are kept for history; the ladder above governs from here.
-The first tag placed under these rules will be the next milestone whose criteria are met —
-by the table above, that is **v0.1.0** (re-pointed) once the Windows-native build runs, and
-the pre-milestone tags can then be retired or kept, but they must not be read as milestones.
+## Measured status (2026-11-30)
+
+Measured as *criteria counted*, not effort estimated: each exit criterion above is
+graded on the doc's own vocabulary — **met** 1, **partial** 0.5, **not met** 0 — from
+the evidence named in the row. Where a criterion rests on a gate, the gate is the
+one in `ctest`; where it rests on a run, the run is a log in this repository's
+bring-up directory, not a recollection.
+
+| milestone | criteria | met | % | what is missing |
+|---|---:|---:|---:|---|
+| v0.1.0 Structural | 7 | 4.5 | 64% | Windows-native `ctest` (#2); `ctest` is not green today (G4, G7, and one G5 test are red — see below), and G7 is the backend-identity gate (#1, #5) |
+| v0.2.0 A title's bring-up runs | 5 | 4 | 80% | G4's fence (`the GPU never finished`) blocks the "DMA list executes a no-op workload" criterion, and G7 blocks "classified by G7 on Linux" |
+| v0.3.0 Extension surface pinned | 4 | 2.5 | 63% | the live QI audit's full list is not in evidence; signatures are confirmed from the header for the device/queue/list but not for every recovered method |
+| v0.4.0 Shader path end to end | 4 | 0.5 | 13% | the vendor disassembler is not wired as an oracle; the decode sweep is still 0 clean / 80 dirty; the chain closes for one shader in Python tooling only (`tools/phase1_close.py`), not in the C++ seam; `D3D12UploadCustomMicrocodeX` is unwired |
+| v0.5.0 Presentation and memory | 4 | 3 | 75% | no real `IDXGISwapChain` has ever been called by this layer (Wine will not give a vkd3d device one), so the present equivalences are real-but-unexercised; no documented non-60 Hz variant on the primary host |
+| v0.5.1 Texture layout oracle-verified | 3 | 3 | 100% | **met — tagged** |
+| v0.6.0 XGCreateTextureComputer | 3 | 0 | 0% | blocked on the descriptor/table semantics; not faked, by policy |
+| v0.7.0 Entry point runs through the layer | 6 | 4.5 | 75% | Windows-native gate; the known-unimplemented surface is enumerated but still changing week to week |
+| v1.0.0 A retail title boots and renders | 5 | 1.5 | 30% | no gameplay frames on either host; the title reaches its content pipeline and then a NULL write inside its own world-object growth (see the bring-up notes); gates not green on two hosts |
+| **ladder** | **41** | **23.5** | **57%** | measured 2026-11-30 |
+
+What the row counts rest on, in one line each: `ctest --test-dir build` (18 gates,
+15 green at the time of measurement); the bring-up logs (16,379 presents and
+**zero** `E_NOTIMPL` on the sample's called path); the title run (587 of 587 imports
+bound, RPF contents opened through this layer's DStorage, then the fault);
+`tools/notimpl_census.py` (170 refusals, 0 named).
+
+## Where the current tree sits (2026-11-30)
+
+Between `v0.5.1` (tagged) and the rest of the ladder (untagged, partial). Two
+things moved this week and both are visible in the rows above: the retail title now
+binds every import and opens real content through this layer's own DStorage shim,
+and the audio surfaces stopped refusing (`chad`, `xapu`, the APU heap, and the
+`AcpHalCreate` command channel). Two things are red and both belong to the
+queue/list submission path: `G4_integration` and `G7_backend_identity` fail with
+`the GPU never finished (fence)` after `ExecuteCommandLists`, and one G5 test
+(`hlsl_emit`) fails on `m0` handling. Until those are green the v0.1.0 criterion
+"`ctest` green on Linux" is not met, and no further tag is placed.
+
