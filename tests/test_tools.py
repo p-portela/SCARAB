@@ -783,6 +783,43 @@ def test_fssm_lib_refuses_malformed_containers():
             "decompresses to something that is not FSSM")
 
 
+def test_notimpl_census_matches_this_doc():
+    """G5: the refusal census and docs/notimpl-census.md agree.
+
+    The point of the doc is that it cannot overstate coverage. If a refusal is
+    implemented (or a new one added) and the table is not regenerated, this fails
+    -- a hand-typed count is exactly the thing that drifts.
+    """
+    import notimpl_census
+
+    c = notimpl_census.census()
+    con = c["console"]
+    mods = c["modules"]
+
+    # Never vacuous: every interface and every module that has refusals must be
+    # seen, so a scanner that silently stops matching fails here.
+    assert con["total"] == 93, con["total"]
+    assert con["refused"] == 82, con["refused"]
+    for iface in con["interfaces"]:
+        assert iface["refused"] > 0, iface["struct"]
+        assert len(iface["names"]) == iface["refused"]
+    for comp in ("components/audio-shim", "components/memory-adapter",
+                 "components/game-input", "components/game-runtime",
+                 "components/runtime-bridge", "components/xcrdapi"):
+        m = mods[comp]
+        assert m["exports"] or m["direct"] or m["named"], comp
+
+    total = (con["refused"]
+             + sum(len(m["exports"]) + len(m["direct"]) + len(m["named"])
+                   for m in mods.values()))
+    assert total == 162, total
+
+    doc = open(os.path.join(ROOT, "docs", "notimpl-census.md")).read()
+    for line in notimpl_census.render(c).splitlines():
+        if line.startswith("|"):
+            assert line in doc, "census row not in docs/notimpl-census.md: " + line
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items())
              if n.startswith("test_") and callable(f)]
