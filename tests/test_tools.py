@@ -822,7 +822,7 @@ def test_notimpl_census_matches_this_doc():
     total = (con["refused"]
              + sum(len(m["exports"]) + len(m["direct"]) + len(m["named"])
                    for m in mods.values()))
-    assert total == 157, total
+    assert total == 156, total
 
     doc = open(os.path.join(ROOT, "docs", "notimpl-census.md")).read()
     for line in notimpl_census.render(c).splitlines():

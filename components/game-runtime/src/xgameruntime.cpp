@@ -254,6 +254,7 @@ struct Task {
 };
 
 struct Port {
+    LONG refs;        // queues that hold this port (a composite shares one)
     uint32_t mode;
     std::deque<Task> ready;
     std::deque<Task> delayed;
@@ -265,17 +266,44 @@ struct Port {
     bool initialized;
 };
 
+// A queue holds pointers, not ports: XTaskQueueCreateComposite is the API that
+// says a port belongs to a queue's *lifetime* and not to its body, so a queue
+// built from two existing ports must share them, workers and all. VIctory does
+// the same thing with refcounted ports (modules/xasync.rs).
 struct Queue {
     LONG refs;
-    Port ports[2];
+    Port* ports[2];
 };
 
 #define XTL_MAX_QUEUES 64
+#define XTL_MAX_PORTS 128
 static Queue* g_queues[XTL_MAX_QUEUES];
+static Port* g_ports[XTL_MAX_PORTS];
 static std::mutex g_queues_lock;
 static void* g_process_queue = nullptr;
 
 static uint64_t now_ms() { return static_cast<uint64_t>(GetTickCount64()); }
+
+static Port* port_of(void* handle) {
+    if (!handle) return nullptr;
+    std::lock_guard<std::mutex> g(g_queues_lock);
+    for (Port* p : g_ports) if (p == static_cast<Port*>(handle)) return p;
+    return nullptr;
+}
+
+static void port_register(Port* p) {
+    std::lock_guard<std::mutex> g(g_queues_lock);
+    for (Port*& slot : g_ports) if (!slot) { slot = p; return; }
+    printf("xgameruntime: port registry full (%d ports)\n", XTL_MAX_PORTS);
+    fflush(stdout);
+}
+
+static void port_unregister(Port* p) {
+    std::lock_guard<std::mutex> g(g_queues_lock);
+    for (Port*& slot : g_ports) if (slot == p) { slot = nullptr; return; }
+}
+
+static void port_addref(Port* p) { if (p) InterlockedIncrement(&p->refs); }
 
 static Queue* queue_of(void* handle) {
     if (!handle) return nullptr;
@@ -408,6 +436,7 @@ static bool port_dispatch_one(Port* port, uint32_t timeout_ms) {
 }
 
 static void port_init(Port* port, uint32_t mode) {
+    port->refs = 1;
     port->mode = mode;
     port->worker = nullptr;
     port->worker_tid = 0;
@@ -415,6 +444,33 @@ static void port_init(Port* port, uint32_t mode) {
     InitializeCriticalSection(&port->cs);
     InitializeConditionVariable(&port->cv);
     port->initialized = true;
+}
+
+// A port is its own object now, because a composite queue can outlive the queue
+// that created it. Freeing one joins its worker first: a task already running
+// holds the port, and freeing under it is the race this ordering avoids.
+static Port* port_new(uint32_t mode) {
+    Port* p = static_cast<Port*>(calloc(1, sizeof(Port)));
+    if (!p) return nullptr;
+    port_init(p, mode);
+    port_register(p);
+    return p;
+}
+
+static void port_release(Port* p) {
+    if (!p || InterlockedDecrement(&p->refs) > 0) return;
+    port_unregister(p);
+    EnterCriticalSection(&p->cs);
+    p->stopping = true;
+    WakeAllConditionVariable(&p->cv);
+    LeaveCriticalSection(&p->cs);
+    if (p->worker) {
+        WaitForSingleObject(p->worker, 5000);
+        CloseHandle(p->worker);
+        p->worker = nullptr;
+    }
+    DeleteCriticalSection(&p->cs);
+    free(p);
 }
 
 static const char* dispatch_mode_name(uint32_t m) {
@@ -436,8 +492,14 @@ extern "C" HRESULT XTaskQueueCreate(uint32_t work_mode, uint32_t completion_mode
     Queue* q = static_cast<Queue*>(calloc(1, sizeof(Queue)));
     if (!q) return E_OUTOFMEMORY;
     q->refs = 1;
-    port_init(&q->ports[XTL_PORT_WORK], work_mode);
-    port_init(&q->ports[XTL_PORT_COMPLETION], completion_mode);
+    q->ports[XTL_PORT_WORK] = port_new(work_mode);
+    q->ports[XTL_PORT_COMPLETION] = port_new(completion_mode);
+    if (!q->ports[XTL_PORT_WORK] || !q->ports[XTL_PORT_COMPLETION]) {
+        port_release(q->ports[XTL_PORT_WORK]);
+        port_release(q->ports[XTL_PORT_COMPLETION]);
+        free(q);
+        return E_OUTOFMEMORY;
+    }
     queue_register(q);
     *out = q;
     // real: a real queue with real ports. recorded: the pool mode's parallelism
@@ -456,18 +518,15 @@ extern "C" void XTaskQueueCloseHandle(void* handle) {
     Queue* q = queue_of(handle);
     if (!q) return;
     if (InterlockedDecrement(&q->refs) > 0) return;
-    // Last handle: stop the workers. The Queue block itself is never freed,
-    // because a task already running on a worker holds its port: leaking a
-    // few hundred bytes per queue is the honest cost of not racing a worker.
-    for (Port& port : q->ports) {
-        if (!port.initialized) continue;
-        EnterCriticalSection(&port.cs);
-        port.stopping = true;
-        WakeAllConditionVariable(&port.cv);
-        LeaveCriticalSection(&port.cs);
-    }
-    for (Port& port : q->ports) {
-        if (port.worker) { WaitForSingleObject(port.worker, 5000); CloseHandle(port.worker); port.worker = nullptr; }
+    // Last handle: hand the ports back. A port that a composite queue also holds
+    // survives, which is the point of the refcount; the one nobody holds is
+    // stopped and freed. The Queue block itself is never freed, because a task
+    // already running on a worker holds its port: leaking a few hundred bytes per
+    // queue is the honest cost of not racing a worker.
+    for (Port*& port : q->ports) {
+        Port* p = port;
+        port = nullptr;
+        port_release(p);
     }
 }
 
@@ -499,7 +558,7 @@ static bool queue_submit_callback(void* handle, uint32_t port_index, uint32_t de
     s->fn = callback;
     s->context = context;
     Task t{s, run_submitted_callback, 0};
-    if (port_submit(&q->ports[port_index], t, delay_ms) != 0) {
+    if (port_submit(q->ports[port_index], t, delay_ms) != 0) {
         free(s);
         return false;
     }
@@ -628,7 +687,7 @@ static void async_complete(XAsyncBlockLite* b, HRESULT hr, size_t required_size)
     if (!routine) return;
     Queue* q = queue_of(queue_handle);
     Task task{b, invoke_callback, 0};
-    if (!q || port_submit(&q->ports[XTL_PORT_COMPLETION], task, 0) != 0)
+    if (!q || port_submit(q->ports[XTL_PORT_COMPLETION], task, 0) != 0)
         invoke_callback(b, 1);   // no completion port: run it here rather than never
 }
 
@@ -688,12 +747,12 @@ static HRESULT async_run(XAsyncBlockLite* b, AsyncWorkFn work) {
     s->identity = nullptr;
     call_begin(b, nullptr, nullptr, "XAsyncRun", nullptr);
     Queue* q = queue_of(b->queue);
-    if (q && q->ports[XTL_PORT_WORK].mode != XTL_DISPATCH_MANUAL) {
+    if (q && q->ports[XTL_PORT_WORK]->mode != XTL_DISPATCH_MANUAL) {
         auto* w = static_cast<WorkItem*>(malloc(sizeof(WorkItem)));
         if (w) {
             w->block = b;
             w->work = work;
-            if (port_submit(&q->ports[XTL_PORT_WORK], Task{w, run_work_task, 0}, 0) == 0)
+            if (port_submit(q->ports[XTL_PORT_WORK], Task{w, run_work_task, 0}, 0) == 0)
                 return S_OK;
             free(w);
         }
@@ -716,7 +775,7 @@ static HRESULT async_schedule(XAsyncBlockLite* b, uint32_t delay_ms) {
             w->call = c;
             w->block = b;
             w->op = OP_DO_WORK;
-            if (port_submit(&q->ports[XTL_PORT_WORK], Task{w, run_provider_task, 0}, delay_ms) == 0)
+            if (port_submit(q->ports[XTL_PORT_WORK], Task{w, run_provider_task, 0}, delay_ms) == 0)
                 return S_OK;
             free(w);
         }
@@ -736,8 +795,8 @@ static HRESULT async_get_status(XAsyncBlockLite* b, int wait) {
     Queue* q = queue_of(b->queue);
     const uint64_t deadline = now_ms() + 30000;
     while (!(s->flags & kAsyncComplete)) {
-        if (q && q->ports[XTL_PORT_COMPLETION].mode == XTL_DISPATCH_MANUAL)
-            port_dispatch_one(&q->ports[XTL_PORT_COMPLETION], 50);
+        if (q && q->ports[XTL_PORT_COMPLETION]->mode == XTL_DISPATCH_MANUAL)
+            port_dispatch_one(q->ports[XTL_PORT_COMPLETION], 50);
         else
             Sleep(1);
         if (now_ms() >= deadline) {
@@ -799,7 +858,44 @@ static HRESULT queue_get_port(void* handle, uint32_t port_index, void** out) {
     *out = nullptr;
     Queue* q = queue_of(handle);
     if (!q || port_index > XTL_PORT_COMPLETION) return E_INVALIDARG;
-    *out = &q->ports[port_index];   // a port handle is the port itself
+    // The port handle is the port itself, valid while this queue holds it (the
+    // GDK documents the same lifetime and gives no way to release one). A
+    // composite queue takes its own reference, so it survives this queue.
+    *out = q->ports[port_index];
+    return S_OK;
+}
+
+// XTaskQueueCreateComposite(workPort, completionPort, outQueue): a queue whose
+// two ports are ports that already exist. It is a real queue over shared ports,
+// not a copy: work submitted through either handle lands on the same FIFO and
+// the same worker, which is what the API is for. VIctory models it the same way
+// (refcounted ports, modules/xasync.rs).
+static HRESULT queue_create_composite(void* work_port, void* completion_port, void** out) {
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!work_port || !completion_port) return E_INVALIDARG;
+    Port* work = port_of(work_port);
+    Port* completion = port_of(completion_port);
+    if (!work || !completion) {
+        printf("xgameruntime: XTaskQueueCreateComposite -> E_INVALIDARG "
+               "(a handle is not one of our ports)\n");
+        fflush(stdout);
+        return E_INVALIDARG;
+    }
+    Queue* q = static_cast<Queue*>(calloc(1, sizeof(Queue)));
+    if (!q) return E_OUTOFMEMORY;
+    q->refs = 1;
+    port_addref(work);
+    port_addref(completion);
+    q->ports[XTL_PORT_WORK] = work;
+    q->ports[XTL_PORT_COMPLETION] = completion;
+    queue_register(q);
+    *out = q;
+    printf("xgameruntime: XTaskQueueCreateComposite(work=%p[%s], completion=%p[%s]) -> %p "
+           "grade=real (the ports are shared, not re-created)\n",
+           work_port, dispatch_mode_name(work->mode), completion_port,
+           dispatch_mode_name(completion->mode), static_cast<void*>(q));
+    fflush(stdout);
     return S_OK;
 }
 
@@ -820,36 +916,36 @@ static bool queue_dispatch(void* handle, uint32_t port_index, uint32_t timeout_m
         fflush(stdout);
         return false;
     }
-    if (q->ports[port_index].mode != XTL_DISPATCH_MANUAL) {
+    if (q->ports[port_index]->mode != XTL_DISPATCH_MANUAL) {
         // Only a manual port is dispatched by hand; the GDK refuses this too
         // rather than running a pool's work on the caller's thread.
         printf("xgameruntime: XTaskQueueDispatch on a %s port -> false "
                "(only manual ports are dispatched by hand)\n",
-               dispatch_mode_name(q->ports[port_index].mode));
+               dispatch_mode_name(q->ports[port_index]->mode));
         fflush(stdout);
         return false;
     }
-    return port_dispatch_one(&q->ports[port_index], timeout_ms);
+    return port_dispatch_one(q->ports[port_index], timeout_ms);
 }
 
 static HRESULT queue_terminate(void* handle, int wait, void* context,
                                void (*callback)(void*)) {
     Queue* q = queue_of(handle);
     if (!q) return E_INVALIDARG;
-    for (Port& port : q->ports) {
-        if (!port.initialized) continue;
-        EnterCriticalSection(&port.cs);
-        port.stopping = true;
-        while (!port.ready.empty()) {
-            Task t = port.ready.front();
-            port.ready.pop_front();
-            LeaveCriticalSection(&port.cs);
+    for (Port* port : q->ports) {
+        if (!port || !port->initialized) continue;
+        EnterCriticalSection(&port->cs);
+        port->stopping = true;
+        while (!port->ready.empty()) {
+            Task t = port->ready.front();
+            port->ready.pop_front();
+            LeaveCriticalSection(&port->cs);
             t.fn(t.context, 1);   // canceled: the queue is going away
-            EnterCriticalSection(&port.cs);
+            EnterCriticalSection(&port->cs);
         }
-        port.delayed.clear();
-        WakeAllConditionVariable(&port.cv);
-        LeaveCriticalSection(&port.cs);
+        port->delayed.clear();
+        WakeAllConditionVariable(&port->cv);
+        LeaveCriticalSection(&port->cs);
     }
     if (callback) {
         // wait==1 is the honest path (the work above is already drained, so
@@ -886,8 +982,8 @@ static bool queue_is_current_thread(void* handle) {
     Queue* q = queue_of(handle);
     if (!q) return false;
     const DWORD me = GetCurrentThreadId();
-    for (const Port& port : q->ports)
-        if (port.worker_tid && port.worker_tid == me) return true;
+    for (const Port* port : q->ports)
+        if (port && port->worker_tid && port->worker_tid == me) return true;
     return false;
 }
 
@@ -914,12 +1010,7 @@ static HRESULT gdk_dispatch(GdkObject* self, int slot, void* a1, void* a2, void*
         case 12: return XTaskQueueCreate(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a1)),
                                         static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)),
                                         reinterpret_cast<void**>(a3));
-        case 13: // XTaskQueueCreateComposite: two ports from existing ports. Ours
-                 // are not separable handles, so this is refused by name.
-                 printf("xgameruntime: XASYNC::XTaskQueueCreateComposite -> E_NOTIMPL "
-                        "(composite ports are not separable here)\n");
-                 fflush(stdout);
-                 return E_NOTIMPL;
+        case 13: return queue_create_composite(a1, a2, reinterpret_cast<void**>(a3));
         case 14: return queue_get_port(a1, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a2)),
                                        reinterpret_cast<void**>(a3));
         case 15: return queue_duplicate(a1, reinterpret_cast<void**>(a2));

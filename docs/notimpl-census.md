@@ -25,15 +25,15 @@ updated in the same commit.
 | components/audio-shim | 23 | 23 exported stub, 1 log-only |
 | components/extension-wrapper | 2 | 2 return, 3 log-only, 3 gate assertion |
 | components/game-input | 22 | 22 return, 2 log-only |
-| components/game-runtime | 5 | 5 return, 2 log-only |
+| components/game-runtime | 4 | 4 return, 1 log-only |
 | components/memory-adapter | 16 | 16 exported stub, 1 log-only |
 | components/runtime-bridge | 3 | 3 return, 1 log-only |
 | components/xcrdapi | 3 | 3 named refusal, 1 log-only |
-| tests | 0 | 15 gate assertion |
-| **total** | **157** | 83 slots, 39 exports, 32 returns, 3 named refusals |
+| tests | 0 | 14 gate assertion |
+| **total** | **156** | 83 slots, 39 exports, 31 returns, 3 named refusals |
 
-Not entry points: 11 log-only refusals (void methods — the log *is* the only
-signal), 18 gate assertions that **require** a refusal.
+Not entry points: 10 log-only refusals (void methods — the log *is* the only
+signal), 17 gate assertions that **require** a refusal.
 
 Reading the units:
 
@@ -44,7 +44,7 @@ Reading the units:
   are not yet the positions a title calls.**
 - **39 exports** — 23 audio (`chad`/`xapu`/`AcpHal`) and 16 `xg_xs`. `xg_xs`
   implements 11 of its 27 exports; audio implements none, by construction.
-- **32 returns** — 22 `IGameInput*`, 5 game-runtime, 3 d3d12_xs free functions,
+- **31 returns** — 22 `IGameInput*`, 4 game-runtime, 3 d3d12_xs free functions,
   1 `CreateCommandQueueX`, 1 `GetFrameStatisticsX`.
 - **3 named** — `xcrdapi`'s `CreateQueue`, `CreateQueue1`, `CreateStatusArray`
   through the shared `refused()` helper.
@@ -125,6 +125,12 @@ is a milestone, and a partially populated one is exactly the half-implementation
   returns a queue that swaps each wrapper list for the PC list behind it, asking
   through a private `IScarabPcObject` interface rather than guessing from
   pointers.
+- **`XTaskQueueCreateComposite`** — `real`. The queue's ports are their own
+  refcounted objects now, so a composite is a queue over two existing ports, not
+  a copy: work submitted through either handle lands on the same FIFO, and the
+  ports outlive the queue that created them. G12 asserts both directions, the
+  survival after the original handle closes, and that a handle which is not a
+  port is refused instead of dereferenced.
 - **XGInitializeLibrary, XGTerminateLibrary, XGEnableExclusiveLocking,
   XGEnterExclusiveLock, XGLeaveExclusiveLock, XGSetHardwareVersion** —
   `real`, from the declarations in the XG header. S_OK/S_FALSE on repeat calls,
@@ -184,8 +190,9 @@ it:
 
 | Gate | Asserts |
 |---|---|
-| G3 `wrapper_selftest` (in `wrap.cpp`) | `CreateCommandQueueX` and device slot 37 `CreateCounterSetX` return `E_NOTIMPL`; a fill without a PC list is refused without crashing |
+| G3 `wrapper_selftest` (in `wrap.cpp`) | `CreateCommandQueueX` and the last device slot (82, `CreateCounterSetX`) return `E_NOTIMPL`; a fill without a PC list is refused without crashing |
 | G4 `integration_test` | the fill path writes the right bytes (READBACK, GPU-side), and misaligned calls change nothing |
 | G9 `xg_oracle_test` | the library-state contract above, and that `XGValidateDescriptor` still refuses |
-| G12 `game_runtime_selftest` | unmapped XASYNC slots (3, 20) and unnamed slots (3, 30) refuse |
+| G12 `game_runtime_selftest` | the composite queue over shared ports (both directions, and after the original handle closes); unmapped XASYNC slots still refuse |
 | G13 `xcrdapi_selftest` | `CreateQueue`, `CreateQueue1`, `CreateStatusArray` refuse and null the out pointer |
+| G17 `gameinput_selftest` | the reading vtables by index: shape, state round-trip, history direction, callback delivery and stop, and a non-gamepad kind refusing |

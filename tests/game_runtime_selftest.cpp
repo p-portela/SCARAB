@@ -196,6 +196,66 @@ int main(int argc, char** argv) {
           "XTaskQueueSetCurrentProcessQueue is visible through the getter");
     set_process(async_obj, nullptr, nullptr, nullptr, nullptr, nullptr);
 
+    // --- XTaskQueueCreateComposite: a queue over two ports that already exist -
+    // It is a queue over shared ports, not a copy: work submitted through either
+    // handle lands on the same FIFO, and the ports outlive the queue that made
+    // them because the composite holds them.
+    void* ca = nullptr;
+    check(slot_of(async_obj, SLOT_QUEUE_CREATE)(async_obj, (void*)(uintptr_t)MODE_MANUAL,
+                                                (void*)(uintptr_t)MODE_MANUAL, &ca, nullptr,
+                                                nullptr) == S_OK && ca != nullptr,
+          "a second manual queue for the composite test");
+    void* cwork = nullptr;
+    void* cdone = nullptr;
+    check(slot_of(async_obj, SLOT_QUEUE_GET_PORT)(async_obj, ca, (void*)(uintptr_t)PORT_WORK,
+                                                  &cwork, nullptr, nullptr) == S_OK && cwork,
+          "its work port");
+    check(slot_of(async_obj, SLOT_QUEUE_GET_PORT)(async_obj, ca, (void*)(uintptr_t)PORT_COMPLETION,
+                                                  &cdone, nullptr, nullptr) == S_OK && cdone,
+          "its completion port");
+
+    void* composite = nullptr;
+    hr = slot_of(async_obj, SLOT_QUEUE_CREATE_COMPOSITE)(async_obj, cwork, cdone, &composite,
+                                                         nullptr, nullptr);
+    check(hr == S_OK && composite != nullptr,
+          "XTaskQueueCreateComposite(work, completion) -> a queue over those ports");
+
+    log_reset();
+    (void)slot_of(async_obj, SLOT_QUEUE_SUBMIT)(async_obj, composite, (void*)(uintptr_t)PORT_WORK,
+                                                nullptr, (void*)&cb_a, nullptr);
+    check(g_log_len == 0, "a composite over manual ports runs nothing until dispatched");
+    check(dispatch(async_obj, composite, (void*)(uintptr_t)PORT_WORK, (void*)(uintptr_t)0,
+                   nullptr, nullptr) != 0 && g_log_len == 1 && g_log[0] == 'A',
+          "work submitted through the composite runs on the shared port");
+
+    log_reset();
+    (void)slot_of(async_obj, SLOT_QUEUE_SUBMIT)(async_obj, ca, (void*)(uintptr_t)PORT_WORK,
+                                                nullptr, (void*)&cb_b, nullptr);
+    check(dispatch(async_obj, composite, (void*)(uintptr_t)PORT_WORK, (void*)(uintptr_t)0,
+                   nullptr, nullptr) != 0 && g_log_len == 1 && g_log[0] == 'B',
+          "work submitted through the original queue is dispatched by the composite");
+
+    slot_of(async_obj, SLOT_QUEUE_CLOSE)(async_obj, ca, nullptr, nullptr, nullptr, nullptr);
+    log_reset();
+    check(slot_of(async_obj, SLOT_QUEUE_SUBMIT)(async_obj, composite, (void*)(uintptr_t)PORT_WORK,
+                                                nullptr, (void*)&cb_a, nullptr) == S_OK,
+          "the composite still accepts work after the original queue is closed");
+    check(dispatch(async_obj, composite, (void*)(uintptr_t)PORT_WORK, (void*)(uintptr_t)0,
+                   nullptr, nullptr) != 0 && g_log_len == 1,
+          "...and still dispatches it");
+
+    void* bad_out = reinterpret_cast<void*>(0x1);
+    check(slot_of(async_obj, SLOT_QUEUE_CREATE_COMPOSITE)(async_obj, nullptr, cdone, &bad_out,
+                                                          nullptr, nullptr) == E_INVALIDARG &&
+          bad_out == nullptr,
+          "CreateComposite refuses a null port and nulls the out handle");
+    bad_out = reinterpret_cast<void*>(0x1);
+    check(slot_of(async_obj, SLOT_QUEUE_CREATE_COMPOSITE)(async_obj, async_obj, async_obj,
+                                                          &bad_out, nullptr, nullptr) == E_INVALIDARG &&
+          bad_out == nullptr,
+          "CreateComposite refuses handles that are not ports, instead of dereferencing them");
+    slot_of(async_obj, SLOT_QUEUE_CLOSE)(async_obj, composite, nullptr, nullptr, nullptr, nullptr);
+
     // --- XAsyncRun on a threaded queue ---------------------------------------
     void* tq = nullptr;
     (void)slot_of(async_obj, SLOT_QUEUE_CREATE)(async_obj, (void*)(uintptr_t)MODE_SERIALIZED,
@@ -297,9 +357,12 @@ int main(int argc, char** argv) {
     printf("    closed both handles; a submission on the closed queue is refused by name\n");
 
     // --- slots that are deliberately not implemented --------------------------
+    // XTaskQueueCreateComposite used to be here. It is real now (a queue over
+    // two existing ports, asserted above), so what is left to check is that the
+    // *invalid* form is refused rather than a pair being invented.
     check(slot_of(async_obj, SLOT_QUEUE_CREATE_COMPOSITE)(async_obj, nullptr, nullptr, &dup,
-                                                          nullptr, nullptr) == E_NOTIMPL,
-          "XTaskQueueCreateComposite refuses rather than inventing a port pair");
+                                                          nullptr, nullptr) == E_INVALIDARG,
+          "XTaskQueueCreateComposite with no ports is refused, not invented");
     check(slot_of(async_obj, 20)(async_obj, nullptr, nullptr, nullptr, nullptr, nullptr) == E_NOTIMPL,
           "an unmapped slot still refuses with E_NOTIMPL");
 
