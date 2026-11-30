@@ -57,6 +57,7 @@ void write_name_line(Ctx& c, const char* name, const uint8_t key[SCARAB_SHADER_K
 }
 
 int visit(void* user, const char* name, const uint8_t key[SCARAB_SHADER_KEY_BYTES],
+          const void* container, size_t container_size,
           const void* fssm, size_t fssm_size) {
     Ctx& c = *(Ctx*)user;
     ScarabWarmupResult& r = *c.out;
@@ -65,7 +66,9 @@ int visit(void* user, const char* name, const uint8_t key[SCARAB_SHADER_KEY_BYTE
     void* blob = nullptr;
     size_t blob_size = 0;
     char diagnostic[256] = {0};
-    const int rc = scarab_shader_translate(fssm, fssm_size, stage, nullptr, 0,
+    // The container, not the payload: the emitter needs the signature, and the
+    // seam unwraps the payload itself.
+    const int rc = scarab_shader_translate(container, container_size, stage, nullptr, 0,
                                           &blob, &blob_size, diagnostic, sizeof(diagnostic));
 
     const uint8_t status = rc == 0 ? SCARAB_SHADER_TRANSLATED : SCARAB_SHADER_REFUSED;

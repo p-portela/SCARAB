@@ -14,11 +14,6 @@
 add_library(d3d12_xs SHARED
   src/d3d12_xs_bridge.cpp
   src/iid_table.cpp
-  # The shader seam: D3D12UploadCustomMicrocodeX lives here, and it consults the
-  # seam so its refusal names the real blocker instead of a generic line. The
-  # cache is read-only in this process; the launcher's warm-up pass writes it.
-  "${CMAKE_SOURCE_DIR}/components/shader-bridge/src/shader_bridge.cpp"
-  "${CMAKE_SOURCE_DIR}/components/shader-bridge/src/shader_cache.cpp"
 )
 
 target_include_directories(d3d12_xs PRIVATE src
@@ -29,7 +24,11 @@ scarab_strict_warnings(d3d12_xs)
 # version.lib: the backend resolver reports which d3d12.dll it actually loaded,
 # including its version resource, so "which runtime am I on?" is answerable from
 # the log alone.
-target_link_libraries(d3d12_xs PRIVATE user32 advapi32 kernel32 version)
+# The shader chain (unwrap -> emit -> DXC, plus the cache it answers from). It
+# brings vendored zlib with it: the layer has to unwrap 'XBCH' itself to reach
+# the code span, so this is the one place the DLL needs a decompressor.
+target_link_libraries(d3d12_xs PRIVATE user32 advapi32 kernel32 version
+                      scarab_shader_chain)
 
 # The export contract (.def) is *generated* from the console runtime the user
 # supplies, not committed: it is the vendor's export table. tools/gen_def.py

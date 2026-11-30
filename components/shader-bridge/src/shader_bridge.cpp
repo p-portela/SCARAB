@@ -12,13 +12,11 @@
 //                  walk. Mirrors components/shader-bridge/fssm_to_rdna2.py
 //                  (parse_fssm + code_words), which produced and verified the
 //                  25,321-stream corpus.
-//   translate    : refused, loudly -- nothing produces DXIL here yet. Not because
-//                  the streams do not decode (this repo's decoder and boundary
-//                  model cover the whole corpus, docs/shader-phase1.md) but
-//                  because the front end that would emit DXIL rejects RDNA2
-//                  native VOP3 source modifiers (docs/isa/decoder-gap.md) and the
-//                  IR -> HLSL body emitter covers a measured opcode subset.
-//                  Pretending otherwise would hand the PC runtime junk.
+//   translate    : works for a console *container* (unwrap -> HLSL -> DXC), and
+//                  refuses a bare FSSM payload by name: the interface the emitter
+//                  needs lives in the container, not in the payload. Coverage is
+//                  the body emitter, which models four opcode families today and
+//                  names the instruction it would need for every other shader.
 //   bindings     : refused, loudly. The synthetic console ABI record
 //                  (docs/shader-abi-notes.md) is not built yet.
 //
@@ -30,6 +28,9 @@
 #include "shader_bridge.h"
 
 #include "shader_cache.h"
+#include "shader_dxc.h"
+#include "shader_emit.h"
+#include "shader_library.h"
 
 #include <windows.h>
 
@@ -244,7 +245,7 @@ extern "C" int scarab_shader_translate(const void* fssm, std::size_t fssm_size,
                                        std::size_t root_signature_size, void** out_pc_blob,
                                        std::size_t* out_pc_blob_size, char* out_diagnostic,
                                        std::size_t diagnostic_capacity) {
-    (void)stage; (void)root_signature; (void)root_signature_size;
+    (void)root_signature; (void)root_signature_size;
     if (out_pc_blob) *out_pc_blob = nullptr;
     if (out_pc_blob_size) *out_pc_blob_size = 0;
 
@@ -272,14 +273,90 @@ extern "C" int scarab_shader_translate(const void* fssm, std::size_t fssm_size,
         }
     }
 
-    const void* rdna2 = nullptr;
-    std::size_t rdna2_size = 0;
-    XtlShaderTranslateStats stats{};
-    const int unwrapped = scarab_shader_unwrap(fssm, fssm_size, &rdna2, &rdna2_size, &stats);
+    if (!fssm || fssm_size < 4) {
+        write_diag(out_diagnostic, diagnostic_capacity, scarab_shader_refusal_text(1));
+        return 1;
+    }
 
-    const int code = unwrapped != 0 ? unwrapped : 10;
-    write_diag(out_diagnostic, diagnostic_capacity, scarab_shader_refusal_text(code));
-    return code;   // refuse, never a fake blob
+    // The interface (ISG1/OSG1) lives in the console container, not in the FSSM
+    // payload. A container is translated end to end here; a bare payload is
+    // refused by name, because an emitter with no signature cannot declare
+    // anything and inventing one would be the silent success this layer forbids.
+    const unsigned char* bytes = (const unsigned char*)fssm;
+    if (std::memcmp(bytes, "DXBC", 4) != 0) {
+        const int unwrapped = scarab_shader_unwrap(fssm, fssm_size, nullptr, nullptr, nullptr);
+        const int code = unwrapped != 0 ? unwrapped : 14;
+        write_diag(out_diagnostic, diagnostic_capacity, scarab_shader_refusal_text(code));
+        return code;
+    }
+
+    // A container: unwrap 'XBCH' to the code payload, emit HLSL, compile.
+    std::size_t payload_size = 0;
+    if (scarab_shader_fssm_from_container(fssm, fssm_size, nullptr, 0, &payload_size) != 2 ||
+        payload_size == 0) {
+        write_diag(out_diagnostic, diagnostic_capacity, scarab_shader_refusal_text(1));
+        return 1;
+    }
+    void* payload = std::malloc(payload_size);
+    if (!payload) {
+        write_diag(out_diagnostic, diagnostic_capacity, "refused: out of memory");
+        return 15;
+    }
+    if (scarab_shader_fssm_from_container(fssm, fssm_size, payload, payload_size,
+                                          &payload_size) != 0) {
+        std::free(payload);
+        write_diag(out_diagnostic, diagnostic_capacity, scarab_shader_refusal_text(1));
+        return 1;
+    }
+
+    char why[512] = {0};
+    std::size_t need = 0;
+    scarab_shader_emit_hlsl(fssm, fssm_size, payload, payload_size, nullptr, 0, &need,
+                            why, sizeof(why));
+    if (!need) {
+        std::free(payload);
+        write_diag(out_diagnostic, diagnostic_capacity,
+                   why[0] ? why : scarab_shader_refusal_text(12));
+        return 12;
+    }
+    char* hlsl = (char*)std::malloc(need);
+    if (!hlsl) {
+        std::free(payload);
+        write_diag(out_diagnostic, diagnostic_capacity, "refused: out of memory");
+        return 15;
+    }
+    const int emitted = scarab_shader_emit_hlsl(fssm, fssm_size, payload, payload_size,
+                                                hlsl, need, &need, why, sizeof(why));
+    std::free(payload);
+    if (emitted != SCARAB_EMIT_OK) {
+        std::free(hlsl);
+        write_diag(out_diagnostic, diagnostic_capacity,
+                   why[0] ? why : scarab_shader_refusal_text(12));
+        return 12;
+    }
+    if (std::strstr(hlsl, scarab_shader_emit_withheld)) {
+        const char* reason = std::strstr(hlsl, scarab_shader_emit_withheld) +
+                             std::strlen(scarab_shader_emit_withheld);
+        while (*reason == ' ') ++reason;
+        write_diag(out_diagnostic, diagnostic_capacity, reason);
+        std::free(hlsl);
+        return 12;   // the body was withheld: a named gap, not a compile failure
+    }
+
+    void* blob = nullptr;
+    std::size_t blob_size = 0;
+    const int compiled = scarab_shader_dxc_compile(hlsl, stage, nullptr, &blob, &blob_size,
+                                                   why, sizeof(why));
+    std::free(hlsl);
+    if (compiled != 0) {
+        write_diag(out_diagnostic, diagnostic_capacity,
+                   why[0] ? why : scarab_shader_refusal_text(13));
+        return 13;
+    }
+    if (out_pc_blob) *out_pc_blob = blob;
+    else std::free(blob);
+    if (out_pc_blob_size) *out_pc_blob_size = blob_size;
+    return 0;
 }
 
 extern "C" int scarab_shader_synthesise_bindings(const void* root_signature,
@@ -294,11 +371,10 @@ extern "C" int scarab_shader_synthesise_bindings(const void* root_signature,
 }
 
 extern "C" const char* scarab_shader_chain_status(void) {
-    return "shader chain: FSSM unwrap=done; this repo's decoder and boundary model="
-           "done (25,321/25,321, tools/decoder_baseline.py); RDNA2->DXIL=not wired "
-           "(the upstream recompiler's gfx1013 front end rejects RDNA2 native VOP3 source modifiers, "
-           "docs/isa/decoder-gap.md; IR->HLSL covers a measured opcode subset, "
-           "docs/shader-phase1.md); binding synthesis=not built";
+    return "shader chain: FSSM unwrap=done; interface + IR->HLSL emit=done in the "
+           "layer (body covers a measured opcode subset, docs/shader-phase1.md); "
+           "HLSL->DXIL=done through dxcompiler; coverage=the body emitter, which is "
+           "what the per-shader refusals name; binding synthesis=not built";
 }
 
 extern "C" const char* scarab_shader_refusal_text(int code) {
@@ -321,6 +397,10 @@ extern "C" const char* scarab_shader_refusal_text(int code) {
     if (code == 13)
         return "refused: the compiler produced no container from the emitted HLSL "
                "(gate G6's DXC path)";
+    if (code == 14)
+        return "refused: the microcode arrived without its interface. Translation "
+               "needs the console container (ISG1/OSG1), not the bare FSSM payload; "
+               "which of the two the title hands over is docs/ROADMAP.md Q3";
     return "refused: the shader chain produced no blob";
 }
 

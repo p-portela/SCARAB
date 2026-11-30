@@ -30,14 +30,24 @@ typedef struct ScarabLibraryStats {
 } ScarabLibraryStats;
 
 // Return non-zero to stop the walk (the visitor's value is passed back).
+// Both views are handed over: the container carries the interface the emitter
+// needs, the FSSM payload carries the program. They are not interchangeable.
 typedef int (*ScarabShaderVisitor)(void* user, const char* name,
                                    const uint8_t key[SCARAB_SHADER_KEY_BYTES],
+                                   const void* container, size_t container_size,
                                    const void* fssm, size_t fssm_size);
 
 // Name records only, nothing decompressed: the denominator for a progress line,
 // so the first boot prints "512 / 26503" instead of a guessed total.
 int scarab_shader_library_count(const wchar_t* archive, unsigned* out,
                                 char* diag, size_t diag_cap);
+
+// The FSSM payload inside a console container: DXBC -> DXIL part -> 'XBCH' ->
+// zlib -> FSSM. Call with `out` NULL (or too small) to learn the size in
+// `*out_len`; returns 0 on success, 2 when the buffer is short, 1 when the
+// container cannot be read.
+int scarab_shader_fssm_from_container(const void* container, size_t size,
+                                      void* out, size_t capacity, size_t* out_len);
 
 // 0 on success; 1 cannot open/read; 2 not an RPF9 archive. A single record that
 // will not decompress is counted in `bad_records` and skipped -- this runs while

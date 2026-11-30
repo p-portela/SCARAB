@@ -143,10 +143,12 @@ def build(shaders_dir, out_path, limit=None):
                         .split("not modelled")[0].strip()[:48]] += 1
                 hlsl = None
             if hlsl is not None:
+                counts["compiled"] += 1
                 blob, log = phase1_close.compile_hlsl(*tc, hlsl)
                 if blob is None:
                     code = CODE_COMPILER
-                    reasons["DXC produced no container"] += 1
+                    reasons["DXC produced no container" if "timed out" not in log
+                            else "DXC timed out"] += 1
 
         status = TRANSLATED if blob else REFUSED
         seen[key] = (status, code or CODE_EMITTER, stage, name, blob)
@@ -155,8 +157,8 @@ def build(shaders_dir, out_path, limit=None):
 
         if n % 256 == 0 or n == len(files):
             el = time.time() - started
-            print("  %6d/%d  distinct %d  translated %d  refused %d  %.0fs"
-                  % (n, len(files), len(order),
+            print("  %6d/%d  distinct %d  compiled %d  translated %d  refused %d  %.0fs"
+                  % (n, len(files), len(order), counts["compiled"],
                      sum(1 for k in order if seen[k][0] == TRANSLATED),
                      sum(1 for k in order if seen[k][0] == REFUSED), el),
                   file=sys.stderr)
@@ -268,6 +270,9 @@ def main(argv):
         print(__doc__)
         return 2
     limit = int(argv[argv.index("--limit") + 1]) if "--limit" in argv else None
+    # A sweep over the corpus: a compiler that never returns costs one shader, not
+    # the run. phase1_close keeps 600 s for a single deliberate compile.
+    os.environ.setdefault("SCARAB_DXC_TIMEOUT", "60")
     return build(args[0], args[1], limit)
 
 

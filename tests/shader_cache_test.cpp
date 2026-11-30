@@ -199,15 +199,19 @@ static bool write_all(const std::wstring& path, const std::vector<uint8_t>& byte
 struct Gathered {
     std::vector<std::string> names;
     std::vector<std::vector<uint8_t>> keys;
+    unsigned bad_visits = 0;
 };
 
 static int gather(void* user, const char* name, const uint8_t key[SCARAB_SHADER_KEY_BYTES],
+                  const void* container, size_t container_size,
                   const void* fssm, size_t fssm_size) {
     Gathered* g = (Gathered*)user;
     g->names.push_back(name);
     g->keys.emplace_back(key, key + SCARAB_SHADER_KEY_BYTES);
-    (void)fssm;
-    (void)fssm_size;
+    // Both views must arrive and be non-empty: the warm-up pass translates from
+    // the container, so a walker that only hands over the payload would leave the
+    // emitter with no interface.
+    if (!container || !container_size || !fssm || !fssm_size) g->bad_visits++;
     return 0;
 }
 
@@ -260,6 +264,7 @@ int main() {
     check(stats.containers == 3, "3 records inflated to a DXBC container");
     check(stats.payloads == 3 && g.keys.size() == 3, "3 payloads reached the visitor");
     check(stats.bad_records == 0, "no unreadable records");
+    check(g.bad_visits == 0, "every visit carried both the container and the payload");
     check(g.names.size() == 3 && g.names[0] == name_ps && g.names[1] == name_vs,
           "names come back in archive order and unmangled");
     check(g.keys[0] == g.keys[2], "the repeated payload yields the same key");
@@ -327,9 +332,9 @@ int main() {
     const int live = scarab_shader_translate(fssm_vs.data(), fssm_vs.size(),
                                              SCARAB_SHADER_STAGE_VS, nullptr, 0, &blob, &blob_size,
                                              live_diag, sizeof(live_diag));
-    check(live == 10, "a payload absent from the cache still refuses on the live path");
-    check(std::strcmp(live_diag, scarab_shader_refusal_text(10)) == 0,
-          "the live refusal carries the named decoder gap");
+    check(live == 14, "a payload absent from the cache refuses on the live path");
+    check(std::strcmp(live_diag, scarab_shader_refusal_text(14)) == 0,
+          "the live refusal names the interface a bare payload does not carry");
 
     // A caller with a small buffer gets a truncated, terminated diagnostic --
     // never an overrun, and never a silent success.
@@ -338,7 +343,7 @@ int main() {
     const int tight_rc = scarab_shader_translate(fssm_vs.data(), fssm_vs.size(),
                                                  SCARAB_SHADER_STAGE_VS, nullptr, 0, &blob,
                                                  &blob_size, tight, sizeof(tight));
-    check(tight_rc == 10, "a small diagnostic buffer still refuses");
+    check(tight_rc == 14, "a small diagnostic buffer still refuses");
     check(tight[sizeof(tight) - 1] == '\0' && std::strlen(tight) == sizeof(tight) - 1,
           "the diagnostic is truncated to the buffer and terminated");
 

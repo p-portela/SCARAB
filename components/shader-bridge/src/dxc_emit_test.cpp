@@ -32,12 +32,10 @@
 #include <cstdlib>
 
 #include "dxcapi.h"
-#include "dxc_iids.h"  // clang-mingw ignores __declspec(uuid), so __uuidof is unusable
 
 #include "cooked_pso.h"
 #include "shader_bridge.h"
-
-typedef HRESULT(WINAPI* PFN_DxcCreateInstance)(REFCLSID, REFIID, LPVOID*);
+#include "shader_dxc.h"
 
 static bool contains(const unsigned char* p, size_t n, const char* needle, size_t nl) {
     if (n < nl) return false;
@@ -197,8 +195,11 @@ static bool shader_seam_selftest() {
     size_t blob_size = 99;
     int tr = scarab_shader_translate(fssm, sizeof(fssm), SCARAB_SHADER_STAGE_PS, nullptr, 0,
                                      &blob, &blob_size, diag, sizeof(diag));
-    ok = ok && tr != 0 && blob == nullptr && blob_size == 0 && diag[0] != '\0' &&
-         strstr(diag, "RDNA2") != nullptr;
+    // A bare FSSM payload has no interface, so the seam refuses it *by name*
+    // (code 14) rather than inventing a signature. A container goes through the
+    // full chain; this fixture is a payload only.
+    ok = ok && tr == 14 && blob == nullptr && blob_size == 0 && diag[0] != '\0' &&
+         strstr(diag, "interface") != nullptr;
 
     // a non-FSSM blob is rejected, not mis-parsed
     unsigned char notfssm[0x100];
@@ -208,8 +209,10 @@ static bool shader_seam_selftest() {
     ok = ok && r2 != 0;
 
     // the status line is always available and names the blocker
+    // The status line must name what actually limits coverage now: the body
+    // emitter, not a decoder.
     const char* status = scarab_shader_chain_status();
-    ok = ok && status && strstr(status, "gfx1013") != nullptr;
+    ok = ok && status && strstr(status, "emit") != nullptr;
 
     // code_end unset (the 0xDEADBEEFDEADBEEF sentinel, as on the 17 corpus
     // payloads) must be derived from code_off + code_size, not refused
@@ -297,82 +300,30 @@ int main(int argc, char** argv) {
                    "libdxcompiler.so | dxcompiler.so | bin/dxcompiler.dll)\n", root);
     }
 
-    HMODULE h = native_cand ? LoadLibraryA(native_cand) : nullptr;
-    const char* loaded = native_cand;
-    if (h) {
-        printf("ok   native DXC (Wine-free path): %s\n", native_cand);
-    } else {
-        if (native_cand) {
-            printf("note native DXC %s did not load (err=%lu) - falling back to %s\n",
-                   native_cand, GetLastError(), requested);
-        }
-        loaded = requested;
-        h = LoadLibraryA(requested);
-    }
-    if (!h) {
+    // The compiler path lives in the layer now
+    // (components/shader-bridge/src/shader_dxc.cpp): this gate drives the same
+    // code the runtime does, not a copy of it.
+    void* layer_blob = nullptr;
+    size_t layer_blob_size = 0;
+    char why[512] = {0};
+    const int compiled = scarab_shader_dxc_compile(hlsl, SCARAB_SHADER_STAGE_PS, requested,
+                                                   &layer_blob, &layer_blob_size,
+                                                   why, sizeof(why));
+    if (compiled == 2) {
         // 77 = SKIP (CTest SKIP_RETURN_CODE): the compiler is a vendor artifact,
         // so its absence must not fail the suite on a machine without it. The
-        // synthetic self-test above still had to pass, so a container regression
-        // fails here even with no compiler present.
-        printf("SKIP cannot load %s (err=%lu) - vendor artifact not linked\n",
-               loaded, GetLastError());
+        // synthetic container self-tests above still had to pass, so a regression
+        // there fails here even with no compiler present.
+        printf("SKIP %s\n", why);
         return (cso_ok && seam_ok) ? 77 : 1;
     }
-    printf("ok   loaded %s%s\n", loaded, console ? " (console mode)" : "");
-
-    auto create = (PFN_DxcCreateInstance)GetProcAddress(h, "DxcCreateInstance");
-    if (!create) { printf("FAIL no DxcCreateInstance\n"); return 3; }
-    printf("ok   DxcCreateInstance resolved\n");
-
-    // --- utils: wrap the source text in a DxcBuffer -------------------------
-    IDxcUtils* utils = nullptr;
-    HRESULT hr = create(CLSID_DxcUtils, IID_IDxcUtils, (LPVOID*)&utils);
-    if (FAILED(hr) || !utils) { printf("FAIL DxcCreateInstance(Utils) 0x%08lx\n", (unsigned long)hr); return 4; }
-    IDxcBlobEncoding* src = nullptr;
-    hr = utils->CreateBlobFromPinned(hlsl, (UINT32)strlen(hlsl), DXC_CP_UTF8, &src);
-    if (FAILED(hr) || !src) { printf("FAIL CreateBlobFromPinned 0x%08lx\n", (unsigned long)hr); return 5; }
-    printf("ok   source blob created\n");
-
-    // --- compiler ----------------------------------------------------------
-    IDxcCompiler3* compiler = nullptr;
-    hr = create(CLSID_DxcCompiler, IID_IDxcCompiler3, (LPVOID*)&compiler);
-    if (FAILED(hr) || !compiler) { printf("FAIL DxcCreateInstance(Compiler) 0x%08lx\n", (unsigned long)hr); return 6; }
-    printf("ok   IDxcCompiler3 obtained\n");
-
-    const wchar_t* args[] = {
-        L"-T", L"ps_6_0",
-        L"-E", L"main",
-        L"-Vd",            // skip validation: avoids needing dxil.dll
-        L"-Zi",            // debug info: prove we get real DXIL, not a stub
-    };
-    DxcBuffer buf = {};
-    buf.Ptr = src->GetBufferPointer();
-    buf.Size = src->GetBufferSize();
-    buf.Encoding = DXC_CP_UTF8;
-
-    IDxcResult* result = nullptr;
-    hr = compiler->Compile(&buf, args, _countof(args), nullptr,
-                           IID_IDxcResult, (void**)&result);
-    if (FAILED(hr) || !result) { printf("FAIL Compile 0x%08lx\n", (unsigned long)hr); return 7; }
-
-    HRESULT status = E_FAIL;
-    result->GetStatus(&status);
-    printf("%s compile status 0x%08lx\n", SUCCEEDED(status) ? "ok  " : "FAIL", (unsigned long)status);
-    if (FAILED(status)) {
-        IDxcBlobEncoding* err = nullptr;
-        if (SUCCEEDED(result->GetErrorBuffer(&err)) && err) {
-            const char* msg = (const char*)err->GetBufferPointer();
-            printf("      dxc says: %.*s\n", (int)err->GetBufferSize(), msg ? msg : "(null)");
-        }
+    if (compiled != 0) {
+        printf("FAIL compile: %s\n", why);
         return 8;
     }
-
-    IDxcBlob* blob = nullptr;
-    hr = result->GetResult(&blob);
-    if (FAILED(hr) || !blob) { printf("FAIL GetResult 0x%08lx\n", (unsigned long)hr); return 9; }
-
-    const unsigned char* p = (const unsigned char*)blob->GetBufferPointer();
-    size_t n = blob->GetBufferSize();
+    printf("ok   compiler driven through the layer's own call path\n");
+    const unsigned char* p = (const unsigned char*)layer_blob;
+    const size_t n = layer_blob_size;
     printf("ok   DXIL blob: %zu bytes\n", n);
 
     // Verify the CONTAINER, not just a magic anywhere in the blob. This matters:
@@ -436,8 +387,7 @@ int main(int argc, char** argv) {
     FILE* f = fopen(out, "wb");
     if (f) { fwrite(p, 1, n, f); fclose(f); printf("ok   wrote %s\n", out); }
 
-    blob->Release(); result->Release(); compiler->Release();
-    src->Release(); utils->Release();
+    free(layer_blob);
     // Pass if we got a real DXIL container, or if the console compiler produced a
     // cooked one on purpose. The synthetic container self-test must always pass.
     const bool pass = cso_ok && seam_ok && okFourcc &&

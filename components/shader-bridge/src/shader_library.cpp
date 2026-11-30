@@ -244,7 +244,8 @@ int scan(const wchar_t* archive, ScarabShaderVisitor visit, void* user,
         uint8_t key[SCARAB_SHADER_KEY_BYTES];
         scarab_shader_key(fssm.data(), fssm.size(), key);
         if (stats) ++stats->payloads;
-        if (visit(user, name, key, fssm.data(), fssm.size()) != 0) break;
+        if (visit(user, name, key, container.data(), container.size(),
+                  fssm.data(), fssm.size()) != 0) break;
     }
 
     if (out_count) *out_count = names;
@@ -254,6 +255,19 @@ int scan(const wchar_t* archive, ScarabShaderVisitor visit, void* user,
 }
 
 }  // namespace
+
+extern "C" int scarab_shader_fssm_from_container(const void* container, size_t size,
+                                                 void* out, size_t capacity,
+                                                 size_t* out_len) {
+    if (out_len) *out_len = 0;
+    if (!container || size < 32) return 1;
+    std::vector<uint8_t> fssm;
+    if (!fssm_from_container((const uint8_t*)container, size, fssm)) return 1;
+    if (out_len) *out_len = fssm.size();
+    if (!out || capacity < fssm.size()) return 2;
+    std::memcpy(out, fssm.data(), fssm.size());
+    return 0;
+}
 
 extern "C" int scarab_shader_library_count(const wchar_t* archive, unsigned* out,
                                            char* diag, size_t cap) {
