@@ -67,15 +67,20 @@ synthesised binding record), not with `E_NOTIMPL`.
 
 ### A. No PC counterpart — the refusal is the product
 
-Keep refusing, keep naming. This is 23 audio exports (SHAPE unit, XMA decoder,
-XDSP: hardware that has no PC equivalent), `CreateCommandQueueX` (shader-based
-command queue), `GetFrameStatisticsX` (no console frame-pipeline statistics;
-returning zeros with `S_OK` was a fabricated success and is now `E_NOTIMPL`),
-`InternalDriverCallX` (private runtime↔UMD channel), 20 of the
-23 game-input methods (raw device reports/IOCTL, aggregate devices, dispatcher),
+Keep refusing, keep naming. This is `CreateCommandQueueX` (shader-based command
+queue), `GetFrameStatisticsX` (no console frame-pipeline statistics; returning
+zeros with `S_OK` was a fabricated success and is now `E_NOTIMPL`),
+`InternalDriverCallX` (private runtime↔UMD channel), 20 of the 23 game-input
+methods (raw device reports/IOCTL, aggregate devices, dispatcher),
 `XGameUiShowPlayerProfileCardAsync` / `XGameUiShowTextEntryAsync` (no platform
 UI), and the console tiling/DCC/BVH layout math in `xg_xs`, which depends on
 descriptor tables not recoverable from the artifacts in hand.
+
+The 23 audio refusals used to be filed here. They belong in a fourth class:
+there is no PC hardware counterpart, but the calls are implementable in software –
+the GDK ships their headers and a sibling GPL-3.0 project implements the same
+object models (with silence where the hardware's transforms would be). That is
+`recorded`, not `refused`. See `docs/reference-coverage.md`.
 
 ### B. Knowledge, not capability — unblockable
 

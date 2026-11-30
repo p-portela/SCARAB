@@ -9,10 +9,13 @@
 //   xapu.dll    the XAPU audio processing unit (mf_x/xapu.h)
 //   AcpHal.dll  the ACP/SHAPE/XMA hardware HAL (acphal.h)
 //
-// No implementation of any of them exists anywhere -- not in the GDK, which
-// ships headers and import libraries only, and not on a PC, because a PC has no
-// SHAPE unit and no XMA decoder. So this module cannot translate them; what it
-// can do is make them *present and named*.
+// A PC has no SHAPE unit, no XMA decoder and no XDSP coprocessor, so these calls
+// cannot be translated to hardware. They are not unimplementable, though: the GDK
+// ships the headers (xdsp.h, mf_x/xdspaudio.h, mf_x/xapu.h, acphal.h) and a
+// sibling GPL-3.0 project implements the same objects in software -- see
+// docs/reference-coverage.md. Doing that here is a milestone (object models,
+// stream/command flow, and a stated divergence for the transforms), so this module
+// does the honest smaller thing: make them *present and named*.
 //
 // That is worth doing. Without it the title's 19 audio imports resolve to
 // anonymous trampolines that print a made-up label; with it they resolve to a

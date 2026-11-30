@@ -27,12 +27,13 @@
 //             returning FALSE while it is off -- is real and is what a caller
 //             branches on.
 //
-//   refused   the other 16 exports. Their signatures are not recovered in this
-//             repository (the console header is not shippable), so each logs its
-//             own name once and returns E_NOTIMPL. A named refusal is the
-//             contract G10 asserts; a silent success would be the bug §4 names.
-//             This is the same "safe stub, explicitly" the d3d12_xs bridge keeps
-//             for InternalDriverCallX and PixGetPixieEntryPoints.
+//   refused   the other 16 exports. Every one of their signatures is in the GDK's
+//             xg_xs.h; what is not in this repository is the behaviour behind
+//             them -- the tile tables, the DCC block layout, the BVH computers.
+//             Each logs its own name once and returns E_NOTIMPL. A named refusal
+//             is the contract G10 asserts; a silent success would be the bug §4
+//             names. docs/reference-coverage.md records what the header settles
+//             and what the sibling project already implements.
 //
 // The refusal that matters most is XGCreateTextureComputer: milestone v0.6.0,
 // which is blocked rather than faked, because the 2D constructor's layout math

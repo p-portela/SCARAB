@@ -16,10 +16,13 @@
 ; ports are adapted here because the vendor's argument order differs from the
 ; port's (see src/xg_xs_shim.cpp).
 ;
-; The remaining 16 are refusals in src/xg_xs_shim.cpp: each logs its own name
-; once and returns E_NOTIMPL. Their signatures are not recovered in this
-; repository, and a name that is exported but silently returns success would be
-; the bug AGENTS.md §4 names -- so they refuse loudly instead.
+;   refused   the other 16 exports. Their *signatures* are all in the GDK's
+;             xg_xs.h; what is missing is behaviour (the tile tables, the DCC
+;             block layout, the BVH computers). Each logs its own name once and
+;             returns E_NOTIMPL. A named refusal is the contract G10 asserts; a
+;             silent success would be the bug AGENTS.md §4 names. See
+;             docs/reference-coverage.md for what the header settles and what
+;             prior art already implements.
 EXPORTS
     XGComputeBufferLayout                       @1
     XGComputeOptimalDepthStencilSwizzleMode     @2
