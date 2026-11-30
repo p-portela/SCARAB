@@ -215,6 +215,23 @@ const BYTE* rva_ptr(const std::vector<BYTE>& f, const std::vector<Section>& s, D
     return nullptr;
 }
 
+// rva_ptr() only guarantees the *start* is inside the file; names inside the image
+// are C strings, so a truncated or malformed image whose last import name lost its
+// NUL would otherwise be read until a zero byte happens to appear in whatever
+// follows the buffer. Bound every such read to the bytes that actually remain (and
+// to a sane maximum), so a malformed image produces a short name, not an overrun.
+std::string read_cstr(const std::vector<BYTE>& f, const std::vector<Section>& s, DWORD rva,
+                      size_t cap = 0x10000) {
+    const BYTE* p = rva_ptr(f, s, rva);
+    if (!p) return std::string();
+    size_t avail = static_cast<size_t>(f.data() + f.size() - p);
+    if (avail > cap) avail = cap;
+    const char* c = reinterpret_cast<const char*>(p);
+    size_t n = 0;
+    while (n < avail && c[n]) ++n;
+    return std::string(c, n);
+}
+
 // Parses the original bytes. Everything the loader needs later is copied out,
 // because the patched copy no longer describes the image's real entry, imports
 // or TLS callbacks.
@@ -247,9 +264,8 @@ bool parse(Image& img) {
         auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(
             rva_ptr(img.bytes, img.sections, import_rva));
         for (; desc && desc->Name; desc++, img.import_count++) {
-            auto* dll = reinterpret_cast<const char*>(rva_ptr(img.bytes, img.sections, desc->Name));
-            if (!dll) return false;
-            img.modules.emplace_back(dll);
+            if (!rva_ptr(img.bytes, img.sections, desc->Name)) return false;
+            img.modules.push_back(read_cstr(img.bytes, img.sections, desc->Name));
             DWORD thunk_rva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
             for (DWORD i = 0;; i++) {
                 auto* thunk = reinterpret_cast<const ULONGLONG*>(
@@ -262,10 +278,11 @@ bool parse(Image& img) {
                     im.by_ordinal = true;
                     im.ordinal = static_cast<WORD>(*thunk & 0xffff);
                 } else {
-                    auto* hint = reinterpret_cast<const WORD*>(
-                        rva_ptr(img.bytes, img.sections, static_cast<DWORD>(*thunk)));
-                    if (!hint) return false;
-                    im.name.assign(reinterpret_cast<const char*>(hint + 1));
+                    // The import name follows a 2-byte hint, so read from rva+2.
+                    if (!rva_ptr(img.bytes, img.sections, static_cast<DWORD>(*thunk)))
+                        return false;
+                    im.name = read_cstr(img.bytes, img.sections,
+                                        static_cast<DWORD>(*thunk) + 2);
                 }
                 img.imports.push_back(std::move(im));
             }
