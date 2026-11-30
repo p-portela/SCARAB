@@ -97,10 +97,22 @@ static void audit_qi(const char* who, REFIID riid, HRESULT hr) {
 static bool eq(REFIID a, REFIID b) { return memcmp(&a, &b, sizeof(IID)) == 0; }
 
 // PC IIDs answered with the *wrapper*, so interception survives repeated QI.
+// The console header gives ID3D12Device8 the GUID the PC SDK used before it was
+// renumbered (728f1fa2 vs 9218e6bb). A console caller asks for the console one,
+// so both are answered by this object.
+static const IID IID_ID3D12Device8Console =
+    {0x728f1fa2, 0xea11, 0x4a9f, {0x9b, 0x52, 0x9b, 0x42, 0xa4, 0x84, 0xd5, 0xc9}};
+
 static const IID* const kDevicePcIids[] = {
     &IID_IUnknown, &IID_ID3D12Object, &IID_ID3D12DeviceChild, &IID_ID3D12Pageable,
     &IID_ID3D12Device, &IID_ID3D12Device1, &IID_ID3D12Device2,
     &IID_ID3D12Device3, &IID_ID3D12Device4,
+    // Console callers ask for versions the PC runtime here does not implement
+    // (a GDKX sample asks for Device8). The object is the console one either way:
+    // anything above Device4 that reaches an unfilled slot is refused by name,
+    // which is the same contract the X block already keeps.
+    &IID_ID3D12Device5, &IID_ID3D12Device6, &IID_ID3D12Device7, &IID_ID3D12Device8,
+    &IID_ID3D12Device8Console,
 };
 static const IID* const kListPcIids[] = {
     &IID_IUnknown, &IID_ID3D12Object, &IID_ID3D12DeviceChild, &IID_ID3D12Pageable,
@@ -166,7 +178,15 @@ static void** console_gfxlist_vtable(void** own) {
 struct CommandListWrapper : public ID3D12ConsDmaCommandList, public IScarabPcObject {
     ID3D12GraphicsCommandList6* m_pc;
     ID3D12DeviceX*              m_device;   // owning wrapper, not addref'd
+    // A console caller reaches its packet putter through two fields of the object
+    // (gen9/d3d12_xs.h: m_Putter.m_pCurrent @ +0x18, m_pLimit_Draw @ +0x28) and
+    // inlines every command as a packet write while current < limit. Putting the
+    // two in the same places with current >= limit makes every list method fall
+    // back to the function table at qword 0 -- the vtable this class installs --
+    // so console calls arrive here as calls instead of corrupting the object.
+    void* m_consolePutCurrent = reinterpret_cast<void*>(1);
     ID3D12Device4*              m_pcDevice; // PC device, not addref'd; backs fills
+    void* m_consolePutLimit = nullptr;
     LONG m_ref;
     bool m_isDma;
     UINT m_backStencilRef;                  // PC has a front reference only
@@ -584,19 +604,28 @@ struct QueueWrapper : public ID3D12CommandQueue {
 static void** g_device_own_vtable = nullptr;
 
 // 96 interface slots + the class's two destructor entries.
-static constexpr unsigned CONSOLE_DEVICE_SLOTS = 98;
+#include "gen_device_vtable.inc"
+
+static constexpr unsigned CONSOLE_DEVICE_SLOTS = 123;   // 3 + 117 + a tail
 
 static void** console_device_vtable(void** own) {
     static void** table = nullptr;
     if (table) return table;
     auto** t = new (std::nothrow) void*[CONSOLE_DEVICE_SLOTS];
     if (!t) return own;   // out of memory: keep the PC order rather than crash
-    for (unsigned i = 0; i < 44; i++) t[i] = own[i];
-    for (unsigned i = 44; i < 83; i++) t[i] = own[i + 13];
-    for (unsigned i = 83; i < 96; i++) t[i] = own[i - 39];
-    // The class's own destructor entries live past the interface, and `delete
-    // this` reaches them through the vtable: keep them at their own indices.
-    for (unsigned i = 96; i < CONSOLE_DEVICE_SLOTS; i++) t[i] = own[i];
+    // The console's device function table is generated from the header
+    // (docs/console-device.tsv, tools/gen_vtable_order.py --spec device) and
+    // omits the IUnknown trio, so console index i is absolute slot i + 3. The
+    // table is 117 entries long: 78 of them land on methods this class has, and
+    // the rest are refusal thunks that name the slot.
+    for (unsigned i = 0; i < 3; i++) t[i] = own[i];
+    for (unsigned i = 0; i < kDeviceConsoleSlots; i++) {
+        const unsigned short to = kDeviceConsoleToOwn[i];
+        t[i + 3] = (to == kDeviceHole) ? const_cast<void*>(kDeviceHoles[i]) : own[to];
+    }
+    // Entries past the console table are the class's own (destructor thunks):
+    // `delete this` reaches them at their own indices, so they stay put.
+    for (unsigned i = 3 + kDeviceConsoleSlots; i < CONSOLE_DEVICE_SLOTS; i++) t[i] = own[i];
     g_device_own_vtable = own;
     table = t;
     return t;
@@ -678,6 +707,21 @@ struct DeviceWrapper : public ID3D12DeviceX {
 
     // ---- generated ABI-exact forwarding (52 methods) -------------------------
 #include "gen_device.inc"
+
+    // ---- interception: CreateCommandListX (console creation path) ----------
+    // The console declares its own creator, with a desc that carries the list
+    // type and node mask. The generated vtable calls this instead of refusing.
+    HRESULT STDMETHODCALLTYPE CreateCommandListX(const void* pDesc,
+                                                 ID3D12CommandAllocator* pAllocator,
+                                                 ID3D12PipelineState* pInitialState,
+                                                 REFIID riid, void** ppCommandList) override {
+        if (!pDesc) return E_INVALIDARG;
+        const UINT type = *static_cast<const UINT*>(pDesc);
+        const UINT nodeMask = *(static_cast<const UINT*>(pDesc) + 2);   // Type, Flags, NodeMask
+        wlog("CreateCommandListX(type=%u nodeMask=%u) -> CreateCommandList", type, nodeMask);
+        return CreateCommandList(nodeMask, static_cast<D3D12_COMMAND_LIST_TYPE>(type),
+                                 pAllocator, pInitialState, riid, ppCommandList);
+    }
 
     // ---- interception: CreateCommandList -----------------------------------
     // The UMD states the rule verbatim: "CreateCommandList: An riid of

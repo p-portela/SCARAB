@@ -156,7 +156,8 @@
         {
           "slot": 29,
           "name": "CreateCommandListX",
-          "ret": "HRESULT"
+          "ret": "HRESULT",
+          "signature": "const void* pDesc, ID3D12CommandAllocator* pAllocator, ID3D12PipelineState* pInitialState, REFIID riid, void** ppCommandList"
         },
         {
           "slot": 30,
