@@ -31,17 +31,15 @@ scarab_launch:   classes: vs 1652 ps 10619 gs 195 cs 2541 ms 8244
 scarab_launch:   refused code 10 x25321: refused: RDNA2 -> DXIL is not implemented. …
 ```
 
-Measured on the archive in hand (411,695,600 bytes, 26,503 records): **3.7 s
-cold**, and a cache hit on the next boot is ~0.1 s.
+Measured on the archive in hand (411,695,600 bytes, 26,503 records): **7.1 s
+cold** for the whole library, and a cache hit on the next boot is ~0.1 s.
 
-Every entry is a refusal today, and that number is not a parsing failure: the
-corpus parses and decodes at 25,321/25,321 with this repo's own decoder and
-boundary model (`docs/shader-phase1.md`). What is missing is the *translator* —
-the upstream front end that would emit DXIL rejects RDNA2 native VOP3 source
-modifiers (`docs/isa/decoder-gap.md`), the IR → HLSL emitter covers a measured
-opcode subset, and the C++ seam does not call either yet. The pass exists now so
-that "which shaders translate" is a number a boot prints; when the seam starts
-returning blobs, the same pass fills them in with no further work.
+**306 of 25,321 distinct programs come out as DXIL containers today**, through the
+layer's own chain (unwrap → HLSL → `dxcompiler.dll`). The other 25,015 are refused
+by the body emitter, each naming the instruction family and opcode it would need
+(`docs/shader-phase1.md`, stage 3). That split is the work list, and it is the
+same 306 the Python chain produces — the parity gate (G16) requires the two
+emitters to agree byte for byte over all 25,889 containers.
 
 ## The cache
 
@@ -87,8 +85,9 @@ game runs.
 
 ## Deliberately not done here
 
-- **No PSO creation, no `ID3D12PipelineLibrary`.** There is no DXIL to store yet,
-  so there is nothing to warm into a pipeline state.
+- **No PSO creation, no `ID3D12PipelineLibrary`.** There are DXIL blobs now, but
+  the console pipeline verbs are still refused, so there is no pipeline state to
+  warm them into.
 - **`D3D12UploadCustomMicrocodeX` is untouched.** Its recovered signature is
   `(MicrocodeVersion, CE/PFP/ME sizes and pointers)` — scheduler microcode, not
   obviously the shader path the docs assumed. Wiring a cache into it before

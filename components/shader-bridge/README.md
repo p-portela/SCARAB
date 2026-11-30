@@ -29,11 +29,16 @@ primary target.
 | `src/shader_library.cpp` | reads a title's `shaders.rpf` at boot: names, keys, FSSM payloads |
 | `src/shader_warmup.cpp` | the first-boot pass: translate everything once, write the cache |
 | `src/shader_cache.cpp` | the cache file the runtime then answers from |
+| `src/shader_emit.cpp` | the port of `tools/hlsl_emit.py`: interface + body to HLSL (G16) |
+| `src/shader_dxc.cpp` | HLSL -> DXIL through `dxcompiler.dll`, in the layer |
 | `include/shader_bridge.h` | the interface the runtime-bridge calls from `D3D12UploadCustomMicrocodeX` |
 
-Boot-time warm-up is implemented: the launcher translates the whole library once
-and writes a cache (`../../docs/shader-warmup.md`), so the runtime path is a
-lookup rather than a translation.
+Translation runs in the layer: `scarab_shader_translate` takes a console container,
+emits HLSL (a byte-exact port of the Python emitter, gated by G16) and compiles it
+with `dxcompiler.dll`. Coverage is the body emitter, not the plumbing: 306 of
+25,321 programs translate today, and every refusal names the instruction it needs.
+The launcher warms the whole library once into a cache
+(`../../docs/shader-warmup.md`), so the runtime path is a lookup.
 
 ## State of the work
 

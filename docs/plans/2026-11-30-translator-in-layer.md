@@ -1,7 +1,9 @@
 # Putting the translator inside the layer — sizing (option A)
 
-Status: **sizing, not started.** Companion to `docs/shader-warmup.md`, which
-describes the cache this would fill. Written because the cache now exists and can
+Status: **first slice landed** (2026-11-30): the decoder/emitter port and the DXC
+call are in the layer, gated, and a boot pass translates 306 of 25,321 programs.
+What remains is coverage, not plumbing — see "What landed" at the bottom.
+Companion to `docs/shader-warmup.md`, which describes the cache this fills. Written because the cache now exists and can
 only ever hold what the C++ seam can produce, and the seam still produces nothing.
 
 ## What exists today, and where the boundary is
@@ -83,3 +85,22 @@ criterion 4) means a runtime translator exists.
   severity) and is not in A's first cut.
 - Porting measured code has one classic failure: the port "improves" a field offset.
   The parity gates in 1 and 2 are what stop it.
+
+## What landed (2026-11-30)
+
+| piece | where | gate |
+|---|---|---|
+| IR + decode + HLSL emit | `components/shader-bridge/src/shader_emit.cpp` | G16: byte-identical to `tools/hlsl_emit.py` over 25,889 containers, 0 mismatches |
+| ISA name tables | `components/shader-bridge/generated/isa_names.inc`, from `tools/gen_isa_names.py` | generated, `--check` in G16 |
+| HLSL -> DXIL in-process | `components/shader-bridge/src/shader_dxc.cpp` | G6 drives the same call the layer uses |
+| seam | `scarab_shader_translate`: container in, DXIL container out | G15 (cache), G6 (contract) |
+| boot pass fills it | launcher: 306 translated, 25,015 refused (named), 7.1 s | measured on the real archive |
+
+The port matched the Python on the first parity run, which is the point of porting
+measured code under a byte-equality gate rather than rewriting it.
+
+**Still open:** body coverage (four opcode families today; every refusal names the
+next instruction to implement), bindings synthesis, and the licence question for
+shipping `dxcompiler.dll` to a player's machine. `-Vd` is passed, so containers
+are unsigned — fine for vkd3d-proton and for Microsoft's runtime with validation
+relaxed, not fine if signed DXIL is ever required.
