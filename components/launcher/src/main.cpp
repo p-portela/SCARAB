@@ -42,6 +42,8 @@
 #include <vector>
 
 #include "console_mount.h"
+#include "debug_console.h"
+#include "shader_warmup.h"
 
 namespace {
 
@@ -79,6 +81,8 @@ int usage() {
           "  --deps <dir> extra directory to resolve import modules from\n"
           "  --mount X:=<dir> map console drive letter X: onto a host directory\n"
           "               (the title reads its content from G:\\, which no PC has)\n"
+          "  --shaders <path> shader archive to warm up (default <image dir>\\shaders.rpf)\n"
+          "  --no-warmup  skip the shader warm-up pass (also SCARAB_WARMUP=0)\n"
           "  --skip-asserts step past the title's own int3 assertions and count every\n"
           "               skip; those assert on content the retail packs carry and\n"
           "               this tree does not, so a run that uses this is not a clean run\n",
@@ -809,12 +813,103 @@ DWORD WINAPI run_thread(void* param) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// shader warm-up
+// ---------------------------------------------------------------------------
+// Before the title runs, translate every shader in its library once and write
+// the result to a cache. The first boot pays for it (with progress on stdout);
+// every later boot loads the cache and does nothing. It never decides whether
+// the game boots: an unreadable archive, a full disk or a corrupt cache each
+// cost one printed line and a cold boot.
+
+static std::wstring dir_of(const std::wstring& p) {
+    wchar_t full[MAX_PATH];
+    DWORD n = GetFullPathNameW(p.c_str(), MAX_PATH, full, nullptr);
+    std::wstring s = (n && n < MAX_PATH) ? std::wstring(full) : p;
+    const size_t slash = s.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring(L".") : s.substr(0, slash);
+}
+
+static void print_warmup_progress(void*, const ScarabWarmupProgress* p, int final) {
+    if (final) return;   // the summary below is printed from the result instead
+    const unsigned pct = p->total ? (unsigned)(100ull * p->done / p->total) : 0;
+    printf("scarab_launch: warm-up %u/%u (%u%%)  translated %u  refused %u  "
+           "duplicates %u  %.1fs\n",
+           p->done, p->total, pct, p->translated, p->refused, p->duplicates, p->seconds);
+    fflush(stdout);
+}
+
+static void warm_shaders(const std::wstring& image, const std::wstring& archive_arg, bool enabled) {
+    if (!enabled) {
+        puts("scarab_launch: shader warm-up off (--no-warmup)");
+        return;
+    }
+    const std::wstring archive =
+        archive_arg.empty() ? dir_of(image) + L"\\shaders.rpf" : archive_arg;
+    if (GetFileAttributesW(archive.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        printf("scarab_launch: shader warm-up: no archive at %ls; booting cold\n",
+               archive.c_str());
+        return;
+    }
+
+    const std::wstring dir = dir_of(archive) + L"\\scarab-cache";
+    CreateDirectoryW(dir.c_str(), nullptr);   // already existing is the normal case
+    const std::wstring cache = dir + L"\\shaders.scache";
+    // How the bridge DLL finds the same file. Published before the warm-up runs,
+    // so the title's process inherits it either way.
+    SetEnvironmentVariableW(L"SCARAB_SHADER_CACHE", cache.c_str());
+
+    printf("scarab_launch: shader warm-up: library %ls\n", archive.c_str());
+    printf("scarab_launch: shader warm-up: cache   %ls\n", cache.c_str());
+    fflush(stdout);
+
+    ScarabWarmupResult r{};
+    const int rc = scarab_shader_warmup(archive.c_str(), cache.c_str(),
+                                        print_warmup_progress, nullptr, &r);
+    if (r.note[0]) printf("scarab_launch: warm-up: %s\n", r.note);
+    if (rc == 2) {
+        puts("scarab_launch: warm-up could not read the library; booting cold");
+        return;
+    }
+    if (r.cache_hit) {
+        printf("scarab_launch: warm-up: cache hit, %u entries, no shader work this boot\n",
+               r.cache_entries);
+        return;
+    }
+    if (rc != 0) {
+        puts("scarab_launch: warm-up incomplete; booting on the cold path");
+        return;
+    }
+
+    printf("scarab_launch: warm-up done in %.1fs: %u records, %u payloads, %u duplicates, "
+           "%u unreadable\n",
+           r.seconds, r.library.name_hits, r.library.payloads, r.duplicates,
+           r.library.bad_records);
+    printf("scarab_launch:   %u translated, %u refused -> %u cache entries\n",
+           r.translated, r.refused, r.cache_entries);
+    printf("scarab_launch:   classes:");
+    for (unsigned s = 1; s < SCARAB_STAGE_SLOTS; ++s)
+        if (r.by_stage[s]) printf(" %s %u", scarab_shader_stage_name((XtlShaderStage)s), r.by_stage[s]);
+    printf("\n");
+    int shown = 0;
+    for (unsigned c = 1; c < SCARAB_CODE_SLOTS && shown < 3; ++c) {
+        if (!r.by_code[c]) continue;
+        printf("scarab_launch:   refused code %u x%u: %s\n", c, r.by_code[c],
+               scarab_shader_refusal_text((int)c));
+        ++shown;
+    }
+    fflush(stdout);
+}
+
 int main() {
+    scarab::ensure_debug_console();
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv || argc < 2) return usage();
     std::wstring path;
+    std::wstring shaders;
     bool list = false;
+    bool no_warmup = false;
     std::vector<std::wstring> deps;
     std::vector<std::wstring> mounts;
     for (int i = 1; i < argc; i++) {
@@ -824,6 +919,10 @@ int main() {
             deps.emplace_back(argv[++i]);
         } else if (!wcscmp(argv[i], L"--mount") && i + 1 < argc) {
             mounts.emplace_back(argv[++i]);
+        } else if (!wcscmp(argv[i], L"--shaders") && i + 1 < argc) {
+            shaders = argv[++i];
+        } else if (!wcscmp(argv[i], L"--no-warmup")) {
+            no_warmup = true;
         } else if (!wcscmp(argv[i], L"--skip-asserts")) {
             g_skip_asserts = true;
         } else if (path.empty() && argv[i][0] != L'-') {
@@ -834,11 +933,19 @@ int main() {
     }
     if (path.empty()) return usage();
 
+    wchar_t warm_env[8] = L"";
+    GetEnvironmentVariableW(L"SCARAB_WARMUP", warm_env, 8);
+    const bool warm = !no_warmup && _wcsicmp(warm_env, L"0") != 0;
+
     // Before anything reads a path: the title's drive letters must already
     // resolve. A mount that fails is fatal -- running on with an unmapped G:\
     // would fail later, somewhere that names nothing.
     for (const std::wstring& m : mounts)
         if (!mount_drive(m)) return 2;
+
+    // Shader warm-up runs before the image is mapped: it is boot work, and the
+    // title should not be competing with it for page cache or CPU.
+    warm_shaders(path, shaders, warm);
 
     // The title ships companion DLLs beside itself (its XboxBvhBuilder,
     // Bink2Scarlett, FidelityFX loader and upscaler, libHttpClient, XCurl). They
