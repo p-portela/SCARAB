@@ -138,6 +138,13 @@ VOP1_CVT_U32_F32 = 0x07
 VOP2_MIN_U16 = 0x2F
 VOP3_LSHL_ADD_U32 = 0x346
 
+# Scalar (SGPR) data flow the emitter models. Anything else in these families is
+# still graded "recorded": it writes SGPRs/SCC the emitted subset does not read.
+SCALAR_BIN = {"S_ADD_U32": "+", "S_SUB_U32": "-", "S_AND_B32": "&", "S_OR_B32": "|",
+              "S_XOR_B32": "^", "S_MIN_U32": "min", "S_MAX_U32": "max"}
+SCALAR_SHIFT = {"S_LSHL_B32": "<<", "S_LSHR_B32": ">>"}     # logical
+SCALAR_FLOW = {"S_GETPC_B64", "S_SETPC_B64", "S_SWAPPC_B64", "S_RFE_B64", "S_CALL_B64"}
+
 
 def emit_body(words):
     """(lines, output) for the modelled instruction subset.
@@ -150,6 +157,7 @@ def emit_body(words):
     """
     words = rc.strip_record(words)
     regs = {}
+    scalars = {}
     lines = []
     output = None
     scalar_ops = 0
@@ -178,11 +186,11 @@ def emit_body(words):
             op = rc.vop1_opcode(w)
             dst, src0 = rc.vop1_fields(w)
             if op == VOP1_MOV_B32:
-                lines.append("uint v%d = %s;" % (dst, _operand(src0, regs)))
+                lines.append("uint v%d = %s;" % (dst, _operand(src0, regs, scalars)))
             elif op == VOP1_CVT_U32_F32:
                 # A register holds a bit pattern here, so the float view is
                 # asfloat(); the cast itself is D3D's saturating one.
-                lines.append("uint v%d = (uint)asfloat(%s);" % (dst, _operand(src0, regs)))
+                lines.append("uint v%d = (uint)asfloat(%s);" % (dst, _operand(src0, regs, scalars)))
             else:
                 raise EmitterError("VOP1 opcode 0x%x not modelled (%s) at instruction %d/%d"
                                    % (op, rc.name_of("VOP1", w), idx, total))
@@ -194,7 +202,7 @@ def emit_body(words):
                                    % (rc.vop2_opcode(w), rc.name_of("VOP2", w), idx, total))
             dst, src1, src0 = rc.vop2_fields(w)
             lines.append("uint v%d = min(%s, %s);"
-                         % (dst, _operand(src0, regs), _vgpr(src1, regs)))
+                         % (dst, _operand(src0, regs, scalars), _vgpr(src1, regs)))
             regs[dst] = "v%d" % dst
             continue
         if fam == "EXP":
@@ -221,27 +229,54 @@ def emit_body(words):
                                    "not modelled, and ignoring them would be wrong"
                                    % (idx, total))
             src = [(w1 >> (9 * k)) & 0x1FF for k in range(3)]
-            a, b, c = (_operand(x, regs) for x in src)
+            a, b, c = (_operand(x, regs, scalars) for x in src)
             lines.append("uint v%d = (%s << (%s & 31u)) + %s;" % (w & 0xFF, a, b, c))
             regs[w & 0xFF] = "v%d" % (w & 0xFF)
             continue
 
-        # Scalar-register families: SOP1/SOP2/SOPC/SOPK write SGPRs, SCC and
-        # hardware mode registers. The modelled subset consumes only vGPRs,
-        # inline integers and the EXP payload, and _operand refuses any source it
-        # cannot account for -- so a scalar-only instruction cannot change a value
-        # the output depends on. Branches and calls are control flow and stay
-        # refused: the words after a taken branch are not the words that execute.
+        # Scalar (SGPR) families. Data flow that the emitted subset can carry is
+        # modelled; the rest is graded "recorded" -- it writes SGPRs/SCC that
+        # nothing we emit reads. Control flow is refused: the words after a taken
+        # branch are not the words that execute.
         if fam in ("SOP1", "SOP2", "SOPC", "SOPK"):
-            if fam == "SOP1" and _opcode_of(fam, w) in rc.SOP1_FLOW:
-                raise EmitterError("SOP1 opcode 0x%x (%s) is control flow at instruction %d/%d: "
-                                   "a taken branch is not the stream that executes"
-                                   % (_opcode_of(fam, w), rc.name_of(fam, w), idx, total))
-            if fam == "SOPK" and _opcode_of(fam, w) in rc.SOPK_FLOW:
-                raise EmitterError("SOPK opcode 0x%x (%s) is a call at instruction %d/%d: "
-                                   "control flow"
-                                   % (_opcode_of(fam, w), rc.name_of(fam, w), idx, total))
-            scalar_ops += 1
+            nm = rc.name_of(fam, w)
+            if nm in SCALAR_FLOW:
+                raise EmitterError("%s at instruction %d/%d is control flow: a taken "
+                                   "branch is not the stream that executes" % (nm, idx, total))
+            sdst = (w >> 16) & 0x7F
+            if fam == "SOP1":
+                src0 = w & 0xFF
+                if nm == "S_MOV_B32":
+                    scalars[sdst] = _operand(src0, regs, scalars)
+                elif nm == "S_NOT_B32":
+                    scalars[sdst] = "~(%s)" % _operand(src0, regs, scalars)
+                else:
+                    scalar_ops += 1
+            elif fam == "SOP2":
+                src0, src1 = w & 0xFF, (w >> 8) & 0xFF
+                if nm in SCALAR_BIN:
+                    op = SCALAR_BIN[nm]
+                    a = _operand(src0, regs, scalars)
+                    b = _operand(src1, regs, scalars)
+                    scalars[sdst] = ("min(%s, %s)" % (a, b) if op == "min" else
+                                     "max(%s, %s)" % (a, b) if op == "max" else
+                                     "(%s %s %s)" % (a, op, b))
+                elif nm in SCALAR_SHIFT:
+                    a = _operand(src0, regs, scalars)
+                    b = _operand(src1, regs, scalars)
+                    scalars[sdst] = "(%s %s (%s & 31u))" % (a, SCALAR_SHIFT[nm], b)
+                else:
+                    scalar_ops += 1
+            elif fam == "SOPK":   # a 16-bit immediate in the low half
+                imm = (w & 0xFFFF) - 0x10000 if (w & 0x8000) else (w & 0xFFFF)
+                if nm == "S_MOVK_I32":
+                    scalars[sdst] = "%d" % imm
+                elif nm == "S_ADDK_I32":
+                    scalars[sdst] = "(%s + %d)" % (_sgpr(sdst, scalars), imm)
+                else:
+                    scalar_ops += 1
+            else:   # SOPC writes SCC only: recorded
+                scalar_ops += 1
             continue
 
         raise EmitterError("%s opcode 0x%x (%s) not modelled at instruction %d/%d: word 0x%08x"
@@ -279,15 +314,30 @@ def _vgpr(index, regs):
     return regs[index]
 
 
-def _operand(code, regs):
-    """A source operand: an inline constant or a written vgpr."""
+def _sgpr(index, scalars):
+    if index not in scalars:
+        raise EmitterError("s%d read before a modelled instruction writes it "
+                           "(scalar data flow is only modelled for mov/not/"
+                           "add/sub/and/or/xor/shift/movk/addk)" % index)
+    return scalars[index]
+
+
+def _operand(code, regs, scalars):
+    """A source operand: an SGPR, an inline integer, or a written vgpr.
+
+    The three spaces are distinct in the encoding: 0..127 SGPR, 128..192 the
+    measured integer constants, 193..255 the float constant space (not modelled),
+    256+ vgpr.
+    """
+    if code < 128:
+        return _sgpr(code, scalars)
     n = rc.inline_int(code)
     if n is not None:
         return "%d" % n
     if code >= 256:
         return _vgpr(code - 256, regs)
-    raise EmitterError("operand code 0x%02x is neither an inline integer nor a "
-                       "vgpr (the float constant space is not modelled)" % code)
+    raise EmitterError("operand code 0x%02x is the float constant space, which is "
+                       "not modelled" % code)
 
 
 def emit(container, check=False):

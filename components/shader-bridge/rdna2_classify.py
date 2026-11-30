@@ -295,12 +295,100 @@ VOP2_NAMES = {
     59: "V_DOT8C_I32_I4", 60: "V_FMAC_F32", 61: "V_XNOR_B32",
 }
 
+SOPK_NAMES = {
+    0x0: "S_MOVK_I32",
+    0x1: "S_VERSION",
+    0x2: "S_CMOVK_I32",
+    0x3: "S_CMPK_EQ_I32",
+    0x4: "S_CMPK_LG_I32",
+    0x5: "S_CMPK_GT_I32",
+    0x6: "S_CMPK_GE_I32",
+    0x7: "S_CMPK_LT_I32",
+    0x8: "S_CMPK_LE_I32",
+    0x9: "S_CMPK_EQ_U32",
+    0xa: "S_CMPK_LG_U32",
+    0xb: "S_CMPK_GT_U32",
+    0xc: "S_CMPK_GE_U32",
+    0xd: "S_CMPK_LT_U32",
+    0xe: "S_CMPK_LE_U32",
+    0xf: "S_ADDK_I32",
+    0x10: "S_MULK_I32",
+    0x12: "S_GETREG_B32",
+    0x13: "S_SETREG_B32",
+    0x15: "S_SETREG_IMM32_B32",
+    0x16: "S_CALL_B64",
+    0x17: "S_WAITCNT_VSCNT",
+    0x18: "S_WAITCNT_VMCNT",
+    0x19: "S_WAITCNT_EXPCNT",
+    0x1a: "S_WAITCNT_LGKMCNT",
+    0x1b: "S_SUBVECTOR_LOOP_BEGIN",
+    0x1c: "S_SUBVECTOR_LOOP_END",
+}
+
+SOP2_NAMES = {
+    0x0: "S_ADD_U32",
+    0x1: "S_SUB_U32",
+    0x2: "S_ADD_I32",
+    0x3: "S_SUB_I32",
+    0x4: "S_ADDC_U32",
+    0x5: "S_SUBB_U32",
+    0x6: "S_MIN_I32",
+    0x7: "S_MIN_U32",
+    0x8: "S_MAX_I32",
+    0x9: "S_MAX_U32",
+    0xa: "S_CSELECT_B32",
+    0xb: "S_CSELECT_B64",
+    0xe: "S_AND_B32",
+    0xf: "S_AND_B64",
+    0x10: "S_OR_B32",
+    0x11: "S_OR_B64",
+    0x12: "S_XOR_B32",
+    0x13: "S_XOR_B64",
+    0x14: "S_ANDN2_B32",
+    0x15: "S_ANDN2_B64",
+    0x16: "S_ORN2_B32",
+    0x17: "S_ORN2_B64",
+    0x18: "S_NAND_B32",
+    0x19: "S_NAND_B64",
+    0x1a: "S_NOR_B32",
+    0x1b: "S_NOR_B64",
+    0x1c: "S_XNOR_B32",
+    0x1d: "S_XNOR_B64",
+    0x1e: "S_LSHL_B32",
+    0x1f: "S_LSHL_B64",
+    0x20: "S_LSHR_B32",
+    0x21: "S_LSHR_B64",
+    0x22: "S_ASHR_I32",
+    0x23: "S_ASHR_I64",
+    0x24: "S_BFM_B32",
+    0x25: "S_BFM_B64",
+    0x26: "S_MUL_I32",
+    0x27: "S_BFE_U32",
+    0x28: "S_BFE_I32",
+    0x29: "S_BFE_U64",
+    0x2a: "S_BFE_I64",
+    0x2c: "S_ABSDIFF_I32",
+    0x2e: "S_LSHL1_ADD_U32",
+    0x2f: "S_LSHL2_ADD_U32",
+    0x30: "S_LSHL3_ADD_U32",
+    0x31: "S_LSHL4_ADD_U32",
+    0x32: "S_PACK_LL_B32_B16",
+    0x33: "S_PACK_LH_B32_B16",
+    0x34: "S_PACK_HH_B32_B16",
+    0x35: "S_MUL_HI_U32",
+    0x36: "S_MUL_HI_I32",
+}
+
 
 def name_of(fam, word, second=None):
     if fam == "SOPP":
         return SOPP_NAMES.get(sopp_opcode(word), "SOPP_%d" % sopp_opcode(word))
     if fam == "SOP1":
         return SOP1_NAMES.get(sop1_opcode(word), "SOP1_%d" % sop1_opcode(word))
+    if fam == "SOP2":
+        return SOP2_NAMES.get(sop2_opcode(word), "SOP2_%d" % sop2_opcode(word))
+    if fam == "SOPK":
+        return SOPK_NAMES.get(sopk_opcode(word), "SOPK_%d" % sopk_opcode(word))
     if fam == "VOP1":
         return VOP1_NAMES.get(vop1_opcode(word), "VOP1_%d" % vop1_opcode(word))
     if fam == "VOP2":

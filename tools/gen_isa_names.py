@@ -26,6 +26,7 @@ import rdna2_classify as rc  # noqa: E402
 OUT = os.path.join(ROOT, "components", "shader-bridge", "generated", "isa_names.inc")
 
 TABLES = (("kSoppNames", rc.SOPP_NAMES), ("kSop1Names", rc.SOP1_NAMES),
+          ("kSop2Names", rc.SOP2_NAMES), ("kSopkNames", rc.SOPK_NAMES),
           ("kVop1Names", rc.VOP1_NAMES), ("kVop2Names", rc.VOP2_NAMES))
 
 

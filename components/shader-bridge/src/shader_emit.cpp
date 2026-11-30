@@ -337,6 +337,18 @@ std::string name_of(const char* fam, uint32_t w) {
         std::snprintf(fallback, sizeof(fallback), "SOP1_%u", op);
         return fallback;
     }
+    if (!std::strcmp(fam, "SOP2")) {
+        const uint32_t op = sop2_opcode(w);
+        if (const char* n = lookup(kSop2Names, op)) return n;
+        std::snprintf(fallback, sizeof(fallback), "SOP2_%u", op);
+        return fallback;
+    }
+    if (!std::strcmp(fam, "SOPK")) {
+        const uint32_t op = sopk_opcode(w);
+        if (const char* n = lookup(kSopkNames, op)) return n;
+        std::snprintf(fallback, sizeof(fallback), "SOPK_%u", op);
+        return fallback;
+    }
     if (!std::strcmp(fam, "VOP1")) {
         const uint32_t op = vop1_opcode(w);
         if (const char* n = lookup(kVop1Names, op)) return n;
@@ -403,7 +415,20 @@ std::string vgpr(unsigned index, const std::map<unsigned, std::string>& regs) {
     return it->second;
 }
 
-std::string operand(uint32_t code, const std::map<unsigned, std::string>& regs) {
+std::string sgpr(unsigned index, const std::map<unsigned, std::string>& scalars) {
+    const auto it = scalars.find(index);
+    if (it == scalars.end())
+        refuse("s%u read before a modelled instruction writes it (scalar data flow is "
+               "only modelled for mov/not/add/sub/and/or/xor/shift/movk/addk)", index);
+    return it->second;
+}
+
+// The three source spaces are distinct in the encoding: 0..127 SGPR, 128..192 the
+// measured integer constants, 193..255 the float constant space (not modelled),
+// 256+ vgpr.
+std::string operand(uint32_t code, const std::map<unsigned, std::string>& regs,
+                    const std::map<unsigned, std::string>& scalars) {
+    if (code < 128) return sgpr(code, scalars);
     const int n = inline_int(code);
     if (n >= 0) {
         char buf[16];
@@ -411,13 +436,13 @@ std::string operand(uint32_t code, const std::map<unsigned, std::string>& regs) 
         return buf;
     }
     if (code >= 256) return vgpr(code - 256, regs);
-    refuse("operand code 0x%02x is neither an inline integer nor a vgpr "
-           "(the float constant space is not modelled)", code);
+    refuse("operand code 0x%02x is the float constant space, which is not modelled", code);
 }
 
 Body emit_body(const std::vector<uint32_t>& in) {
     const std::vector<uint32_t> words = strip_record(in);
     std::map<unsigned, std::string> regs;
+    std::map<unsigned, std::string> scalars;
     Body out;
     bool have_output = false;
     unsigned scalar_ops = 0;
@@ -464,13 +489,13 @@ Body emit_body(const std::vector<uint32_t>& in) {
             const uint32_t src0 = w & 0x1FFu;
             if (op == 0x01u) {              // v_mov_b32
                 out.lines.push_back("uint v" + std::to_string(dst) + " = " +
-                                    operand(src0, regs) + ";");
+                                    operand(src0, regs, scalars) + ";");
             } else if (op == 0x07u) {       // v_cvt_u32_f32
                 // A register holds a bit pattern here, so the float view is
                 // asfloat(); the cast is D3D's saturating one, which is exactly
                 // what the hardware does (checked on RX 6700 XT and WARP).
                 out.lines.push_back("uint v" + std::to_string(dst) + " = (uint)asfloat(" +
-                                    operand(src0, regs) + ");");
+                                    operand(src0, regs, scalars) + ");");
             } else {
                 refuse("VOP1 opcode 0x%x not modelled (%s) at instruction %u/%u", op,
                        name_of(fam, w).c_str(), idx, total);
@@ -487,7 +512,7 @@ Body emit_body(const std::vector<uint32_t>& in) {
             const unsigned src1 = (w >> 9) & 0xFFu;
             const uint32_t src0 = w & 0x1FFu;
             out.lines.push_back("uint v" + std::to_string(dst) + " = min(" +
-                                operand(src0, regs) + ", " + vgpr(src1, regs) + ");");
+                                operand(src0, regs, scalars) + ", " + vgpr(src1, regs) + ");");
             regs[dst] = "v" + std::to_string(dst);
             i += len;
             continue;
@@ -521,9 +546,9 @@ Body emit_body(const std::vector<uint32_t>& in) {
                        "abs/opsel/clamp/omod/neg are not modelled, and ignoring them "
                        "would be wrong", idx, total);
             const unsigned d = w & 0xFFu;
-            const std::string a = operand((w1 >> 0) & 0x1FFu, regs);
-            const std::string b = operand((w1 >> 9) & 0x1FFu, regs);
-            const std::string c = operand((w1 >> 18) & 0x1FFu, regs);
+            const std::string a = operand((w1 >> 0) & 0x1FFu, regs, scalars);
+            const std::string b = operand((w1 >> 9) & 0x1FFu, regs, scalars);
+            const std::string c = operand((w1 >> 18) & 0x1FFu, regs, scalars);
             out.lines.push_back("uint v" + std::to_string(d) + " = (" + a + " << (" + b +
                                 " & 31u)) + " + c + ";");
             regs[d] = "v" + std::to_string(d);
@@ -532,20 +557,63 @@ Body emit_body(const std::vector<uint32_t>& in) {
         }
         if (!std::strcmp(fam, "SOP1") || !std::strcmp(fam, "SOP2") ||
             !std::strcmp(fam, "SOPC") || !std::strcmp(fam, "SOPK")) {
-            // Scalar-register families write SGPRs, SCC and mode registers; the
-            // modelled subset reads only vGPRs and refuses any operand it cannot
-            // account for, so they cannot change the output. Control flow stays
-            // refused: the words after a taken branch are not the words that run.
-            const uint32_t op = opcode_of(fam, w);
-            if (!std::strcmp(fam, "SOP1") &&
-                (op == 0x20 || op == 0x21 || op == 0x22 || op == 0x23))
-                refuse("SOP1 opcode 0x%x (%s) is control flow at instruction %u/%u: "
-                       "a taken branch is not the stream that executes", op,
-                       name_of(fam, w).c_str(), idx, total);
-            if (!std::strcmp(fam, "SOPK") && op == 0x16)
-                refuse("SOPK opcode 0x%x (%s) is a call at instruction %u/%u: control flow",
-                       op, name_of(fam, w).c_str(), idx, total);
-            ++scalar_ops;
+            // Scalar (SGPR) families. The data flow the emitted subset can carry
+            // is modelled; the rest is graded "recorded" -- it writes SGPRs/SCC
+            // that nothing we emit reads. Control flow is refused: the words after
+            // a taken branch are not the words that execute.
+            const std::string nm = name_of(fam, w);
+            if (nm == "S_GETPC_B64" || nm == "S_SETPC_B64" || nm == "S_SWAPPC_B64" ||
+                nm == "S_RFE_B64" || nm == "S_CALL_B64")
+                refuse("%s at instruction %u/%u is control flow: a taken branch is "
+                       "not the stream that executes", nm.c_str(), idx, total);
+            const unsigned sdst = (w >> 16) & 0x7Fu;
+            if (!std::strcmp(fam, "SOP1")) {
+                const uint32_t src0 = w & 0xFFu;
+                if (nm == "S_MOV_B32") {
+                    scalars[sdst] = operand(src0, regs, scalars);
+                } else if (nm == "S_NOT_B32") {
+                    scalars[sdst] = "~(" + operand(src0, regs, scalars) + ")";
+                } else {
+                    ++scalar_ops;
+                }
+            } else if (!std::strcmp(fam, "SOP2")) {
+                const uint32_t src0 = w & 0xFFu, src1 = (w >> 8) & 0xFFu;
+                static const struct { const char* name; const char* op; } kBin[] = {
+                    {"S_ADD_U32", "+"}, {"S_SUB_U32", "-"}, {"S_AND_B32", "&"},
+                    {"S_OR_B32", "|"}, {"S_XOR_B32", "^"}, {"S_MIN_U32", "min"},
+                    {"S_MAX_U32", "max"},
+                };
+                static const struct { const char* name; const char* op; } kShift[] = {
+                    {"S_LSHL_B32", "<<"}, {"S_LSHR_B32", ">>"},
+                };
+                const char* bin = nullptr;
+                for (const auto& e : kBin) if (nm == e.name) bin = e.op;
+                const char* sh = nullptr;
+                for (const auto& e : kShift) if (nm == e.name) sh = e.op;
+                if (bin && (!std::strcmp(bin, "min") || !std::strcmp(bin, "max"))) {
+                    scalars[sdst] = std::string(bin) + "(" + operand(src0, regs, scalars) +
+                                    ", " + operand(src1, regs, scalars) + ")";
+                } else if (bin) {
+                    scalars[sdst] = "(" + operand(src0, regs, scalars) + " " + bin + " " +
+                                    operand(src1, regs, scalars) + ")";
+                } else if (sh) {
+                    scalars[sdst] = "(" + operand(src0, regs, scalars) + " " + sh + " (" +
+                                    operand(src1, regs, scalars) + " & 31u))";
+                } else {
+                    ++scalar_ops;
+                }
+            } else if (!std::strcmp(fam, "SOPK")) {
+                const int imm = (w & 0x8000u) ? (int)(w & 0xFFFFu) - 0x10000 : (int)(w & 0xFFFFu);
+                if (nm == "S_MOVK_I32") {
+                    scalars[sdst] = std::to_string(imm);
+                } else if (nm == "S_ADDK_I32") {
+                    scalars[sdst] = "(" + sgpr(sdst, scalars) + " + " + std::to_string(imm) + ")";
+                } else {
+                    ++scalar_ops;
+                }
+            } else {    // SOPC writes SCC only: recorded
+                ++scalar_ops;
+            }
             i += len;
             continue;
         }
