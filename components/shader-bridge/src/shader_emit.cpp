@@ -284,12 +284,19 @@ size_t instr_length(const uint32_t* w, size_t n, size_t i, const char*& fam) {
     }
     if (two_word(fam)) return 2;
     if (literal_family(fam) && i + 1 < n) {
-        if (!std::strcmp(fam, "VOP2") && vop2_fixed_extra(name_of(fam, w[i]).c_str()))
-            return 2;
-        if (!std::strcmp(fam, "SOPC") || !std::strcmp(fam, "SOP2"))
-            if (carries_extra_word(w[i] & 0xFFu) || ((w[i] >> 8) & 0xFFu) == 0xFFu)
+        if (!std::strcmp(fam, "VOP1") || !std::strcmp(fam, "VOP2") ||
+            !std::strcmp(fam, "VOPC")) {
+            // SRC0 is the 9-bit field; the sentinels are 8-bit values, so 0x1E9
+            // (a VGPR address) is not the SDWA sentinel 0xE9.
+            if (carries_extra_word(w[i] & 0x1FFu)) return 2;
+            if (!std::strcmp(fam, "VOP2") &&
+                vop2_fixed_extra(name_of(fam, w[i]).c_str()))
                 return 2;
-        if (carries_extra_word(w[i] & 0x1FFu)) return 2;
+            return 1;
+        }
+        // SOP1/SOPC/SOP2 have 8-bit source fields and only the 0xFF literal.
+        if (!std::strcmp(fam, "SOP1")) return (w[i] & 0xFFu) == 0xFFu ? 2 : 1;
+        if ((w[i] & 0xFFu) == 0xFFu || ((w[i] >> 8) & 0xFFu) == 0xFFu) return 2;
     }
     return 1;
 }

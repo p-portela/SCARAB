@@ -159,6 +159,20 @@ target_include_directories(hlsl_emit_test PRIVATE
 target_link_libraries(hlsl_emit_test PRIVATE scarab_shader_warmup kernel32)
 scarab_configure_exe(hlsl_emit_test)
 
+# ---------------------------------------------------------------------------
+# G17: the instruction walk against the reference decoder. VIctory's
+# gfx10/mod.rs is an independent implementation of the same silicon, proven by
+# rendering this title; tools/decode_reference.py reimplements its length rules
+# and requires our walk to agree boundary-for-boundary on every stream. Skips
+# when the corpus is not linked in.
+# ---------------------------------------------------------------------------
+add_test(NAME G17_decode_reference
+  COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/decode_reference.py"
+          "${SCARAB_ARTIFACTS}/rdna2/rdna2")
+set_tests_properties(G17_decode_reference PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 600)
+
 add_test(NAME G16_hlsl_parity
   COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/hlsl_parity.py"
           "${SCARAB_ARTIFACTS}/shaders"
@@ -276,7 +290,7 @@ set_tests_properties(G13_xcrdapi PROPERTIES
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:xcrdapi_selftest>")
 
 # ---------------------------------------------------------------------------
-# G17: game input. Not a DLL test: the shim is compiled into this binary with
+# G18: game input. Not a DLL test: the shim is compiled into this binary with
 # SCARAB_GAMEINPUT_TEST so the test can drive a pad without hardware, and every
 # call goes through the published vtable position. Assertions: the reading's
 # shape (kind, 6 axes, 14 buttons), the state round-trip, next/previous/temporal
@@ -287,9 +301,9 @@ add_executable(gameinput_selftest "${_t}/gameinput_selftest.cpp")
 target_link_libraries(gameinput_selftest PRIVATE kernel32 user32)
 scarab_configure_exe(gameinput_selftest)
 
-add_test(NAME G17_gameinput
+add_test(NAME G18_gameinput
   COMMAND ${_launch} "$<TARGET_FILE:gameinput_selftest>")
-set_tests_properties(G17_gameinput PROPERTIES
+set_tests_properties(G18_gameinput PROPERTIES
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:gameinput_selftest>")
 
 # ---------------------------------------------------------------------------

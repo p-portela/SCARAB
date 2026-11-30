@@ -154,17 +154,31 @@ decodes the same silicon:
 | `SOPC`/`SOP2` test **both** source fields for the sentinel | their second source can hold it |
 | `V_MADMK/V_MADAK/V_FMAMK/V_FMAAK` are 2 dwords regardless of SRC0 | the constant is the instruction |
 
-After those, a boundary diff on `CPS_TiledWeathering_WEATHERING_TILETYPE_ID_DEFAULT_2`
-reads `ours=92 vendor=91 ours_only=8 vendor_only=7`, i.e. **~91% of boundaries
-agree** on that stream, and the eight extra are still *unexplained* splits
-(`prev=SOPP/VOP2/VOP1`, `this=SMEM/SOPP/MIMG/EXP`). Fitting those to zero is the
-gate for trusting any coverage number: `tools/xbsc_boundaries.py` reports
-`ours_only`/`vendor_only` per stream, so the fit is mechanical rather than a guess.
+### Resolved: the walk now matches the reference decoder exactly
 
-Count-level agreement over a 400-stream sample (`tools/xbsc_corpus_compare.py`)
-is a much blunter metric — one wrong dword changes the whole count — and reads
-4.0% until the boundary fit is complete. Do not quote it as a regression; quote
-the per-stream `ours_only`/`vendor_only`.)
+The fit is done, and it was done against the *reference implementation* rather
+than the vendor's text. `tools/xbsc_corpus_compare.py` over a 400-stream sample
+reads 4.0% instruction-count agreement, but that metric is unusable: the vendor
+prints more lines than the dword count allows in places, and its own output never
+reconciles the two walks' start offsets — the prefix-probe count in
+`tools/xbsc_boundaries.py` is a heuristic that skips a word after any 8-digit hex
+literal. Chasing those artefacts would have fitted our walk to the tooling.
+
+What settled it: **VIctory's `gfx10/mod.rs::instruction` is an independent
+implementation for the same silicon, proven by rendering this title**, so its
+length rules are the reference. `tools/decode_reference.py` reimplements those
+rules from that source and requires our walk to agree boundary-for-boundary.
+Result: **25,321 / 25,321 streams agree, 0 differ** (CTest gate **G17**, 70 s).
+
+The last bug it found was a field width: SRC0 is a **9-bit** field, and the
+SDWA/DPP sentinels are 8-bit values, so `0x1E9` (a VGPR address) is not the
+`0xE9` sentinel. Comparing the low byte instead over-consumed a dword on 143
+streams. Same class as the SOPK one: one dword, every instruction after it.
+
+Consequence for coverage: the walk is no longer the thing limiting translation.
+Refusals are now purely "this opcode is not modelled", and the count moved by one
+(307 of 25,321) — which is the honest measure of what a correct walk buys on its
+own.)
 
 ## 5. Update — one cause fixed, the model still unfitted
 

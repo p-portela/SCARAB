@@ -179,13 +179,19 @@ def instr_length(words, i):
     if LITERAL_OPERANDS and fam in LITERAL_FAMS:
         if i + 1 >= len(words):
             return 1, fam
-        if fam == "VOP2" and name_of("VOP2", w) in VOP2_FIXED_EXTRA:
-            return 2, fam
-        if fam in ("SOPC", "SOP2"):
-            # these two have a second source field that can also hold the sentinel
-            if (w & 0xFF) in EXTRA_WORD_SRC0 or ((w >> 8) & 0xFF) == 0xFF:
+        if fam in ("VOP1", "VOP2", "VOPC"):
+            # SRC0 is the 9-bit field. The sentinel values are 8-bit, so 0x1E9
+            # (a VGPR address) is NOT the SDWA sentinel 0xE9 -- comparing the low
+            # byte instead over-consumed a dword on 143 streams.
+            if (w & 0x1FF) in EXTRA_WORD_SRC0:
                 return 2, fam
-        if src0_of(fam, w) in EXTRA_WORD_SRC0:
+            if fam == "VOP2" and name_of("VOP2", w) in VOP2_FIXED_EXTRA:
+                return 2, fam
+            return 1, fam
+        # SOP1/SOPC/SOP2 have 8-bit source fields and only the 0xFF literal.
+        if fam == "SOP1":
+            return 2 if (w & 0xFF) == 0xFF else 1, fam
+        if (w & 0xFF) == 0xFF or ((w >> 8) & 0xFF) == 0xFF:
             return 2, fam
     return 1, fam
 
