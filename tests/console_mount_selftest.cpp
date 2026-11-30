@@ -41,6 +41,20 @@ static bool passed_through(const wchar_t* in) {
     return wcscmp(copy, in) == 0;
 }
 
+// A drive letter the host does not own and the table above does not mount.
+// The assertion that uses it is about a console letter the host LACKS, so the
+// letter has to be chosen at run time. It used to be hardcoded as "D:", which
+// is absent on a bare CI image but present on an ordinary desktop -- so gate G14
+// failed on the first machine that had a D: drive and nowhere else.
+static wchar_t unused_console_letter() {
+    DWORD mask = GetLogicalDrives();
+    for (wchar_t c = L'D'; c <= L'Z'; c++) {
+        if (c == L'G' || c == L'H') continue;  // mounted by the table above
+        if (!(mask & (1u << (c - L'A')))) return c;
+    }
+    return 0;
+}
+
 int main() {
     // ---- the table itself --------------------------------------------------
     std::vector<scarab::Mount> mounts = {scarab::Mount{L"G:", L"Z:\\data"},
@@ -90,8 +104,17 @@ int main() {
 
     // A mount that is not in the table but that the host also lacks is the one
     // case worth naming out loud.
-    check(scarab::is_unmounted_drive_path(L"D:\\levels.rpf"),
-          "a console letter with no mount and no host drive is reported");
+    wchar_t letter = unused_console_letter();
+    if (letter) {
+        std::wstring unmounted;
+        unmounted.push_back(letter);
+        unmounted += L":\\levels.rpf";
+        check(scarab::is_unmounted_drive_path(unmounted.c_str()),
+              "a console letter with no mount and no host drive is reported");
+    } else {
+        printf("skip a console letter with no mount and no host drive is reported "
+               "(every candidate letter is in use on this machine)\n");
+    }
     check(!scarab::is_unmounted_drive_path(L"G:\\appdata0.rpf"),
           "a mounted letter is not reported");
     check(!scarab::is_unmounted_drive_path(L"C:\\windows"),
