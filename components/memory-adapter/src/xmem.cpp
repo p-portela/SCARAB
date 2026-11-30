@@ -266,16 +266,28 @@ static void* map_pages(void* address, uint32_t n, const uint64_t* pages) {
         if (!physical_valid_page(pages[i]) || !g_used[pages[i] - FIRST_PAGE_NUM]) return nullptr;
         if (i && pages[i] != pages[0] + i) return nullptr;
     }
+    const SIZE_T bytes = (SIZE_T)n * XMEM_HEAP_PAGE_SIZE;
     void* p = nullptr;
     typedef PVOID (WINAPI* MapViewOfFile3Fn)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
     static MapViewOfFile3Fn map3 = (MapViewOfFile3Fn)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "MapViewOfFile3");
     if (!map3) map3 = (MapViewOfFile3Fn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "MapViewOfFile3");
     if (map3) {
         p = map3(g_section, GetCurrentProcess(), address, (pages[0] - FIRST_PAGE_NUM) * XMEM_HEAP_PAGE_SIZE,
-                (SIZE_T)n * XMEM_HEAP_PAGE_SIZE, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+                bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0);
+        // g_section is created with SEC_RESERVE. It has to be: the section is
+        // 16 GiB, and a pagefile-backed section without SEC_RESERVE is committed
+        // up front, which charges the whole size to the commit limit. The cost is
+        // that a view's pages come back RESERVED rather than committed, so the
+        // first write into the view faults with 0xC0000005. Committing them is
+        // the documented step for a SEC_RESERVE view.
+        //
+        // Wine commits the view implicitly, so the mapping looked writable there
+        // and G8 passed; on Windows the very next write after a "successful" map
+        // faulted. (First Windows run of the gate, 2026-11-30.)
+        if (p && !VirtualAlloc(p, bytes, MEM_COMMIT, PAGE_READWRITE)) return nullptr;
     }
     if (!p) {
-        if (!VirtualAlloc(address, (SIZE_T)n * XMEM_HEAP_PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE)) return nullptr;
+        if (!VirtualAlloc(address, bytes, MEM_COMMIT, PAGE_READWRITE)) return nullptr;
         p = address;
     }
     return p;
