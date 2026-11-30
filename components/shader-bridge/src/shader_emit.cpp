@@ -75,12 +75,21 @@ const char* system_value_name(unsigned sv) {
     }
 }
 
+// D3D_REGISTER_COMPONENT_TYPE, straight from d3dcommon.h. float16 (6) is the
+// single largest interface refusal in the corpus, which is why the whole enum is
+// spelled out rather than the four values the first shader happened to use.
 const char* component_name(unsigned ct) {
     switch (ct) {
     case 0: return "unknown";
     case 1: return "uint32";
     case 2: return "sint32";
     case 3: return "float32";
+    case 4: return "uint16";
+    case 5: return "sint16";
+    case 6: return "float16";
+    case 7: return "uint64";
+    case 8: return "sint64";
+    case 9: return "float64";
     default: return nullptr;      // "ct%d"
     }
 }
@@ -147,6 +156,8 @@ const char* scalar_of(const std::string& component) {
     if (component == "int32") return "int";
     if (component == "sint32") return "int";
     if (component == "float16") return "min16float";
+    if (component == "uint16") return "min16uint";
+    if (component == "sint16") return "min16int";
     refuse("component type '%s' not modelled", component.c_str());
 }
 

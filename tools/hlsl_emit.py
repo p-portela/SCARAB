@@ -42,7 +42,8 @@ import sigdiff  # noqa: E402
 
 # scalar type per DXBC component type; only what the corpus uses is modelled
 SCALARS = {"float32": "float", "uint32": "uint", "int32": "int",
-           "sint32": "int", "float16": "min16float"}
+           "sint32": "int", "float16": "min16float", "uint16": "min16uint",
+           "sint16": "min16int"}
 EXP_TOP = 0x3E
 S_ENDPGM = 0xBF810000
 PAD = 0xBF9F0000

@@ -46,7 +46,12 @@ _SYSTEM_VALUES = {
     10: "SAMPLE_INDEX", 64: "TARGET", 65: "DEPTH", 66: "COVERAGE",
     67: "DEPTH_GREATER_EQUAL", 68: "DEPTH_LESS_EQUAL", 69: "STENCIL",
 }
-_COMPONENT_TYPES = {0: "unknown", 1: "uint32", 2: "sint32", 3: "float32"}
+# D3D_REGISTER_COMPONENT_TYPE (d3dcommon.h): 4 uint16, 5 sint16, 6 float16,
+# 7 uint64, 8 sint64, 9 float64. The console library uses float16 in 10,036
+# containers -- refusing it was the single largest refusal in the corpus.
+_COMPONENT_TYPES = {0: "unknown", 1: "uint32", 2: "sint32", 3: "float32",
+                    4: "uint16", 5: "sint16", 6: "float16",
+                    7: "uint64", 8: "sint64", 9: "float64"}
 
 
 class ContainerError(ValueError):
