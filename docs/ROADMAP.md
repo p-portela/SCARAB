@@ -157,7 +157,9 @@ encrypted with the retail ODK. Nothing in phases 1–3 waits on it.
    in Phase 2 before investing in the RT class.
 2. **Does the title hand shaders to `D3D12UploadCustomMicrocodeX` at runtime, or only
    cooked PSOs?** Affects whether the shader path is a batch pre-pass or an
-   interception hot path.
+   interception hot path. The batch pre-pass now exists either way: the launcher
+   warms the archive at boot and the runtime answers from a cache
+   (`docs/shader-warmup.md`); what is still open is which call carries the microcode.
 3. **Is the console's `PSV0` populated with usable binding info**, or does the title
    supply bindings purely via root signature? Partially answered: `PSV0` is 1,168
    bytes on a real shader, so it is populated. Confirm against `PSV0` from DXC.

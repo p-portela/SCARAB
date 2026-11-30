@@ -26,7 +26,14 @@ primary target.
 | `rdna2_classify.py` | corpus-wide classification of the extracted streams |
 | `src/rdna2_recompile.cpp` | drives the upstream recompiler's recompiler on a raw stream |
 | `src/rdna2_sweep.cpp` | walks the instruction stream to locate the first decoder rejection |
+| `src/shader_library.cpp` | reads a title's `shaders.rpf` at boot: names, keys, FSSM payloads |
+| `src/shader_warmup.cpp` | the first-boot pass: translate everything once, write the cache |
+| `src/shader_cache.cpp` | the cache file the runtime then answers from |
 | `include/shader_bridge.h` | the interface the runtime-bridge calls from `D3D12UploadCustomMicrocodeX` |
+
+Boot-time warm-up is implemented: the launcher translates the whole library once
+and writes a cache (`../../docs/shader-warmup.md`), so the runtime path is a
+lookup rather than a translation.
 
 ## State of the work
 
