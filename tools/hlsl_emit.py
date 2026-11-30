@@ -8,7 +8,7 @@ Two halves, and they are at different stages of trust:
                     the emitter and its oracle cannot drift. Every element is
                     emitted, and the emitted declarations are checked back
                     against the container (tools/hlsl_emit.py --check).
-  body       PARTIAL  emitted for a measured subset: V_MOV_B32, V_MIN_U16, EXP,
+  body       PARTIAL  emitted for a measured subset: V_MOV_B32, EXP,
                     and the no-effect SOPP ops. Everything else is a refusal
                     naming the family and opcode -- refuse, never fake.
                     Operand fields and the inline-constant table come from
@@ -38,6 +38,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "..", "components", "shader-bridge"))
 import fssm_bindings  # noqa: E402
 import rdna2_classify as rc  # noqa: E402
+import emit_ops  # noqa: E402
 import sigdiff  # noqa: E402
 
 # scalar type per DXBC component type; only what the corpus uses is modelled
@@ -133,17 +134,69 @@ WITHHELD = "// entry point withheld:"
 
 # the modelled instruction subset, by opcode
 SOPP_NO_EFFECT = {0x00, 0x0C, 0x1F, 0x20}   # s_nop, s_waitcnt, s_code_end, s_inst_prefetch
-VOP1_MOV_B32 = 0x01
-VOP1_CVT_U32_F32 = 0x07
-VOP2_MIN_U16 = 0x2F
-VOP3_LSHL_ADD_U32 = 0x346
 
 # Scalar (SGPR) data flow the emitter models. Anything else in these families is
 # still graded "recorded": it writes SGPRs/SCC the emitted subset does not read.
-SCALAR_BIN = {"S_ADD_U32": "+", "S_SUB_U32": "-", "S_AND_B32": "&", "S_OR_B32": "|",
-              "S_XOR_B32": "^", "S_MIN_U32": "min", "S_MAX_U32": "max"}
-SCALAR_SHIFT = {"S_LSHL_B32": "<<", "S_LSHR_B32": ">>"}     # logical
 SCALAR_FLOW = {"S_GETPC_B64", "S_SETPC_B64", "S_SWAPPC_B64", "S_RFE_B64", "S_CALL_B64"}
+
+
+_OP_TABLE = emit_ops.table()
+_VECTOR_FAMS = ("VOP1", "VOP2", "VOP3")
+_VOP_OPCODE = {"VOP1": rc.vop1_opcode, "VOP2": rc.vop2_opcode, "VOP3": rc.vop3_opcode}
+_SOP_OPCODE = {"SOP1": rc.sop1_opcode, "SOP2": rc.sop2_opcode, "SOPK": rc.sopk_opcode}
+_SENTINELS = (0xF9, 0xFA, 0xE9, 0xEA)      # SDWA, DPP16, DPP8, DPP8-fi
+LITERAL = 0xFF
+
+
+def _vector_operands(fam, w, words, i, idx, total):
+    """(dst, source codes, following literal or None, refusal reason or None).
+
+    A source code of 0xFF is the 32-bit literal that follows the instruction; the
+    walk already counts that dword. SDWA and DPP select a sub-dword lane swizzle
+    instead, which is not modelled: refusing is the honest answer.
+    """
+    mods = []
+    lit = None
+    if fam == "VOP3":
+        if i + 1 >= len(words):
+            raise EmitterError("VOP3 at instruction %d/%d has no second encoding word"
+                               % (idx, total))
+        w1 = words[i + 1]
+        dst = w & 0xFF
+        srcs = [(w1 >> (9 * k)) & 0x1FF for k in range(3)]
+        for bit, name in (((w >> 8) & 0x7, "abs"), ((w >> 11) & 0xF, "opsel"),
+                          ((w >> 15) & 1, "clamp"), ((w1 >> 27) & 3, "omod"),
+                          ((w1 >> 29) & 7, "neg")):
+            if bit:
+                mods.append(name)
+        if LITERAL in srcs:
+            if i + 2 >= len(words):
+                raise EmitterError("VOP3 literal at instruction %d/%d is missing its "
+                                   "dword" % (idx, total))
+            lit = words[i + 2]
+    else:
+        dst = (w >> 17) & 0xFF
+        src0 = w & 0x1FF
+        srcs = [src0] if fam == "VOP1" else [src0, 256 + ((w >> 9) & 0xFF)]
+        if src0 in _SENTINELS:
+            mods.append("SDWA/DPP")
+        elif src0 == LITERAL:
+            if i + 1 >= len(words):
+                raise EmitterError("literal at instruction %d/%d is missing its dword"
+                                   % (idx, total))
+            lit = words[i + 1]
+    why = None
+    if mods:
+        why = ("the %s modifier is not modelled, and emitting the unmodified "
+               "operation would be wrong" % "/".join(mods))
+    return dst, srcs, lit, why
+
+
+def _sop_literal(fam, w):
+    """True when this scalar instruction is followed by a 32-bit literal."""
+    if fam == "SOP1":
+        return (w & 0xFF) == LITERAL
+    return (w & 0xFF) == LITERAL or ((w >> 8) & 0xFF) == LITERAL
 
 
 def emit_body(words):
@@ -182,27 +235,19 @@ def emit_body(words):
                 raise EmitterError("SOPP opcode 0x%x is not a no-effect op (%s) at instruction %d/%d"
                                    % (rc.sopp_opcode(w), rc.name_of("SOPP", w), idx, total))
             continue
-        if fam == "VOP1":
-            op = rc.vop1_opcode(w)
-            dst, src0 = rc.vop1_fields(w)
-            if op == VOP1_MOV_B32:
-                lines.append("uint v%d = %s;" % (dst, _operand(src0, regs, scalars)))
-            elif op == VOP1_CVT_U32_F32:
-                # A register holds a bit pattern here, so the float view is
-                # asfloat(); the cast itself is D3D's saturating one.
-                lines.append("uint v%d = (uint)asfloat(%s);" % (dst, _operand(src0, regs, scalars)))
-            else:
-                raise EmitterError("VOP1 opcode 0x%x not modelled (%s) at instruction %d/%d"
-                                   % (op, rc.name_of("VOP1", w), idx, total))
-            regs[dst] = "v%d" % dst
-            continue
-        if fam == "VOP2":
-            if rc.vop2_opcode(w) != VOP2_MIN_U16:
-                raise EmitterError("VOP2 opcode 0x%x not modelled (%s) at instruction %d/%d"
-                                   % (rc.vop2_opcode(w), rc.name_of("VOP2", w), idx, total))
-            dst, src1, src0 = rc.vop2_fields(w)
-            lines.append("uint v%d = min(%s, %s);"
-                         % (dst, _operand(src0, regs, scalars), _vgpr(src1, regs)))
+        if fam in _VECTOR_FAMS:
+            dst, srcs, lit, why = _vector_operands(fam, w, words, i, idx, total)
+            op = _VOP_OPCODE[fam](w)
+            entry = _OP_TABLE.get((fam, op))
+            if entry is None:
+                raise EmitterError("%s opcode 0x%x not modelled (%s) at instruction %d/%d"
+                                   % (fam, op, rc.name_of(fam, w), idx, total))
+            if why:
+                raise EmitterError("%s at instruction %d/%d: %s"
+                                   % (rc.name_of(fam, w), idx, total, why))
+            arity, template, _name = entry
+            args = [_operand(c, regs, scalars, lit) for c in srcs[:arity]]
+            lines.append("uint v%d = %s;" % (dst, emit_ops.apply(template, args)))
             regs[dst] = "v%d" % dst
             continue
         if fam == "EXP":
@@ -215,29 +260,12 @@ def emit_body(words):
             output = "float4(%s)" % ", ".join(comps)
             lines.append("// exp mrt, %s" % ", ".join(comps))
             continue
-        if fam == "VOP3":
-            op = rc.vop3_opcode(w)
-            w1 = words[i + 1]
-            if op != VOP3_LSHL_ADD_U32:
-                raise EmitterError("VOP3 opcode 0x%x (%s) not modelled at instruction %d/%d"
-                                   % (op, rc.name_of("VOP3", w), idx, total))
-            # dst = w0 & 0xFF; abs[10:8], opsel[14:11], clamp[15]; omod[28:27],
-            # neg[30:29] in w1. An integer op carries none of them.
-            if (w >> 8) & 0x7F or (w >> 15) & 1 or (w1 >> 27) & 0xF:
-                raise EmitterError("VOP3 v_lshl_add_u32 with modifiers set at "
-                                   "instruction %d/%d: abs/opsel/clamp/omod/neg are "
-                                   "not modelled, and ignoring them would be wrong"
-                                   % (idx, total))
-            src = [(w1 >> (9 * k)) & 0x1FF for k in range(3)]
-            a, b, c = (_operand(x, regs, scalars) for x in src)
-            lines.append("uint v%d = (%s << (%s & 31u)) + %s;" % (w & 0xFF, a, b, c))
-            regs[w & 0xFF] = "v%d" % (w & 0xFF)
-            continue
 
-        # Scalar (SGPR) families. Data flow that the emitted subset can carry is
-        # modelled; the rest is graded "recorded" -- it writes SGPRs/SCC that
-        # nothing we emit reads. Control flow is refused: the words after a taken
-        # branch are not the words that execute.
+        # Scalar (SGPR) families. The modelled set is the shared table; anything
+        # outside it is graded "recorded" -- it writes SGPRs/SCC that nothing we
+        # emit reads, and a later read of it is a named refusal, not a zero.
+        # Control flow is always refused: the words after a taken branch are not
+        # the words that execute.
         if fam in ("SOP1", "SOP2", "SOPC", "SOPK"):
             nm = rc.name_of(fam, w)
             if nm in SCALAR_FLOW:
@@ -246,39 +274,28 @@ def emit_body(words):
             sdst = (w >> 16) & 0x7F
             if _scalar_dst(sdst) is None:      # writing null discards
                 continue
-            if fam == "SOP1":
-                src0 = w & 0xFF
-                if nm == "S_MOV_B32":
-                    scalars[sdst] = _operand(src0, regs, scalars)
-                elif nm == "S_NOT_B32":
-                    scalars[sdst] = "~(%s)" % _operand(src0, regs, scalars)
-                else:
-                    scalar_ops += 1
-            elif fam == "SOP2":
-                src0, src1 = w & 0xFF, (w >> 8) & 0xFF
-                if nm in SCALAR_BIN:
-                    op = SCALAR_BIN[nm]
-                    a = _operand(src0, regs, scalars)
-                    b = _operand(src1, regs, scalars)
-                    scalars[sdst] = ("min(%s, %s)" % (a, b) if op == "min" else
-                                     "max(%s, %s)" % (a, b) if op == "max" else
-                                     "(%s %s %s)" % (a, op, b))
-                elif nm in SCALAR_SHIFT:
-                    a = _operand(src0, regs, scalars)
-                    b = _operand(src1, regs, scalars)
-                    scalars[sdst] = "(%s %s (%s & 31u))" % (a, SCALAR_SHIFT[nm], b)
-                else:
-                    scalar_ops += 1
-            elif fam == "SOPK":   # a 16-bit immediate in the low half
-                imm = (w & 0xFFFF) - 0x10000 if (w & 0x8000) else (w & 0xFFFF)
-                if nm == "S_MOVK_I32":
-                    scalars[sdst] = "%d" % imm
-                elif nm == "S_ADDK_I32":
-                    scalars[sdst] = "(%s + %d)" % (_sgpr(sdst, scalars), imm)
-                else:
-                    scalar_ops += 1
-            else:   # SOPC writes SCC only: recorded
+            if fam == "SOPC":                  # writes SCC only: recorded
                 scalar_ops += 1
+                continue
+            op = _SOP_OPCODE[fam](w)
+            entry = _OP_TABLE.get((fam, op))
+            if entry is None:
+                scalar_ops += 1
+                continue
+            arity, template, _name = entry
+            lit = None
+            if fam != "SOPK" and _sop_literal(fam, w):
+                if i + 1 >= len(words):
+                    raise EmitterError("%s literal at instruction %d/%d is missing "
+                                       "its dword" % (nm, idx, total))
+                lit = words[i + 1]
+            srcs = [w & 0xFF] if fam == "SOP1" else [w & 0xFF, (w >> 8) & 0xFF]
+            imm = None
+            if fam == "SOPK":      # a 16-bit immediate in the low half
+                imm = (w & 0xFFFF) - 0x10000 if (w & 0x8000) else (w & 0xFFFF)
+            args = [_operand(c, regs, scalars, lit) for c in srcs[:arity]]
+            scalars[sdst] = emit_ops.apply(template, args,
+                                           None if imm is None else "%d" % imm)
             continue
 
         raise EmitterError("%s opcode 0x%x (%s) not modelled at instruction %d/%d: word 0x%08x"
@@ -344,13 +361,17 @@ def _sgpr(index, scalars):
     return scalars[index]
 
 
-def _operand(code, regs, scalars):
+def _operand(code, regs, scalars, lit=None):
     """A source operand: an SGPR, an inline integer, or a written vgpr.
 
     The three spaces are distinct in the encoding: 0..127 SGPR, 128..192 the
     measured integer constants, 193..255 the float constant space (not modelled),
     256+ vgpr.
     """
+    if code == LITERAL:
+        if lit is None:
+            raise EmitterError("a literal operand with no dword after it")
+        return "0x%08xu" % lit
     if code < 128:
         return _sgpr(code, scalars)
     if code >= 256:
@@ -429,12 +450,22 @@ def selftest():
     # the actual words of its first four data instructions, written from the
     # measured layout rather than from the helpers they are testing:
     #   v_mov_b32 v2, 0 ; v_min_u16 v0, v2, v2 ; v_min_u16 v1, v2, v2 ; exp
-    body = [0x7E040280, 0x5E000502, 0x5E020502, 0xF8001C0F, 0x00000100, S_ENDPGM]
+    body = [0x7E040280,      # v_mov_b32 v2, 0
+            0x7E000302,      # v_mov_b32 v0, v2
+            0x7E020302,      # v_mov_b32 v1, v2
+            0xF8001C0F, 0x00000100, S_ENDPGM]
     words = [0xD5800000, 0, 0, 0xD5800000, 0, 0] + body
     lines, output = emit_body(words)
-    assert lines == ["uint v2 = 0;", "uint v0 = min(v2, v2);",
-                     "uint v1 = min(v2, v2);",
+    assert lines == ["uint v2 = 0;", "uint v0 = v2;", "uint v1 = v2;",
                      "// exp mrt, float(v0), float(v1), float(v0), float(v0)"], lines
+    # VOP2 opcode 0x2F is v_cvt_pkrtz_f16_f32, and nothing in that space is
+    # modelled: reading it as v_min_u16 (which is VOP3) emitted a wrong body.
+    try:
+        emit_body([0x5E000502, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    except EmitterError as ex:
+        assert "VOP2 opcode 0x2f" in str(ex) and "CVT_PKRTZ" in str(ex), ex
+    else:
+        raise AssertionError("a VOP2 opcode must refuse, not emit min()")
     assert output == "float4(float(v0), float(v1), float(v0), float(v0))", output
     # the leading record must be stripped, not walked into
     assert rc.strip_record([0xD5800000, 5, 6, 0xD5800000, 7, 8, 9, 10]) == [9, 10]
@@ -452,9 +483,9 @@ def selftest():
     # a scalar op is recorded, not refused, and says so in the text
     lines, _ = emit_body([0xBA800881, 3, 0x7E040280, 0xF8001C0F, 0x02020202, S_ENDPGM])
     assert any("scalar-register op(s) recorded" in l for l in lines), lines
-    # control flow is still a refusal: s_setpc_b64 (SOP1 0x21)
+    # control flow is still a refusal: s_setpc_b64 (SOP1 0x20)
     try:
-        emit_body([0xBE842100, S_ENDPGM])
+        emit_body([0xBE842000, S_ENDPGM])
     except EmitterError as ex:
         assert "control flow" in str(ex), ex
     else:
@@ -462,16 +493,16 @@ def selftest():
     # A special scalar code is not data. 126/127 are exec_lo/hi, so both reading
     # one and writing one must refuse by name -- "s126" would put a per-lane mask
     # into the body as a plain value, which is the silent-success bug this caught.
-    #   s_mov_b32 s2, exec_lo   (src0 = 126)
+    #   s_mov_b32 s2, exec_lo   (op 3, src0 = 126)
     try:
-        emit_body([0xBE82007E, 0xF8001C0F, 0x02020202, S_ENDPGM])
+        emit_body([0xBE82037E, 0xF8001C0F, 0x02020202, S_ENDPGM])
     except EmitterError as ex:
         assert "exec_lo" in str(ex), ex
     else:
         raise AssertionError("reading exec_lo must be refused by name")
-    #   s_mov_b32 exec_lo, 0    (sdst = 126)
+    #   s_mov_b32 exec_lo, 0    (op 3, sdst = 126)
     try:
-        emit_body([0xBE7E0080, 0xF8001C0F, 0x02020202, S_ENDPGM])
+        emit_body([0xBE7E0380, 0xF8001C0F, 0x02020202, S_ENDPGM])
     except EmitterError as ex:
         assert "exec_lo" in str(ex), ex
     else:
@@ -480,15 +511,28 @@ def selftest():
     lines, _ = emit_body([0x7E04027D, 0xF8001C0F, 0x02020202, S_ENDPGM])
     assert lines[0] == "uint v2 = 0u;", lines      # v_mov_b32 v2, null
     #   s_mov_b32 null, 1  -- a discard: it must vanish, not become a variable
-    lines, output = emit_body([0x7E040280, 0xBE7D0081, 0xF8001C0F, 0x02020202, S_ENDPGM])
+    lines, output = emit_body([0x7E040280, 0xBE7D0381, 0xF8001C0F, 0x02020202, S_ENDPGM])
     assert lines[0] == "uint v2 = 0;" and len(lines) == 2, lines
     assert "null" not in " ".join(lines), lines
 
+    # The tables are parsed from the reference decoder (tools/import_isa_names.py),
+    # never remembered. Pin the opcodes the emitter branches on: a hand-written
+    # table was shifted, and the only thing that noticed was 300k real
+    # instructions disagreeing with it.
+    assert rc.SOP1_NAMES[3] == "S_MOV_B32", rc.SOP1_NAMES[3]
+    assert rc.SOP1_NAMES[0x20] == "S_SETPC_B64", rc.SOP1_NAMES[0x20]
+    assert rc.VOP1_NAMES[1] == "V_MOV_B32" and rc.VOP1_NAMES[7] == "V_CVT_U32_F32"
+    assert rc.VOP2_NAMES[7] == "V_MUL_LEGACY_F32", rc.VOP2_NAMES[7]
+    assert rc.VOP2_NAMES[0x2F] == "V_CVT_PKRTZ_F16_F32", rc.VOP2_NAMES[0x2F]
+    assert rc.VOP3_NAMES[0x346] == "V_LSHL_ADD_U32", rc.VOP3_NAMES[0x346]
+    assert rc.SOPP_NAMES[1] == "S_ENDPGM", rc.SOPP_NAMES[1]
+
     # an unmodelled opcode must refuse, not emit something plausible
+    #   v_readfirstlane_b32 v0, v2  (VOP1 opcode 2: a lane read, needs lane data)
     try:
-        emit_body([0x0A000000, S_ENDPGM])
+        emit_body([0x7E000502, 0xF8001C0F, 0x02020202, S_ENDPGM])
     except EmitterError as ex:
-        assert "not modelled" in str(ex), ex
+        assert "not modelled" in str(ex) and "READFIRSTLANE" in str(ex), ex
     else:
         raise AssertionError("an unmodelled opcode must raise EmitterError")
     print("hlsl_emit selftest: ok")

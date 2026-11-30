@@ -316,6 +316,42 @@ struct IsaName {
 
 #include "../generated/isa_names.inc"
 
+// The modelled instruction set, generated from components/shader-bridge/emit_ops.py
+// by tools/gen_emit_table.py. One row per instruction; the opcodes are resolved
+// from the reference name tables, so the emitter cannot disagree with the decoder.
+enum EmitFamily { kFamSop1, kFamSop2, kFamSopk, kFamVop1, kFamVop2, kFamVop3 };
+
+struct EmitOp {
+    EmitFamily family;
+    unsigned opcode;
+    unsigned arity;
+    const char* expr;
+};
+
+#include "../generated/emit_ops.inc"
+
+const EmitOp* find_op(EmitFamily family, unsigned opcode) {
+    for (size_t k = 0; k < kEmitOpCount; ++k)
+        if (kEmitOps[k].family == family && kEmitOps[k].opcode == opcode) return &kEmitOps[k];
+    return nullptr;
+}
+
+// The template with its sources (and SOPK's immediate) substituted. Placeholders
+// are {0}..{2} and {imm}; replacing them in order is all the language this needs.
+std::string apply_expr(const char* tmpl, const std::vector<std::string>& args, const char* imm) {
+    std::string out(tmpl);
+    for (size_t k = 0; k < args.size(); ++k) {
+        const std::string slot = "{" + std::to_string(k) + "}";
+        const auto at = out.find(slot);
+        if (at != std::string::npos) out.replace(at, slot.size(), args[k]);
+    }
+    if (imm) {
+        const auto at = out.find("{imm}");
+        if (at != std::string::npos) out.replace(at, 5, imm);
+    }
+    return out;
+}
+
 template <size_t N>
 const char* lookup(const IsaName (&table)[N], uint32_t opcode) {
     for (size_t i = 0; i < N; ++i)
@@ -427,6 +463,9 @@ struct Body {
     std::string output;
 };
 
+// VOP3's opcode is 10 bits at 16; VOP1/VOP2's are 7 and 6 bits elsewhere.
+uint32_t vop3_opcode(uint32_t w) { return (w >> 16) & 0x3FFu; }
+
 std::string vgpr(unsigned index, const std::map<unsigned, std::string>& regs) {
     const auto it = regs.find(index);
     if (it == regs.end())
@@ -472,7 +511,14 @@ std::string sgpr(unsigned index, const std::map<unsigned, std::string>& scalars)
 // measured integer constants, 193..255 the float constant space (not modelled),
 // 256+ vgpr.
 std::string operand(uint32_t code, const std::map<unsigned, std::string>& regs,
-                    const std::map<unsigned, std::string>& scalars) {
+                    const std::map<unsigned, std::string>& scalars,
+                    long long literal = -1) {
+    if (code == 0xFFu) {                       // the literal dword after the instruction
+        if (literal < 0) refuse("a literal operand with no dword after it");
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0x%08llxu", (unsigned long long)literal);
+        return buf;
+    }
     if (code < 128) return sgpr(code, scalars);
     const int n = inline_int(code);
     if (n >= 0) {
@@ -534,44 +580,64 @@ Body emit_body(const std::vector<uint32_t>& in) {
             i += len;
             continue;
         }
-        if (!std::strcmp(fam, "VOP1")) {
-            const uint32_t op = vop1_opcode(w);
-            const unsigned dst = (w >> 17) & 0xFFu;
-            const uint32_t src0 = w & 0x1FFu;
-            if (op == 0x01u) {              // v_mov_b32
-                out.lines.push_back("uint v" + std::to_string(dst) + " = " +
-                                    operand(src0, regs, scalars) + ";");
-            } else if (op == 0x07u) {       // v_cvt_u32_f32
-                // A register holds a bit pattern here, so the float view is
-                // asfloat(); the cast is D3D's saturating one, which is exactly
-                // what the hardware does (checked on RX 6700 XT and WARP).
-                out.lines.push_back("uint v" + std::to_string(dst) + " = (uint)asfloat(" +
-                                    operand(src0, regs, scalars) + ");");
+        if (!std::strcmp(fam, "VOP1") || !std::strcmp(fam, "VOP2") || !std::strcmp(fam, "VOP3")) {
+            const bool vop3 = !std::strcmp(fam, "VOP3");
+            const bool vop2 = !std::strcmp(fam, "VOP2");
+            unsigned dst = 0;
+            uint32_t srcs[3] = {0, 0, 0};
+            long long literal = -1;
+            std::string why;
+            if (vop3) {
+                if (i + 1 >= words.size())
+                    refuse("VOP3 at instruction %u/%u has no second encoding word", idx, total);
+                const uint32_t w1 = words[i + 1];
+                dst = w & 0xFFu;
+                for (unsigned k = 0; k < 3; ++k) srcs[k] = (w1 >> (9 * k)) & 0x1FFu;
+                if ((w >> 8) & 0x7u) why = "abs";
+                if ((w >> 11) & 0xFu) why += std::string(why.empty() ? "" : "/") + "opsel";
+                if ((w >> 15) & 1u) why += std::string(why.empty() ? "" : "/") + "clamp";
+                if ((w1 >> 27) & 3u) why += std::string(why.empty() ? "" : "/") + "omod";
+                if ((w1 >> 29) & 7u) why += std::string(why.empty() ? "" : "/") + "neg";
+                if (srcs[0] == 0xFFu || srcs[1] == 0xFFu || srcs[2] == 0xFFu) {
+                    if (i + 2 >= words.size())
+                        refuse("VOP3 literal at instruction %u/%u is missing its dword", idx, total);
+                    literal = (long long)words[i + 2];
+                }
             } else {
-                refuse("VOP1 opcode 0x%x not modelled (%s) at instruction %u/%u", op,
-                       name_of(fam, w).c_str(), idx, total);
+                dst = (w >> 17) & 0xFFu;
+                srcs[0] = w & 0x1FFu;
+                srcs[1] = 256u + ((w >> 9) & 0xFFu);
+                // SDWA and DPP select a sub-dword lane swizzle, which is not
+                // modelled; refusing is the honest answer.
+                if (srcs[0] == 0xF9u || srcs[0] == 0xFAu || srcs[0] == 0xE9u || srcs[0] == 0xEAu)
+                    why = "SDWA/DPP";
+                else if (srcs[0] == 0xFFu) {
+                    if (i + 1 >= words.size())
+                        refuse("literal at instruction %u/%u is missing its dword", idx, total);
+                    literal = (long long)words[i + 1];
+                }
             }
-            regs[dst] = "v" + std::to_string(dst);
-            i += len;
-            continue;
-        }
-        if (!std::strcmp(fam, "VOP2")) {
-            if (vop2_opcode(w) != 0x2F)
-                refuse("VOP2 opcode 0x%x not modelled (%s) at instruction %u/%u",
-                       vop2_opcode(w), name_of(fam, w).c_str(), idx, total);
-            const unsigned dst = (w >> 17) & 0xFFu;
-            const unsigned src1 = (w >> 9) & 0xFFu;
-            const uint32_t src0 = w & 0x1FFu;
-            out.lines.push_back("uint v" + std::to_string(dst) + " = min(" +
-                                operand(src0, regs, scalars) + ", " + vgpr(src1, regs) + ");");
+            const unsigned op = vop3 ? vop3_opcode(w) : (vop2 ? vop2_opcode(w) : vop1_opcode(w));
+            const EmitOp* entry = find_op(vop3 ? kFamVop3 : (vop2 ? kFamVop2 : kFamVop1), op);
+            if (!entry)
+                refuse("%s opcode 0x%x not modelled (%s) at instruction %u/%u", fam, op,
+                       name_of(fam, w).c_str(), idx, total);
+            if (!why.empty())
+                refuse("%s at instruction %u/%u: the %s modifier is not modelled, and "
+                       "emitting the unmodified operation would be wrong",
+                       name_of(fam, w).c_str(), idx, total, why.c_str());
+            std::vector<std::string> args;
+            for (unsigned k = 0; k < entry->arity; ++k)
+                args.push_back(operand(srcs[k], regs, scalars, literal));
+            out.lines.push_back("uint v" + std::to_string(dst) + " = " +
+                                apply_expr(entry->expr, args, nullptr) + ";");
             regs[dst] = "v" + std::to_string(dst);
             i += len;
             continue;
         }
         if (!std::strcmp(fam, "EXP")) {
-            if ((w >> 26) != kExpTop) refuse("EXP top 0x%02x not modelled at instruction %u/%u", w >> 26, idx, total);
-            if (i + 1 >= words.size())
-                refuse("EXP at the final word: its payload dword is missing");
+            if ((w >> 26) != kExpTop)
+                refuse("EXP top 0x%02x not modelled at instruction %u/%u", w >> 26, idx, total);
             const uint32_t w1 = words[i + 1];
             std::string comps;
             for (unsigned k = 0; k < 4; ++k) {
@@ -579,96 +645,53 @@ Body emit_body(const std::vector<uint32_t>& in) {
                 comps += (k ? ", " : "") + c;
             }
             out.output = "float4(" + comps + ")";
-            out.lines.push_back("// exp mrt, " + comps);
             have_output = true;
-            i += len;
-            continue;
-        }
-        if (!std::strcmp(fam, "VOP3")) {
-            const uint32_t op = (w >> 16) & 0x3FFu;
-            const uint32_t w1 = words[i + 1];
-            if (op != 0x346u)        // v_lshl_add_u32
-                refuse("VOP3 opcode 0x%x (%s) not modelled at instruction %u/%u", op,
-                       name_of(fam, w).c_str(), idx, total);
-            // dst = w0 & 0xFF; abs/opsel/clamp in w0, omod/neg in w1. An integer
-            // op carries none of them, and ignoring one would be wrong.
-            if (((w >> 8) & 0x7Fu) || ((w >> 15) & 1u) || ((w1 >> 27) & 0xFu))
-                refuse("VOP3 v_lshl_add_u32 with modifiers set at instruction %u/%u: "
-                       "abs/opsel/clamp/omod/neg are not modelled, and ignoring them "
-                       "would be wrong", idx, total);
-            const unsigned d = w & 0xFFu;
-            const std::string a = operand((w1 >> 0) & 0x1FFu, regs, scalars);
-            const std::string b = operand((w1 >> 9) & 0x1FFu, regs, scalars);
-            const std::string c = operand((w1 >> 18) & 0x1FFu, regs, scalars);
-            out.lines.push_back("uint v" + std::to_string(d) + " = (" + a + " << (" + b +
-                                " & 31u)) + " + c + ";");
-            regs[d] = "v" + std::to_string(d);
+            out.lines.push_back("// exp mrt, " + comps);
             i += len;
             continue;
         }
         if (!std::strcmp(fam, "SOP1") || !std::strcmp(fam, "SOP2") ||
             !std::strcmp(fam, "SOPC") || !std::strcmp(fam, "SOPK")) {
-            // Scalar (SGPR) families. The data flow the emitted subset can carry
-            // is modelled; the rest is graded "recorded" -- it writes SGPRs/SCC
-            // that nothing we emit reads. Control flow is refused: the words after
-            // a taken branch are not the words that execute.
             const std::string nm = name_of(fam, w);
-            if (nm == "S_GETPC_B64" || nm == "S_SETPC_B64" || nm == "S_SWAPPC_B64" ||
-                nm == "S_RFE_B64" || nm == "S_CALL_B64")
-                refuse("%s at instruction %u/%u is control flow: a taken branch is "
-                       "not the stream that executes", nm.c_str(), idx, total);
+            // Control flow names: a taken branch is not the stream that executes.
+            static const char* const kFlowNames[] = {"S_GETPC_B64", "S_SETPC_B64",
+                                                     "S_SWAPPC_B64", "S_RFE_B64",
+                                                     "S_CALL_B64"};
+            bool flow = false;
+            for (const char* f : kFlowNames) if (nm == f) flow = true;
+            if (flow)
+                refuse("%s at instruction %u/%u is control flow: a taken branch is not "
+                       "the stream that executes", nm.c_str(), idx, total);
             const unsigned sdst = (w >> 16) & 0x7Fu;
-            if (writes_discard(sdst)) continue;      // writing null discards
+            if (writes_discard(sdst)) { i += len; continue; }
             if (special_scalar(sdst))
                 refuse("writing %s is not modelled: it is a lane mask or a non-data "
                        "register, not scalar data", special_scalar(sdst));
-            if (!std::strcmp(fam, "SOP1")) {
-                const uint32_t src0 = w & 0xFFu;
-                if (nm == "S_MOV_B32") {
-                    scalars[sdst] = operand(src0, regs, scalars);
-                } else if (nm == "S_NOT_B32") {
-                    scalars[sdst] = "~(" + operand(src0, regs, scalars) + ")";
-                } else {
-                    ++scalar_ops;
-                }
-            } else if (!std::strcmp(fam, "SOP2")) {
-                const uint32_t src0 = w & 0xFFu, src1 = (w >> 8) & 0xFFu;
-                static const struct { const char* name; const char* op; } kBin[] = {
-                    {"S_ADD_U32", "+"}, {"S_SUB_U32", "-"}, {"S_AND_B32", "&"},
-                    {"S_OR_B32", "|"}, {"S_XOR_B32", "^"}, {"S_MIN_U32", "min"},
-                    {"S_MAX_U32", "max"},
-                };
-                static const struct { const char* name; const char* op; } kShift[] = {
-                    {"S_LSHL_B32", "<<"}, {"S_LSHR_B32", ">>"},
-                };
-                const char* bin = nullptr;
-                for (const auto& e : kBin) if (nm == e.name) bin = e.op;
-                const char* sh = nullptr;
-                for (const auto& e : kShift) if (nm == e.name) sh = e.op;
-                if (bin && (!std::strcmp(bin, "min") || !std::strcmp(bin, "max"))) {
-                    scalars[sdst] = std::string(bin) + "(" + operand(src0, regs, scalars) +
-                                    ", " + operand(src1, regs, scalars) + ")";
-                } else if (bin) {
-                    scalars[sdst] = "(" + operand(src0, regs, scalars) + " " + bin + " " +
-                                    operand(src1, regs, scalars) + ")";
-                } else if (sh) {
-                    scalars[sdst] = "(" + operand(src0, regs, scalars) + " " + sh + " (" +
-                                    operand(src1, regs, scalars) + " & 31u))";
-                } else {
-                    ++scalar_ops;
-                }
-            } else if (!std::strcmp(fam, "SOPK")) {
-                const int imm = (w & 0x8000u) ? (int)(w & 0xFFFFu) - 0x10000 : (int)(w & 0xFFFFu);
-                if (nm == "S_MOVK_I32") {
-                    scalars[sdst] = std::to_string(imm);
-                } else if (nm == "S_ADDK_I32") {
-                    scalars[sdst] = "(" + sgpr(sdst, scalars) + " + " + std::to_string(imm) + ")";
-                } else {
-                    ++scalar_ops;
-                }
-            } else {    // SOPC writes SCC only: recorded
-                ++scalar_ops;
+            if (!std::strcmp(fam, "SOPC")) { ++scalar_ops; i += len; continue; }
+            const bool sop2 = !std::strcmp(fam, "SOP2");
+            const bool sop1 = !std::strcmp(fam, "SOP1");
+            const unsigned op = sop1 ? sop1_opcode(w) : (sop2 ? sop2_opcode(w) : sopk_opcode(w));
+            const EmitOp* entry = find_op(sop1 ? kFamSop1 : (sop2 ? kFamSop2 : kFamSopk), op);
+            if (!entry) { ++scalar_ops; i += len; continue; }
+            uint32_t srcs[2] = {w & 0xFFu, (w >> 8) & 0xFFu};
+            long long literal = -1;
+            const char* imm = nullptr;
+            char immbuf[16];
+            if (!std::strcmp(fam, "SOPK")) {
+                const int v = (w & 0x8000u) ? (int)(w & 0xFFFFu) - 0x10000 : (int)(w & 0xFFFFu);
+                std::snprintf(immbuf, sizeof(immbuf), "%d", v);
+                imm = immbuf;
+            } else if ((sop1 && srcs[0] == 0xFFu) ||
+                       (sop2 && (srcs[0] == 0xFFu || srcs[1] == 0xFFu))) {
+                if (i + 1 >= words.size())
+                    refuse("%s literal at instruction %u/%u is missing its dword",
+                           nm.c_str(), idx, total);
+                literal = (long long)words[i + 1];
             }
+            std::vector<std::string> args;
+            for (unsigned k = 0; k < entry->arity; ++k)
+                args.push_back(operand(srcs[k], regs, scalars, literal));
+            scalars[sdst] = apply_expr(entry->expr, args, imm);
             i += len;
             continue;
         }

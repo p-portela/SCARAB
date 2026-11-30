@@ -10,7 +10,7 @@
 // be trusted to the same degree as the Python it replaces -- no more.
 //
 // Interface: complete. Every ISG1/OSG1 element is emitted.
-// Body: the measured subset (V_MOV_B32, V_MIN_U16, EXP, no-effect SOPP). Anything
+// Body: the measured subset (V_MOV_B32, EXP, no-effect SOPP). Anything
 // else is *withheld*: the text still contains the signature, followed by
 // "// entry point withheld: <reason>", so there is no entry point to compile.
 // That is deliberate -- a refusal that names the instruction is the work item.

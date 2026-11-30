@@ -21,6 +21,7 @@ import rdna2_classify as rc  # noqa: E402
 SENTINELS = {0xFF, 0xF9, 0xFA, 0xE9, 0xEA}          # literal, SDWA, DPP16, DPP8, DPP8-fi
 MADMK = {"V_MADMK_F32", "V_MADAK_F32", "V_FMAMK_F32", "V_FMAAK_F32",
          "V_MADMK_F16", "V_MADAK_F16", "V_FMAMK_F16", "V_FMAAK_F16"}
+S_ENDPGM = 0xBF810000
 
 
 def ref_len(words, i):
@@ -90,6 +91,14 @@ def main(argv):
     for path in files:
         data = open(path, "rb").read()
         words = list(struct.unpack("<%dI" % (len(data) // 4), data[: len(data) // 4 * 4]))
+        # A stream ends at s_endpgm; what follows in these files is recording
+        # metadata (the shader's name as ASCII), not instructions. Without this
+        # cut both walks describe that tail, and they disagree there for a reason
+        # that says nothing about decoding: a VOP2 madmk on the last dword has no
+        # room for its literal, so we stop at one word and the reference form does
+        # not. That is nine "mismatches" made entirely of text bytes.
+        if S_ENDPGM in words:
+            words = words[:words.index(S_ENDPGM) + 1]
         ours = our_lens(words)
         ref = []
         i = 0
