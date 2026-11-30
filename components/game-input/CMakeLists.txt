@@ -7,7 +7,7 @@
 # callbacks, rumble, battery and device status are real (XInput where there is a
 # pad, the documented stand-in where there is not); raw device reports, haptics,
 # force-feedback effects, dispatchers and aggregate devices refuse by name.
-# G17 drives the vtable positions.
+# G18 drives the vtable positions.
 
 add_library(gameinput SHARED src/gameinput.cpp)
 target_link_libraries(gameinput PRIVATE kernel32)

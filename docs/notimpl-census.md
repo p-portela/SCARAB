@@ -23,7 +23,7 @@ updated in the same commit.
 | extension-wrapper: ID3D12GraphicsCommandListX | 44 | generated slot stubs (45 slots) |
 | extension-wrapper: ID3D12ConsDmaCommandList | 5 | generated slot stubs (10 slots) |
 | components/audio-shim | 23 | 23 exported stub, 1 log-only |
-| components/extension-wrapper | 2 | 2 return, 3 log-only, 3 gate assertion |
+| components/extension-wrapper | 2 | 2 return, 3 log-only, 4 gate assertion |
 | components/game-input | 22 | 22 return, 2 log-only |
 | components/game-runtime | 4 | 4 return, 1 log-only |
 | components/memory-adapter | 16 | 16 exported stub, 1 log-only |
@@ -33,7 +33,7 @@ updated in the same commit.
 | **total** | **156** | 83 slots, 39 exports, 31 returns, 3 named refusals |
 
 Not entry points: 10 log-only refusals (void methods — the log *is* the only
-signal), 17 gate assertions that **require** a refusal.
+signal), 18 gate assertions that **require** a refusal.
 
 Reading the units:
 
@@ -146,7 +146,7 @@ is a milestone, and a partially populated one is exactly the half-implementation
   `GetControllerButtonState` (14 buttons) report the host pad; with none
   connected the reading is the documented virtual-family stand-in rather than a
   refusal, because a title with no reading cannot run. Device status, battery and
-  `SetRumbleState` are XInput facts. G17 drives all of it through the published
+  `SetRumbleState` are XInput facts. G18 drives all of it through the published
   vtable positions with a test seam the shipped DLL does not have.
 
   Still refused in that module, with the reason: raw device reports and IOCTL
@@ -195,4 +195,4 @@ it:
 | G9 `xg_oracle_test` | the library-state contract above, and that `XGValidateDescriptor` still refuses |
 | G12 `game_runtime_selftest` | the composite queue over shared ports (both directions, and after the original handle closes); unmapped XASYNC slots still refuse |
 | G13 `xcrdapi_selftest` | `CreateQueue`, `CreateQueue1`, `CreateStatusArray` refuse and null the out pointer |
-| G17 `gameinput_selftest` | the reading vtables by index: shape, state round-trip, history direction, callback delivery and stop, and a non-gamepad kind refusing |
+| G18 `gameinput_selftest` | the reading vtables by index: shape, state round-trip, history direction, callback delivery and stop, and a non-gamepad kind refusing |

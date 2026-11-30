@@ -498,13 +498,56 @@ struct QueueWrapper : public ID3D12CommandQueue {
 // --------------------------------------------------------------------------
 // Device wrapper
 // --------------------------------------------------------------------------
+// --------------------------------------------------------------------------
+// Console vtable order
+// --------------------------------------------------------------------------
+// The console declares its 39 extension methods at absolute 44 -- between
+// ID3D12Device's own methods and the thirteen that ID3D12Device1..4 add -- while
+// the PC header puts Device1..4 at 44 and can only append extensions after them.
+// Inheriting ID3D12Device4 therefore cannot put the extensions where a console
+// title looks for them (docs/console-vtable-layout.md has the evidence).
+//
+// So the object owns a permuted *copy* of its own vtable: the same functions,
+// reached at the console's positions. Nothing is re-implemented and no signature
+// is restated; only the order changes.
+//
+//   console 0..43   -> own 0..43    (IUnknown, Object, ID3D12Device)
+//   console 44..82  -> own 57..95   (the 39 extensions)
+//   console 83..95  -> own 44..56   (ID3D12Device1..4 additions)
+//   console 96..    -> own 96..     (the destructor slots, left where they are)
+static void** g_device_own_vtable = nullptr;
+
+// 96 interface slots + the class's two destructor entries.
+static constexpr unsigned CONSOLE_DEVICE_SLOTS = 98;
+
+static void** console_device_vtable(void** own) {
+    static void** table = nullptr;
+    if (table) return table;
+    auto** t = new (std::nothrow) void*[CONSOLE_DEVICE_SLOTS];
+    if (!t) return own;   // out of memory: keep the PC order rather than crash
+    for (unsigned i = 0; i < 44; i++) t[i] = own[i];
+    for (unsigned i = 44; i < 83; i++) t[i] = own[i + 13];
+    for (unsigned i = 83; i < 96; i++) t[i] = own[i - 39];
+    // The class's own destructor entries live past the interface, and `delete
+    // this` reaches them through the vtable: keep them at their own indices.
+    for (unsigned i = 96; i < CONSOLE_DEVICE_SLOTS; i++) t[i] = own[i];
+    g_device_own_vtable = own;
+    table = t;
+    return t;
+}
+
 struct DeviceWrapper : public ID3D12DeviceX {
     ID3D12Device4* m_pc;
     LONG m_ref;
     UINT m_frameInterval, m_frameIntervalFlags;
 
     explicit DeviceWrapper(ID3D12Device4* pc)
-        : m_pc(pc), m_ref(1), m_frameInterval(0), m_frameIntervalFlags(0) {}
+        : m_pc(pc), m_ref(1), m_frameInterval(0), m_frameIntervalFlags(0) {
+        // Install the console order last: everything above is base-class
+        // construction, and the vptr is final once this body runs.
+        auto*** self = reinterpret_cast<void***>(this);
+        *self = console_device_vtable(*self);
+    }
     virtual ~DeviceWrapper() {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -772,30 +815,69 @@ extern "C" int scarab_wrapper_selftest(void) {
     }
     gl->Release();
 
-    // 4. console-only device methods must be callable and must not touch a null PC
+    // 4. the object answers at the console's positions, not the PC header's ----
+    // The console declares its extension block at absolute 44 and puts the
+    // ID3D12Device1..4 methods after it; the PC header does the opposite. These
+    // checks call through the console slot indices a title uses.
+    void** cv = *reinterpret_cast<void***>(d);
     checks++;
-    if (d->SetFrameIntervalX(nullptr, 2, 1, 0) != S_OK) { wlog("FAIL SetFrameIntervalX"); fails++; }
-    checks++;
-    // no PC frame-pipeline statistics exist, so the honest answer is a refusal --
-    // zeros with S_OK would be a fabricated success.
-    UINT statCount = 7;
-    if (d->GetFrameStatisticsX(0, 0, &statCount, nullptr) != E_NOTIMPL || statCount != 0) {
-        wlog("FAIL GetFrameStatisticsX should refuse and report zero statistics"); fails++; }
-    checks++;
-    if (d->SetDebugErrorFilterX(0, 0) != E_INVALIDARG) {
-        wlog("FAIL SetDebugErrorFilterX should reject ErrorIdentifier 0"); fails++; }
-    checks++;
-    if (d->SetDebugErrorFilterX(1, 0) != S_OK) { wlog("FAIL SetDebugErrorFilterX valid"); fails++; }
-    checks++;
-    if (d->CreateCommandQueueX(nullptr, IID_ID3D12Device, &pv) != E_NOTIMPL) {
-        wlog("FAIL CreateCommandQueueX should refuse"); fails++; }
+    if (!g_device_own_vtable || g_device_own_vtable[57] != cv[44] ||
+        g_device_own_vtable[95] != cv[82] || g_device_own_vtable[44] != cv[83] ||
+        g_device_own_vtable[56] != cv[95]) {
+        wlog("FAIL console vtable permutation (extensions at 44..82, Device1..4 at 83..95)");
+        fails++;
+    }
 
-    // 5. an unimplemented console slot must refuse by index, not crash.
-    // CreateCounterSetX is the last device slot (absolute 82) -- exactly the case
-    // the old invented order could not address at all.
+    // slot 78 = SetFrameIntervalX(IDXGIOutput*, LengthInMicroseconds,
+    //                             PeriodInIntervals, Flags)
     checks++;
-    if (d->CreateCounterSetX(nullptr, 0, 0, nullptr) != E_NOTIMPL) {
-        wlog("FAIL CreateCounterSetX (slot 82) should refuse"); fails++; }
+    {
+        typedef HRESULT(STDMETHODCALLTYPE * Fn)(void*, void*, UINT, UINT, UINT);
+        if (reinterpret_cast<Fn>(cv[78])(d, nullptr, 2, 1, 0) != S_OK) {
+            wlog("FAIL slot 78 is not SetFrameIntervalX"); fails++;
+        }
+    }
+    // slot 81 = GetFrameStatisticsX(token, typeSet, count, stats). No PC frame
+    // statistics exist, so the honest answer is a refusal, with the count zeroed.
+    checks++;
+    {
+        typedef HRESULT(STDMETHODCALLTYPE * Fn)(void*, UINT64, UINT, UINT*, void*);
+        UINT statCount = 7;
+        if (reinterpret_cast<Fn>(cv[81])(d, 0, 0, &statCount, nullptr) != E_NOTIMPL ||
+            statCount != 0) {
+            wlog("FAIL slot 81 GetFrameStatisticsX should refuse and report zero"); fails++;
+        }
+    }
+    // slot 69 = SetDebugErrorFilterX: the UMD rejects ErrorIdentifier 0.
+    checks++;
+    {
+        typedef HRESULT(STDMETHODCALLTYPE * Fn)(void*, UINT, UINT);
+        if (reinterpret_cast<Fn>(cv[69])(d, 0, 0) != E_INVALIDARG ||
+            reinterpret_cast<Fn>(cv[69])(d, 1, 0) != S_OK) {
+            wlog("FAIL slot 69 SetDebugErrorFilterX validation"); fails++;
+        }
+    }
+    // slot 48 = CreateCommandQueueX(desc, riid, ppQueue): no shader-based queue
+    // on a PC runtime, so it refuses -- at the console's index, not the class's.
+    checks++;
+    {
+        typedef HRESULT(STDMETHODCALLTYPE * Fn)(void*, void*, REFIID, void**);
+        if (reinterpret_cast<Fn>(cv[48])(d, nullptr, IID_ID3D12Device, &pv) != E_NOTIMPL) {
+            wlog("FAIL slot 48 CreateCommandQueueX should refuse"); fails++;
+        }
+    }
+
+    // 5. an unimplemented console slot refuses by index, not crash. Slot 44 is
+    // CreatePlacedResourceX, the first extension; slot 82 is the last
+    // (CreateCounterSetX).
+    checks++;
+    {
+        typedef HRESULT(STDMETHODCALLTYPE * FnNullary)(void*);
+        if (reinterpret_cast<FnNullary>(cv[44])(d) != E_NOTIMPL ||
+            reinterpret_cast<FnNullary>(cv[82])(d) != E_NOTIMPL) {
+            wlog("FAIL extension slots 44/82 should refuse by index"); fails++;
+        }
+    }
 
     // 6. console list methods must not touch a null PC and must honour UMD rules
     checks++;

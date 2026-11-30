@@ -1,9 +1,16 @@
 # Console vtable layout: the header settles it, and the wrapper is not laid out that way
 
-**Status: the finding is recorded, the layout is not yet fixed.** The wrapper still
-inherits the PC interfaces and appends the extension block after them. The header
-says that is not the console's layout. This file records the evidence and what the
-fix requires, so the next change starts from facts instead of another assumption.
+**Status: the device is fixed; the command lists, the queue and the DMA list are
+not.** `DeviceWrapper` installs a permuted copy of its own vtable in its
+constructor, so the 39 extension methods sit at absolute 44-82 and the
+ID3D12Device1..4 methods at 83-95: the console order, with the same functions
+behind it. No signature is restated and nothing is re-implemented -- only the
+order changes.
+
+G3 now calls the console indices directly: 78 is `SetFrameIntervalX`, 81
+`GetFrameStatisticsX`, 69 `SetDebugErrorFilterX`, 48 `CreateCommandQueueX`, and
+44/82 refuse by index. The graphics list and the queue still inherit the PC
+layout; the DMA list has a second defect (see the end of this file).
 
 ## What the console header says
 
@@ -84,7 +91,34 @@ were wrong, and are now the header's:
 which is a fabricated success for a call the PC runtime cannot serve. It now
 returns `E_NOTIMPL` with `*pCount = 0` and says why. G3 asserts both.
 
-## What the fix requires (not done here)
+## How the device was done, and what the lists still need
+
+The device did not need a table of regenerated forwarders after all. The two
+orders are permutations of the *same* function set, so `DeviceWrapper` builds one
+permuted copy of its own vtable at construction (`console_device_vtable` in
+`src/wrap.cpp`) and swaps the object's vptr to it. The class keeps inheriting, the
+generated stubs keep their signatures, and the destructor entries stay at their own
+indices because `delete this` reaches them through the vtable.
+
+The same trick applies to `ID3D12GraphicsCommandListX` and `QueueWrapper` and is
+what they still need:
+
+1. Their own tables must be permuted the same way, from the console base counts
+   (62 for the graphics list, 24 for the queue) and their extension blocks in
+   `docs/console-vtable-layout.tsv`.
+2. Entries for a console method the PC header does not have at all (for example
+   `DispatchMesh`, `PrefetchMemoryX`, `SyncTopOfPipeX` on the list) need a
+   generated refusal thunk: there is no function to permute into that slot.
+3. `ID3D12XboxDmaCommandList` cannot be fixed by permutation. The console's DMA
+   list is its own 34-slot interface (24 base + 10 extensions); the wrapper's
+   `ID3D12ConsDmaCommandList` derives from `ID3D12GraphicsCommandListX`, so its
+   table has the graphics methods where the console has `Close`, `Reset`,
+   `CopyBufferRegion` and the rest. It needs a class of its own whose base
+   entries forward to the PC graphics-list method of the same name.
+4. A gate per interface: the device's is in place (G3 calls slots 44/48/69/78/81/82
+   directly); the lists need the same, at 62/24 and at the middle of each block.
+
+## The original plan (kept: it is what the lists will use)
 
 Replacing inheritance with a generated, console-ordered vtable per interface:
 
