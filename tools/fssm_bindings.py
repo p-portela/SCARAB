@@ -114,8 +114,10 @@ def parse(payload):
     }
 
 
-def load_payload(path):
-    b = open(path, "rb").read()
+def load_payload(path_or_bytes):
+    """The FSSM payload of a container, given its path or its bytes."""
+    b = (path_or_bytes if isinstance(path_or_bytes, (bytes, bytearray))
+         else open(path_or_bytes, "rb").read())
     if b[:4] == b"FSSM":
         return b
     return fssm_lib.fssm_from_dxbc(b)
