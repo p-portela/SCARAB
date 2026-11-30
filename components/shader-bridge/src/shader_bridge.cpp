@@ -314,6 +314,13 @@ extern "C" const char* scarab_shader_refusal_text(int code) {
     if (code == 11)
         return "refused: the console binding record is not synthesised yet "
                "(docs/shader-abi-notes.md)";
+    if (code == 12)
+        return "refused: the IR -> HLSL emitter does not model an instruction in "
+               "this shader yet (docs/shader-phase1.md, stage 3); the refusal names "
+               "the family and opcode in the build log";
+    if (code == 13)
+        return "refused: the compiler produced no container from the emitted HLSL "
+               "(gate G6's DXC path)";
     return "refused: the shader chain produced no blob";
 }
 

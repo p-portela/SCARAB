@@ -368,6 +368,17 @@ int main() {
               std::strstr(diag, "stale") != nullptr,
           "a stale-version cache is refused by name");
 
+    // Every refusal code the offline builder can write has to read as something.
+    std::puts("codes:");
+    bool named = true;
+    for (int c = 1; c <= 13; ++c) {
+        const char* text = scarab_shader_refusal_text(c);
+        named = named && text && std::strlen(text) > 10;
+    }
+    check(named, "every refusal code 1..13 has a named diagnostic");
+    check(std::strcmp(scarab_shader_refusal_text(12), scarab_shader_refusal_text(13)) != 0,
+          "the emitter and the compiler refusals are different answers");
+
     // --- 5. key stability --------------------------------------------------
     std::puts("keys:");
     uint8_t k1[SCARAB_SHADER_KEY_BYTES], k2[SCARAB_SHADER_KEY_BYTES];
