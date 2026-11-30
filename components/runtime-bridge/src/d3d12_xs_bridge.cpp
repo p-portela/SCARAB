@@ -493,6 +493,21 @@ extern "C" HRESULT WINAPI D3D12ConsCreateDevice(void* pAdapterFactory,
     // 0xB000 == D3D_FEATURE_LEVEL_11_0 ; console titles are SM6.5+ anyway, and
     // the PC runtime will refuse anything it cannot support.
     HRESULT hr = f.CreateDevice(nullptr, 0xB000u, riid, ppDevice);
+    // A console caller asks for the newest device version it was compiled against
+    // (Device8 today); this PC runtime may stop earlier. Ask for the base device
+    // and let the wrapper answer the version the caller wanted.
+    if (hr == E_NOINTERFACE) {
+        static const GUID kIID_ID3D12DeviceBase =
+            {0x189819f1, 0x1db6, 0x4b57, {0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7}};
+        blog("create refused the requested riid; retrying as the base device");
+        hr = f.CreateDevice(nullptr, 0xB000u, &kIID_ID3D12DeviceBase, ppDevice);
+    }
+    // The riid is the whole story when a create fails: a caller compiled against a
+    // header whose __uuidof never specialised passes zeros, and the PC runtime
+    // answers E_NOINTERFACE with no hint why.
+    blog("D3D12ConsCreateDevice: riid %08lx-%04x -> 0x%08lx",
+         riid ? static_cast<unsigned long>(riid->Data1) : 0ul, riid ? riid->Data2 : 0,
+         static_cast<unsigned long>(hr));
     if (SUCCEEDED(hr)) try_wrap_device(ppDevice, riid);
     return hr;
 }
