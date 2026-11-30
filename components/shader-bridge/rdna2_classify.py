@@ -447,6 +447,30 @@ def inline_int(code):
     return None
 
 
+# The whole inline-constant space, as a 32-bit value. Taken from the reference
+# decoder (VIctory resource.rs::inline, GPL-3.0), which is the same table the
+# hardware uses: 128..192 integers 0..64, 193..208 negative integers, 240..248
+# floats. 209..239 and 249..255 select nothing and must be refused.
+INLINE_FLOATS = {240: 0x3F000000,   #  0.5
+                 241: 0xBF000000,   # -0.5
+                 242: 0x3F800000,   #  1.0
+                 243: 0xBF800000,   # -1.0
+                 244: 0x40000000,   #  2.0
+                 245: 0xC0000000,   # -2.0
+                 246: 0x40800000,   #  4.0
+                 247: 0xC0800000,   # -4.0
+                 248: 0x3E22F983}   #  1/(2*pi)
+
+
+def inline_bits(code):
+    """The 32-bit value an inline-constant code selects, or None."""
+    if 128 <= code <= 192:
+        return code - 128
+    if 193 <= code <= 208:
+        return (192 - code) & 0xFFFFFFFF
+    return INLINE_FLOATS.get(code)
+
+
 def vop1_fields(word):
     """(dst, src0) of a single-dword VOP1, per the measured layout."""
     return (word >> 17) & 0xFF, word & 0x1FF

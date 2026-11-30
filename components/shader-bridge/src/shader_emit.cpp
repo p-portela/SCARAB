@@ -402,6 +402,26 @@ int inline_int(uint32_t code) {
     return -1;
 }
 
+// The whole inline-constant space as a 32-bit value, from the reference decoder
+// (VIctory resource.rs::inline): 128..192 integers 0..64, 193..208 negative
+// integers, 240..248 floats. 209..239 and 249..255 select nothing.
+long long inline_bits(uint32_t code) {
+    if (code >= 128 && code <= 192) return (long long)(code - 128);
+    if (code >= 193 && code <= 208) return (long long)((192 - (int)code) & 0xFFFFFFFF);
+    switch (code) {
+    case 240: return 0x3F000000LL;   //  0.5
+    case 241: return 0xBF000000LL;   // -0.5
+    case 242: return 0x3F800000LL;   //  1.0
+    case 243: return 0xBF800000LL;   // -1.0
+    case 244: return 0x40000000LL;   //  2.0
+    case 245: return 0xC0000000LL;   // -2.0
+    case 246: return 0x40800000LL;   //  4.0
+    case 247: return 0xC0800000LL;   // -4.0
+    case 248: return 0x3E22F983LL;   //  1/(2*pi)
+    default: return -1;
+    }
+}
+
 struct Body {
     std::vector<std::string> lines;
     std::string output;
@@ -436,7 +456,13 @@ std::string operand(uint32_t code, const std::map<unsigned, std::string>& regs,
         return buf;
     }
     if (code >= 256) return vgpr(code - 256, regs);
-    refuse("operand code 0x%02x is the float constant space, which is not modelled", code);
+    if (const long long bits = inline_bits(code); bits >= 0) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0x%08llxu", (unsigned long long)bits);
+        return buf;
+    }
+    refuse("operand code 0x%02x selects no inline constant (209..239 and 249..255 "
+           "are not constants)", code);
 }
 
 Body emit_body(const std::vector<uint32_t>& in) {

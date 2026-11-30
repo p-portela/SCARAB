@@ -331,13 +331,18 @@ def _operand(code, regs, scalars):
     """
     if code < 128:
         return _sgpr(code, scalars)
+    if code >= 256:
+        return _vgpr(code - 256, regs)
     n = rc.inline_int(code)
     if n is not None:
         return "%d" % n
-    if code >= 256:
-        return _vgpr(code - 256, regs)
-    raise EmitterError("operand code 0x%02x is the float constant space, which is "
-                       "not modelled" % code)
+    bits = rc.inline_bits(code)
+    if bits is not None:
+        # Registers hold bit patterns, so a float constant is its bits; a float
+        # operation views it through asfloat().
+        return "0x%08xu" % bits
+    raise EmitterError("operand code 0x%02x selects no inline constant (209..239 and "
+                       "249..255 are not constants)" % code)
 
 
 def emit(container, check=False):
