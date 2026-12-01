@@ -102,10 +102,22 @@ int32_t refuse_once(const char* name) {
         return refuse_once(#name);                   \
     }
 
-SCARAB_XG_REFUSE(XGComputeBufferLayout)
-SCARAB_XG_REFUSE(XGComputeTexture1DLayout)
-SCARAB_XG_REFUSE(XGComputeTexture2DLayout)
-SCARAB_XG_REFUSE(XGComputeTexture3DLayout)
+// The four layout computers carry their declared types rather than the
+// argument-less refusal the rest use: the vendor header declares
+//   HRESULT __cdecl XGComputeTexture2DLayout(const XG_TEXTURE2D_DESC*, XG_RESOURCE_LAYOUT*);
+// so their out-parameter's size is checkable at compile time (xg_layout.h pins
+// it to 0x1B40). The math behind them is still refused by name: that is v0.6.0's
+// blocked half, not something to invent.
+#define SCARAB_XG_REFUSE_LAYOUT(name)                                            \
+    extern "C" int32_t WINAPI name(const void* pDesc, XG_RESOURCE_LAYOUT* pLayout) { \
+        (void)pDesc; (void)pLayout;                                              \
+        return refuse_once(#name);                                               \
+    }
+
+SCARAB_XG_REFUSE_LAYOUT(XGComputeBufferLayout)
+SCARAB_XG_REFUSE_LAYOUT(XGComputeTexture1DLayout)
+SCARAB_XG_REFUSE_LAYOUT(XGComputeTexture2DLayout)
+SCARAB_XG_REFUSE_LAYOUT(XGComputeTexture3DLayout)
 SCARAB_XG_REFUSE(XGCreateBVHComputer)
 SCARAB_XG_REFUSE(XGCreateBVHComputer2)
 SCARAB_XG_REFUSE(XGCreateTexture1DComputer)

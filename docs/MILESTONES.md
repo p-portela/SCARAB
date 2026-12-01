@@ -131,8 +131,11 @@ Status (2026-12-01, re-checked against the code and the bring-up logs, not the
 |---|---|---|
 | 1 | Present equivalents + delta documented | **met in code, unexercised on the PC side.** `PresentX` is real (`components/extension-wrapper/src/wrap.cpp`: plane handling, window lookup, readback + GDI blit, frame dump); `SetFrameIntervalX` / `ScheduleFrameEventX` / `WaitFrameEventX` are implemented. The delta is recorded, not silent: `present_adapter.cpp` grades every call into `divergence`/`loss`, and the wrapper logs "recorded (PC presentation timing is DXGI's)". Open: no real `IDXGISwapChain` has ever been driven (Wine will not hand a vkd3d device one), and the frames produced were clear-colour only. |
 | 2 | Memory-adapter seam honoured or refused | **met.** Swizzle policy implemented and oracle-verified against the vendor `xg_xs.dll` (gate G9); compression flags are report-only by design; 17 console entries refuse by name in `xg_xs_shim.cpp`. |
-| 3 | Frame-scheduling policy documented as a decision | **open, and it is a document, not code.** The behaviour exists (the console present-array drives PC DXGI through the adapter's swapchain registry, the interval is recorded rather than imposed). What is missing is a place that states the policy as a decision — today it lives in a log line and a file docstring. |
+| 3 | Frame-scheduling policy documented as a decision | **met** — written down in `docs/d3d12-xs-wrapper.md` §9, call by call: the interval is recorded and never imposed, `PresentX` is a readback plus a GDI blit, frame events complete immediately, and nothing is dropped silently. The code's own log line is its evidence. |
 | 4 | A presentation variant other than 60 Hz | **has evidence; the old text here said it had none.** `d3d12_xs_wrap.wrap.log` from a live sample run shows `SetFrameIntervalX(..., lengthUs=8333, ...)` — 8333 us is 120 Hz — next to a 16667 us (60 Hz) call. Caveat: recorded, not enforced, and unproven visually. |
+
+**All four criteria are met**, so v0.5.0 is eligible for a tag; the ladder releases
+v0.1.0 first (its #2 is the Windows re-run), so the tag is withheld.
 
 ## v0.5.1 — The texture layout surface is oracle-verified
 
@@ -170,7 +173,14 @@ Exit criteria
 3. `XGComputeTileShape` table-dependent paths (`param_2 != 0`) ported and
    oracle-verified — **blocked** on the same tables.
 
-Status: **not met** — documented as a blocked milestone, not faked.
+Status (2026-12-01): **0.5 of 3** — still blocked on data, but one half of #2 is
+now done and checkable:
+
+| # | criterion | status |
+|---|---|---|
+| 1 | Factory skeleton (`+0xc` usage marker, `+0x32dc` descriptor marker) per `FUN_1800080a0` | **not started, and its provenance is missing from this tree.** The only place those offsets appear is this criterion's own text; `FUN_1800080a0`'s decompilation is not in `docs/`. The next step is Ghidra on the vendor `xg_xs.dll` at `0x1800080a0` (both the DLL and the tooling are here) — not writing a skeleton around a number I cannot cite. |
+| 2 | `XG_RESOURCE_LAYOUT` (0x1B40) ported and oracle-verified | **half: ported, and the size is proven by the compiler.** `components/memory-adapter/include/xg_layout.h` ports the struct and its parts from the vendor's own declaration (`xbox/include/gen9/xg_xs.h`), and its `static_assert`s pin `XG_MIPLEVEL_LAYOUT` = 0x70, `XG_PLANE_LAYOUT` = 0x6c8, `XG_RESOURCE_LAYOUT` = 0x1B40, `Plane` at 24 and `Dimension` at 6968 — the declarations add up to exactly the ABI size, so a wrong member or array length breaks the build. The four layout computers now refuse *with the header's declared types* (`xg_xs_shim.cpp`). What is left is what those fields should be filled with, which is #3's blocker. |
+| 3 | `XGComputeTileShape` table-dependent paths (`param_2 != 0`) | **blocked** on the same descriptor tables; refused by name, not faked. |
 
 ## v0.7.0 — The title's entry point runs through the layer
 
@@ -259,12 +269,12 @@ bring-up directory, not a recollection.
 | v0.2.0 A title's bring-up runs | 5 | 5 | 100% | **criteria met, tag withheld**: the ladder releases v0.1.0 first, and its #2 is the Windows re-run |
 | v0.3.0 Extension surface pinned | 4 | 3.5 | 88% | #2 is partial: the methods the console header does not declare (`FillRawBuffer`, `FillMemoryWithPattern`, the "-" rows of `docs/console-extension-slots.md`) still carry inferred signatures. #1/#3/#4 are met and gated (order from the header record + measured call sites; IIDs served/refused/logged; the bring-up path covered by the committed TSVs) |
 | v0.4.0 Shader path end to end | 4 | 1.5 | 38% | #2 met for alignment (G17: 25,321/25,321 boundary-identical to the reference); #1 and #3 are half — the vendor DLL names instructions but cannot decide boundaries (probe 6), so a second implementation does and *is* gated; the seam and the DXIL emitter both run, the real-blob round trip is not asserted; #4 is a loud `E_NOTIMPL` in the parallel agent's in-flight file |
-| v0.5.0 Presentation and memory | 4 | 3.5 | 88% | #1/#2 met in code (PresentX real, delta recorded; swizzle oracle-verified in G9); #4 has evidence the old row denied — a live run through this layer asked for an 8333 us frame interval (120 Hz) — recorded, not enforced; #3 is open on the *document*: the policy runs but nowhere states itself as a decision. Unexercised either way: no real `IDXGISwapChain` on this host |
+| v0.5.0 Presentation and memory | 4 | 4 | 100% | **criteria met, tag withheld**: the ladder releases v0.1.0 first, and its #2 is the Windows re-run. PresentX/#3/#4 carry the caveat that no real `IDXGISwapChain` has ever been driven on this host |
 | v0.5.1 Texture layout oracle-verified | 3 | 3 | 100% | **met — tagged** |
-| v0.6.0 XGCreateTextureComputer | 3 | 0 | 0% | blocked on the descriptor/table semantics; not faked, by policy |
+| v0.6.0 XGCreateTextureComputer | 3 | 0.5 | 17% | #2 half-done: `XG_RESOURCE_LAYOUT` (0x1B40) ported from the vendor header, size pinned by `static_assert`, and the layout computers now refuse with the header's declared types. #1's provenance — the decompiled constructor — is not in the tree, so the next step is Ghidra on `xg_xs.dll@0x1800080a0`, not inventing a skeleton. #3 blocked on the descriptor tables |
 | v0.7.0 Entry point runs through the layer | 6 | 5 | 83% | the native gate has been run but is not green (the two reds above); the known-unimplemented surface is enumerated but still changing week to week |
 | v1.0.0 A retail title boots and renders | 5 | 1.5 | 30% | no gameplay frames on either host; the title reaches its content pipeline and then a NULL write inside its own world-object growth (see the bring-up notes); gates not green on two hosts |
-| **ladder** | **41** | **29.5** | **72%** | measured 2026-12-01 |
+| **ladder** | **41** | **30.5** | **74%** | measured 2026-12-01 |
 
 What the row counts rest on, in one line each: `ctest --test-dir build` (19 gates,
 **19 green** at the time of measurement, 2026-11-30); the bring-up logs (16,379 presents and

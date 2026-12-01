@@ -10,6 +10,7 @@
 
 #pragma once
 #include <stdint.h>
+#include "xg_layout.h"
 
 #ifdef __cplusplus
 extern "C" {

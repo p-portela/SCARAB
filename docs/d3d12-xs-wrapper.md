@@ -294,7 +294,42 @@ Build gotchas worth knowing:
   would, otherwise it emits two conflicting declarations of the same method.
 - One translation unit must define the IID GUIDs (`src/guid_defs.cpp`, `INITGUID`).
 
-## 8. Extending it
+## 9. The frame model: what this layer decides, and why
+
+The console's frame model is four calls: the app declares a frame interval per
+output (`SetFrameIntervalX`), schedules a frame event (`ScheduleFrameEventX`),
+waits on it (`WaitFrameEventX`), and hands its render targets over to be scanned
+out (`PresentX`, with a plane array). Milestone v0.5.0 #3 asks for the layer's
+policy as a *decision*, so this is it, call by call.
+
+1. **The declared interval is recorded, never imposed.** PC presentation timing
+   belongs to DXGI and the compositor; a guest-imposed cadence would either fight
+   them or fake a scanout this host does not have. The wrapper logs the call and
+   says so in the log itself — `SetFrameIntervalX(..., lengthUs=16667, ...)` →
+   `recorded (PC presentation timing is DXGI's)`. This is also where the one
+   non-60 Hz datum comes from: a live sample run asked for `lengthUs=8333`
+   (120 Hz) next to a 16667 µs (60 Hz) call.
+2. **`PresentX` is a readback plus a GDI blit**, to the process's visible
+   top-level window; plane 0 is the presented resource and the other planes are
+   recorded as unused. No scanout state is modelled, so no scanout state can be
+   reported as if it existed.
+3. **Frame events complete immediately.** The console gates the app's loop on
+   scanout; with no scanout, making the app wait on an event nothing signals would
+   hang it. `ScheduleFrameEventX` / `WaitFrameEventX` therefore return without
+   delay, which is a decision about the frame model, not a stub.
+4. **Nothing is dropped silently.** `present_adapter.cpp` grades every call into
+   `divergence` or `loss`, the wrapper logs each present's outcome, and the frame
+   dump (`SCARAB_DUMP_FRAMES=1`) writes what was actually scanned out.
+
+What this deliberately does not emulate, and what would need a real
+`IDXGISwapChain` (a Windows host): vblank alignment, per-plane scanout, and HDR
+metadata. The 120 Hz datum above is a *recorded* interval, not enforced timing.
+
+Code: `components/extension-wrapper/src/wrap.cpp` (the four calls),
+`components/present-adapter/src/present_adapter.cpp` (the DXGI translation and the
+swapchain registry).
+
+## 10. Extending it
 
 The wrapper is set up so that learning more makes it more complete, mechanically:
 
