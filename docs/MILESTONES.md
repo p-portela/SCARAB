@@ -29,11 +29,11 @@ Exit criteria
 
 | # | criterion | status |
 |---|---|---|
-| 1 | `ctest` green on Linux (secondary host) | **met** — 6/6 (G1 G3 G4 G5 G6 G7) |
-| 2 | `ctest` green on Windows natively, MSVC path compiled | **not met** — the MSVC branch has never been compiled; no Windows host has run it |
+| 1 | `ctest` green on Linux (secondary host) | **partial** — 15 of 18 gates green on 2026-11-30; `G4_integration` and `G7_backend_identity` fail on the fence after `ExecuteCommandLists`, and one `G5_tools` test fails (`hlsl_emit`, `m0` handling). The earlier 6/6 was the original six-gate suite, before the gates added since |
+| 2 | `ctest` green on Windows natively, MSVC path compiled | **partial** — compiled *and executed* natively on Windows 11 (RTX 3060), 2026-11-29: `wrapper_selftest` (19 checks, 0 failures), `integration_test`, `present_adapter_selftest`, `game_runtime_selftest` and `xcrdapi_selftest` all PASS, and `scarab_launch` maps the fixture and binds 40/40 imports. **Not** green: `memory_adapter_selftest` crashes with `0xC0000005` right after the physical-page mapping checks, and `console_mount_selftest` fails one check (`a console letter with no mount and no host drive is reported`). Caveat: that run predates the fill test (2026-11-30) and this week's shims, so it does not cover the fence/fill path |
 | 3 | export contract byte-exact against the supplied runtime | **met** — G1: 116/116 names + ordinals, 93/93 GUIDs |
 | 4 | wrapper vtable layout proven by the compiler, not asserted | **met** — G2 (53 + 76 signatures via `override`) |
-| 5 | backend identity correct on both hosts (the Linux path really is the D3D12 → Vulkan bridge) | **met** — G7 both directions |
+| 5 | backend identity correct on both hosts (the Linux path really is the D3D12 → Vulkan bridge) | **partial** — G7's identity checks themselves pass (the bridge resolves `vkd3d-proton / wine builtin`, is not mislabelled as Microsoft's, declares no mismatch, and a real device is handed to the wrapper), but the gate fails as a whole on the same fence as G4 |
 | 6 | the repo builds from a fresh clone with only the documented artifact dir | **met** — clean-clone run, 6/6 |
 | 7 | no third-party binaries, no game content, no vendor export table committed | **met** — no vendor blob is tracked; the `.def` is generated |
 
@@ -167,12 +167,14 @@ Exit criteria
 | 2 | The title's static TLS and thread creation see its own block | **met** — the loader points TLS index 0 at the title's block in the entry thread and in every thread it starts through `CreateThread` (an EXE loaded as a DLL would otherwise read the launcher's block) |
 | 3 | The title's GDK bootstrap runs against our `xgameruntime` shim | **met** — `InitializeApiImplEx2(gdk=633600002712, os=65f400001edd, flags=2)` is called; families the shim does not implement are refused by GUID (XASYNC, XSYSTEM, XUSER, XGAME, XNETWORKING) |
 | 4 | A fault is attributable to a named API | **met** — the loader prints a fault report before the host handles it (code, module+RVA, registers, stack scan); the first fatal one is `GameInput.dll` ordinal 1 → before the shim: Wine's stub `GameInputCreate` returned `E_NOTIMPL` and the title `js`ed into an `int3`. After the phantom-pad shim, the title runs past that trap and the next fatal is `XCRDAPI.dll!DStorageGetFactory` (see #6) |
-| 5 | Windows-native gate | **not met** — same host gap as v0.1.0 #2 |
-| 6 | Known-unimplemented surface enumerated with its failure mode | **partial** — GameInput shipped (one always-connected phantom pad; readings and raw devices refused loudly); XCRDAPI `DStorageGetFactory` and the content/storage pipeline (gameos.xvd, content RPF) are next fatal; GDK families refused in boot (the title's own runtime layer reports the missing dependencies); chad.dll, xapu.dll, AcpHal.dll, gameos.xvd unshipped |
+| 5 | Windows-native gate | **partial** — the same 2026-11-29 native run: the launcher works (fixture mapped, 40/40 bound), but the gate is not green (memory-adapter crash, console-mount check) |
+| 6 | Known-unimplemented surface enumerated with its failure mode | **partial** — GameInput shipped (one always-connected phantom pad; readings and raw devices refused loudly); `XCRDAPI`'s storage surface and `chad`/`xapu`/`AcpHal` are shipped and answer (2026-11-30), so the next fatal is no longer storage but the content pipeline itself (`gameos.xvd`, the title's own world-object growth); GDK families refused in boot (the title's own runtime layer reports the missing dependencies); `gameos.xvd` still unshipped |
 
-Status: **partial** — Linux-host path evidenced; the Windows-native gate and the
-GameInput/GDK surfaces are open. No tag is placed: the ladder's rule is that a tag
-marks a milestone whose criteria are all met, and this one is not.
+Status: **partial** — Linux-host path evidenced; the Windows-native gate has been
+run and is red in two places (above); the GDK surfaces are partly answered now
+(587/587 imports bind, the user family and the storage factory respond). No tag is
+placed: the ladder's rule is that a tag marks a milestone whose criteria are all
+met, and this one is not.
 
 The evidence run: `scarab_launch --deps <memory-adapter> --deps <game-runtime> `
 `--deps <audio-shim> --deps <xcrdapi> --deps <game-input> --deps <artifacts> <title>`
@@ -235,16 +237,16 @@ bring-up directory, not a recollection.
 
 | milestone | criteria | met | % | what is missing |
 |---|---:|---:|---:|---|
-| v0.1.0 Structural | 7 | 4.5 | 64% | Windows-native `ctest` (#2); `ctest` is not green today (G4, G7, and one G5 test are red — see below), and G7 is the backend-identity gate (#1, #5) |
+| v0.1.0 Structural | 7 | 5.5 | 79% | `ctest` is not green on *either* host: Linux 15/18 (#1: G4, G7, one G5 test), Windows two reds (#2: `memory_adapter_selftest` crashes `0xC0000005`, `console_mount_selftest` fails a check). G7's identity checks pass but the gate fails with the rest (#5) |
 | v0.2.0 A title's bring-up runs | 5 | 4 | 80% | G4's fence (`the GPU never finished`) blocks the "DMA list executes a no-op workload" criterion, and G7 blocks "classified by G7 on Linux" |
 | v0.3.0 Extension surface pinned | 4 | 2.5 | 63% | the live QI audit's full list is not in evidence; signatures are confirmed from the header for the device/queue/list but not for every recovered method |
 | v0.4.0 Shader path end to end | 4 | 0.5 | 13% | the vendor disassembler is not wired as an oracle; the decode sweep is still 0 clean / 80 dirty; the chain closes for one shader in Python tooling only (`tools/phase1_close.py`), not in the C++ seam; `D3D12UploadCustomMicrocodeX` is unwired |
 | v0.5.0 Presentation and memory | 4 | 3 | 75% | no real `IDXGISwapChain` has ever been called by this layer (Wine will not give a vkd3d device one), so the present equivalences are real-but-unexercised; no documented non-60 Hz variant on the primary host |
 | v0.5.1 Texture layout oracle-verified | 3 | 3 | 100% | **met — tagged** |
 | v0.6.0 XGCreateTextureComputer | 3 | 0 | 0% | blocked on the descriptor/table semantics; not faked, by policy |
-| v0.7.0 Entry point runs through the layer | 6 | 4.5 | 75% | Windows-native gate; the known-unimplemented surface is enumerated but still changing week to week |
+| v0.7.0 Entry point runs through the layer | 6 | 5 | 83% | the native gate has been run but is not green (the two reds above); the known-unimplemented surface is enumerated but still changing week to week |
 | v1.0.0 A retail title boots and renders | 5 | 1.5 | 30% | no gameplay frames on either host; the title reaches its content pipeline and then a NULL write inside its own world-object growth (see the bring-up notes); gates not green on two hosts |
-| **ladder** | **41** | **23.5** | **57%** | measured 2026-11-30 |
+| **ladder** | **41** | **25** | **61%** | measured 2026-11-30 |
 
 What the row counts rest on, in one line each: `ctest --test-dir build` (18 gates,
 15 green at the time of measurement); the bring-up logs (16,379 presents and
@@ -254,13 +256,25 @@ bound, RPF contents opened through this layer's DStorage, then the fault);
 
 ## Where the current tree sits (2026-11-30)
 
-Between `v0.5.1` (tagged) and the rest of the ladder (untagged, partial). Two
-things moved this week and both are visible in the rows above: the retail title now
-binds every import and opens real content through this layer's own DStorage shim,
-and the audio surfaces stopped refusing (`chad`, `xapu`, the APU heap, and the
-`AcpHalCreate` command channel). Two things are red and both belong to the
-queue/list submission path: `G4_integration` and `G7_backend_identity` fail with
-`the GPU never finished (fence)` after `ExecuteCommandLists`, and one G5 test
-(`hlsl_emit`) fails on `m0` handling. Until those are green the v0.1.0 criterion
-"`ctest` green on Linux" is not met, and no further tag is placed.
+Between `v0.5.1` (tagged) and the rest of the ladder (untagged, partial). Three
+things are measured and all three are in the rows above:
+
+- **The Windows native gate has been run** (natively, Windows 11, RTX 3060,
+  2026-11-29; the report is kept outside this tree). Five of the eight executables
+  pass — `wrapper_selftest` with 19 checks and 0 failures, `integration_test`,
+  `present_adapter_selftest`, `game_runtime_selftest`, `xcrdapi_selftest` — and
+  `scarab_launch` maps the fixture and binds 40/40 imports. Two are red and are
+  real work items: `memory_adapter_selftest` **crashes** with `0xC0000005` right
+  after the physical-page mapping checks, and `console_mount_selftest` fails
+  `a console letter with no mount and no host drive is reported`. That run predates
+  the fill test and this week's shims, so it does not yet cover the fence/fill path.
+- **The retail title now binds every import and opens real content** through this
+  layer's own DStorage shim (587/587 bound, `appdata0.rpf` and `common.rpf` read as
+  real files), and the audio surfaces stopped refusing (`chad`, `xapu`, the APU heap,
+  and the `AcpHalCreate` command channel).
+- **Two gates are red on Linux** and both belong to the queue/list submission path:
+  `G4_integration` and `G7_backend_identity` fail with `the GPU never finished
+  (fence)` after `ExecuteCommandLists`, and one `G5_tools` test (`hlsl_emit`) fails
+  on `m0` handling. Until those are green the v0.1.0 criterion "`ctest` green on
+  Linux" is not met, and no further tag is placed.
 
