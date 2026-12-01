@@ -253,22 +253,24 @@ def emit_body(words, seed=None):
     output = None
     scalar_ops = 0
     mask_data = False
-    total = 1 + sum(1 for _ in rc.walk(words))
-    for idx, (i, _, fam) in enumerate(rc.walk(words), 1):
+    # Iteration comes from the control-flow walk (rc.reach), not the linear one:
+    # dead code after an unconditional branch is not part of the entry program.
+    # shader_emit.cpp moved onto the same reach through the IR in the same commit,
+    # and G16's byte parity is what proves the two moved together.
+    program = rc.reach(words)
+    total = len(program)
+    ended = False
+    for idx, (i, ln, fam) in enumerate(program, 1):
         w = words[i]
         if fam == "SOPP":
-            if w in (S_ENDPGM, PAD):
-                # The walk has to END the stream: s_endpgm, then padding only.
-                # A drifted walk also lands on s_endpgm eventually, so this is
-                # not proof of alignment -- but a stream that stops on padding,
-                # or has real instructions after its end, is definitely mis-walked
-                # and must not be emitted from.
-                if w != S_ENDPGM:
-                    raise EmitterError("the walk stopped on s_code_end padding "
-                                       "without reaching s_endpgm")
-                if any(rest != PAD for rest in words[i + 1:]):
+            if rc.sopp_opcode(w) in rc.SOPP_STOPS:
+                # s_endpgm ends the program; padding only may follow it. A stream
+                # that stops on padding, or has real instructions after its end, is
+                # mis-walked and must not be emitted from.
+                if any(rest != PAD for rest in words[i + ln:]):
                     raise EmitterError("s_endpgm is followed by non-padding words: "
                                        "the walk does not cover the stream")
+                ended = True
                 break
             if rc.sopp_opcode(w) not in SOPP_NO_EFFECT:
                 raise EmitterError("SOPP opcode 0x%x is not a no-effect op (%s) at instruction %d/%d"
@@ -376,6 +378,12 @@ def emit_body(words, seed=None):
         raise EmitterError("%s opcode 0x%x (%s) not modelled at instruction %d/%d: word 0x%08x"
                            % (fam, _opcode_of(fam, w), rc.name_of(fam, w), idx, total, w))
 
+    if not ended:
+        # The walk never reached s_endpgm: it ran into s_code_end padding or off the
+        # end of the span. Same refusal as before -- a program with no end is not one
+        # to emit from -- and shader_emit.cpp makes it on the same condition.
+        raise EmitterError("the walk stopped on s_code_end padding "
+                           "without reaching s_endpgm")
     if output is None:
         raise EmitterError("no export: the shader would write nothing")
     if mask_data:

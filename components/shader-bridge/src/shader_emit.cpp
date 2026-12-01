@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "shader_bridge.h"      // scarab_shader_unwrap (the code span)
+#include "shader_ir.h"          // the entry program by control flow (C4)
 #include "shader_isa.h"        // family / length / name, shared with the IR
 
 namespace {
@@ -351,20 +352,55 @@ Body emit_body(const std::vector<uint32_t>& in,
     bool mask_data = false;
     unsigned scalar_ops = 0;
 
+    // Iteration comes from the IR (shader_ir.h), which walks the entry program by
+    // *control flow*; this emitter used to walk the words linearly to the first
+    // s_endpgm, which carried dead code after an unconditional branch -- 10,183 of
+    // 25,321 streams differ (see docs/plans/2026-12-01-shader-translation-layer.md,
+    // C4). Every stream the IR cannot build keeps the old linear walk, so the
+    // refusal wording below is unchanged; re-sourcing those refusals from the IR is
+    // the second half of this step.
+    struct Step {
+        size_t at;
+        size_t len;
+        const char* fam;
+    };
+    std::vector<ScarabIrInst> ir_insts(words.size() + 1);
+    std::vector<ScarabIrBlock> ir_blocks(words.size() + 1);
+    ScarabIr ir{};
+    ir.insts = ir_insts.data();
+    ir.inst_capacity = ir_insts.size();
+    ir.blocks = ir_blocks.data();
+    ir.block_capacity = ir_blocks.size();
+    char ir_why[256] = {0};
+    const bool have_ir =
+        scarab_shader_ir_build(words.data(), words.size(), &ir, ir_why, sizeof(ir_why)) ==
+        SCARAB_IR_OK;
+
+    std::vector<Step> steps;
+    if (have_ir) {
+        for (size_t k = 0; k < ir.inst_count; ++k)
+            steps.push_back({ir.insts[k].offset, ir.insts[k].length,
+                             scarab_shader_ir_family_name(ir.insts[k].family_id)});
+    } else {
+        for (size_t k = 0; k < words.size();) {
+            const char* f = nullptr;
+            const size_t ln = instr_length(words.data(), words.size(), k, f);
+            steps.push_back({k, ln, f});
+            k += ln;
+        }
+    }
+
     // The instruction's ordinal, for the refusal. "instruction 412/620" is the
     // only progress signal that moves before a shader completes.
-    unsigned total = 1;
-    for (size_t k = 0; k < words.size();) {
-        const char* f = nullptr;
-        k += instr_length(words.data(), words.size(), k, f);
-        ++total;
-    }
+    const unsigned total = (unsigned)steps.size();
     unsigned idx = 0;
+    bool ended = false;
 
-    for (size_t i = 0; i < words.size();) {
+    for (const Step& step : steps) {
         ++idx;
-        const char* fam = nullptr;
-        const size_t len = instr_length(words.data(), words.size(), i, fam);
+        const size_t i = step.at;
+        const size_t len = step.len;
+        const char* fam = step.fam;
         const uint32_t w = words[i];
 
         if (!std::strcmp(fam, "SOPP")) {
@@ -375,16 +411,16 @@ Body emit_body(const std::vector<uint32_t>& in,
                 // instructions after the end, is definitely a mis-walk.
                 if (w != kEndpgm)
                     refuse("the walk stopped on s_code_end padding without reaching s_endpgm");
-                for (size_t rest = i + 1; rest < words.size(); ++rest)
+                for (size_t rest = i + len; rest < words.size(); ++rest)
                     if (words[rest] != kPad)
                         refuse("s_endpgm is followed by non-padding words: "
                                "the walk does not cover the stream");
+                ended = true;
                 break;
             }
             if (!no_effect_sopp(sopp_opcode(w)))
                 refuse("SOPP opcode 0x%x is not a no-effect op (%s) at instruction %u/%u",
                        sopp_opcode(w), name_of(fam, w).c_str(), idx, total);
-            i += len;
             continue;
         }
         if (!std::strcmp(fam, "VOP1") || !std::strcmp(fam, "VOP2") || !std::strcmp(fam, "VOP3")) {
@@ -439,7 +475,6 @@ Body emit_body(const std::vector<uint32_t>& in,
             out.lines.push_back("uint v" + std::to_string(dst) + " = " +
                                 apply_expr(entry->expr, args, nullptr) + ";");
             regs[dst] = "v" + std::to_string(dst);
-            i += len;
             continue;
         }
         if (!std::strcmp(fam, "EXP")) {
@@ -454,7 +489,6 @@ Body emit_body(const std::vector<uint32_t>& in,
             out.output = "float4(" + comps + ")";
             have_output = true;
             out.lines.push_back("// exp mrt, " + comps);
-            i += len;
             continue;
         }
         if (!std::strcmp(fam, "SOP1") || !std::strcmp(fam, "SOP2") ||
@@ -470,7 +504,7 @@ Body emit_body(const std::vector<uint32_t>& in,
                 refuse("%s at instruction %u/%u is control flow: a taken branch is not "
                        "the stream that executes", nm.c_str(), idx, total);
             const unsigned sdst = (w >> 16) & 0x7Fu;
-            if (writes_discard(sdst)) { i += len; continue; }
+            if (writes_discard(sdst)) { continue; }
             // A mask register is data here (EXEC/VCC are carried as pairs), so a
             // write to one is allowed and the scope note is emitted.
             if (sdst == 106u || sdst == 107u || sdst == 126u || sdst == 127u) mask_data = true;
@@ -478,7 +512,7 @@ Body emit_body(const std::vector<uint32_t>& in,
                 refuse("writing %s is not modelled: it is a lane mask or a non-data "
                        "register, not scalar data (%s opcode 0x%x at instruction %u/%u)",
                        special_scalar(sdst), fam, opcode_of(fam, w), idx, total);
-            if (!std::strcmp(fam, "SOPC")) { ++scalar_ops; i += len; continue; }
+            if (!std::strcmp(fam, "SOPC")) { ++scalar_ops; continue; }
             // 64-bit scalar ops are two 32-bit halves: bitwise work is per-bit, so
             // the pair carries it exactly. EXEC and VCC are the pairs at 126/127
             // and 106/107, which is what a mask write becomes here.
@@ -525,7 +559,6 @@ Body emit_body(const std::vector<uint32_t>& in,
                     }
                     if ((sdst >= 106 && sdst <= 107) || (sdst >= 126 && sdst <= 127))
                         mask_data = true;
-                    i += len;
                     continue;
                 }
             }
@@ -533,7 +566,7 @@ Body emit_body(const std::vector<uint32_t>& in,
             const bool sop1 = !std::strcmp(fam, "SOP1");
             const unsigned op = sop1 ? sop1_opcode(w) : (sop2 ? sop2_opcode(w) : sopk_opcode(w));
             const EmitOp* entry = find_op(sop1 ? kFamSop1 : (sop2 ? kFamSop2 : kFamSopk), op);
-            if (!entry) { ++scalar_ops; i += len; continue; }
+            if (!entry) { ++scalar_ops; continue; }
             uint32_t srcs[2] = {w & 0xFFu, (w >> 8) & 0xFFu};
             long long literal = -1;
             const char* imm = nullptr;
@@ -553,13 +586,18 @@ Body emit_body(const std::vector<uint32_t>& in,
             for (unsigned k = 0; k < entry->arity; ++k)
                 args.push_back(operand(srcs[k], regs, scalars, literal, kMaskData));
             scalars[sdst] = apply_expr(entry->expr, args, imm);
-            i += len;
             continue;
         }
         refuse("%s opcode 0x%x (%s) not modelled at instruction %u/%u: word 0x%08x",
                fam, opcode_of(fam, w), name_of(fam, w).c_str(), idx, total, w);
     }
 
+    if (!ended) {
+        // The walk never reached s_endpgm: it ran into s_code_end padding or off the
+        // end of the span. The same refusal as the padding case above, and
+        // tools/hlsl_emit.py makes it on the same condition.
+        refuse("the walk stopped on s_code_end padding without reaching s_endpgm");
+    }
     if (!have_output) refuse("no export: the shader would write nothing");
     if (mask_data) {
         // Honest scope: the mask is carried as a 64-bit value, but the emitted

@@ -380,29 +380,28 @@ register and the resource's lower bound / stride.
   the Python covers**; add construct-level tests for everything past it.
 - Report the new coverage number in `docs/shader-warmup.md`.
 
-**C4, step 1 (the split) — the prerequisite, found by starting it.** Doing this in
-two commits (adopt the IR for iteration, keep the operand decode; then delete it)
-is the right shape, but the first commit is **not** output-neutral and cannot be
-made so on one side. The emitter walks the words *linearly* to the first `s_endpgm`
-(`emit_body`'s counting loop and its main loop both call `instr_length`); the IR now
-walks *control flow* (C1b). Measured over the whole corpus, those two walks agree on
-**15,138 of 25,321 streams** and differ on **10,183 (40%)** — and every difference
-is one-directional: the linear walk carries instructions the entry never reaches
-(dead code after an unconditional branch), never the reverse. So adopting the IR
-drops dead code from the emitted output, which is the right fix and also a
-behaviour change on 40% of the corpus, and G16 (byte parity with
-`tools/hlsl_emit.py`) fails until both sides move — the Python reference walks
-linearly too.
-- So step 1 is a **pair**: `tools/hlsl_emit.py` moves to `rdna2_classify.reach()`
-  in the same commit as `shader_emit.cpp` moves to `scarab_shader_ir_build`. The
-  parity gate is what proves they moved together, and it must stay green across the
-  change rather than being relaxed.
-- The second commit then deletes the emitter's operand decode, using the IR's
-  `operands_decoded` fields, and G16's coverage narrows to the construct subset the
-  Python covers.
-- Naming this now is the point: a "safe, output-neutral first commit" does not
-  exist here, so the change has to be done as one reviewed step with the parity gate
-  as the tripwire.
+**C4, step 1 (the split) — LANDED 2026-12-01.** Both emitters now iterate the
+*control flow* reached from dword 0: `tools/hlsl_emit.py` on
+`rdna2_classify.reach()`, `shader_emit.cpp` on `scarab_shader_ir_build` (via a
+`Step` list so the loop body is untouched), in one commit, with G16 as the
+tripwire. Dead code after an unconditional branch is no longer emitted from.
+- The measurement that sized it, kept because it is the reason this could not be
+  done in two independent commits: the linear walk and the reached set agree on
+  **15,138 of 25,321 streams** and differ on **10,183 (40%)**, and every difference
+  is one-directional (linear carries instructions the entry never reaches, never
+  the reverse).
+- Both sides also gained the same "the walk never reached s_endpgm" refusal, on the
+  same condition, so the wording stays identical — that is what G16 compares.
+- **Green**, with an honest limit: G16 compares 250 corpus containers and reports
+  0 mismatches, but all 250 are refusals, so this proves the two moved together on
+  the *refusal* path. The emission path needs a sample that actually emits; until
+  then the walk change is unproven there.
+- Named fallback, and the rest of step 1: when the IR refuses to build, the C++
+  emitter keeps its old linear walk so the refusal wording is unchanged. That
+  fallback is the thing to delete when those refusals are re-sourced from the IR —
+  and it is the one place where the two sides can still disagree, since Python has
+  no IR to refuse with. Step 2 (deleting the emitter's operand decode) comes after
+  that.
 
 ### Phase D — validation (parallel, days) — LANDED 2026-12-01
 
