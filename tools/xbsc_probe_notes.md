@@ -76,9 +76,12 @@ mode 6): it dumps the head and follows every pointer-shaped field with
 
 Measured on `CS_BuildProjDecalTrailVertexBufferFromNodesResetVBOffset…` (176 B
 blob, 843 B of text): the object holds the text buffer (head[4] → the
-`shader main` bytes), the result kind (`0xe` in head[3]), the input size
-(head[31] = 176), pointers into the DLL's own image, and inline ASCII/UTF-16
-string fragments. **No array of per-instruction records and no offset field.**
+`shader main` bytes), the result kind (`0xe` in head[3]), pointers into the DLL's
+own image, and inline ASCII/UTF-16 string fragments. **No array of per-instruction
+records and no offset field.** An earlier reading of the same dump called head[31]
+"the input size" because it read 176 (the blob's size); a second run read a
+pointer there instead, so that field is not stable between runs — only the kind
+and the text pointer are.
 
 So for the raw-shader path the vendor hands back text and nothing else: it can
 name instructions, it cannot decide boundaries. That is why `tools/decode_reference.py`

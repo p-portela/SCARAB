@@ -40,6 +40,7 @@ typedef void  (__attribute__((cdecl)) *FnDestroy)(void*);
 static unsigned char* g_code;      // blob, with 4 KB of zero guard after it
 static u64 g_size;
 static u64 g_out;                  // storage the implementation dereferences
+static BOOL (WINAPI* g_bad)(const void*, UINT_PTR);   // IsBadReadPtr: probe, never fault
 
 static void report(const char* tag, void* h,
                    FnCode code, FnMsg msg, FnGet get_d, FnDestroy destroy) {
@@ -64,7 +65,6 @@ static void report(const char* tag, void* h,
 // offset + text pointer) the vendor becomes a boundary oracle for free. Read
 // only, and every dereference is probed first so a wild pointer prints instead
 // of faulting.
-static BOOL (WINAPI *g_bad)(const void*, UINT_PTR);
 static void dump_q(const char* tag, const void* p, int n) {
     if (!p || !g_bad || g_bad(p, (UINT_PTR)n * 8)) {
         printf("%s unreadable %p\n", tag, p);
