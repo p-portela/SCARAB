@@ -384,11 +384,15 @@ register and the resource's lower bound / stride.
 two commits (adopt the IR for iteration, keep the operand decode; then delete it)
 is the right shape, but the first commit is **not** output-neutral and cannot be
 made so on one side. The emitter walks the words *linearly* to the first `s_endpgm`
-(`emit_body`'s counting loop and its main loop both call `instr_length`); the IR
-now walks *control flow* (C1b), so for the 94-in-224 streams with unreached words
-the two see different instruction sets. Adopting the IR therefore changes what the
-emitter iterates over, and G16 (byte parity with `tools/hlsl_emit.py`) fails —
-correctly, because the Python reference still walks linearly too.
+(`emit_body`'s counting loop and its main loop both call `instr_length`); the IR now
+walks *control flow* (C1b). Measured over the whole corpus, those two walks agree on
+**15,138 of 25,321 streams** and differ on **10,183 (40%)** — and every difference
+is one-directional: the linear walk carries instructions the entry never reaches
+(dead code after an unconditional branch), never the reverse. So adopting the IR
+drops dead code from the emitted output, which is the right fix and also a
+behaviour change on 40% of the corpus, and G16 (byte parity with
+`tools/hlsl_emit.py`) fails until both sides move — the Python reference walks
+linearly too.
 - So step 1 is a **pair**: `tools/hlsl_emit.py` moves to `rdna2_classify.reach()`
   in the same commit as `shader_emit.cpp` moves to `scarab_shader_ir_build`. The
   parity gate is what proves they moved together, and it must stay green across the
