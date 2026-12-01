@@ -63,6 +63,7 @@ add_library(scarab_shader_chain STATIC
   src/shader_bridge.cpp
   src/shader_cache.cpp
   src/shader_emit.cpp
+  src/shader_record.cpp
   src/shader_dxc.cpp
   src/shader_library.cpp)
 target_include_directories(scarab_shader_chain PUBLIC "${_own_inc}"

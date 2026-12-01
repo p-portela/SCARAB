@@ -17,8 +17,11 @@
 //                  needs lives in the container, not in the payload. Coverage is
 //                  the body emitter, which models four opcode families today and
 //                  names the instruction it would need for every other shader.
-//   bindings     : refused, loudly. The synthetic console ABI record
-//                  (docs/shader-abi-notes.md) is not built yet.
+//   bindings     : the FSSM per-stage record decodes to real binding data now
+//                  (shader_record.h: root parameters and used resources, corpus-
+//                  wide, with a parity gate). scarab_shader_synthesise_bindings
+//                  still refuses: turning that data into a host contract is the
+//                  next step (docs/plans/2026-12-01-shader-translation-layer.md).
 //
 // The byte-level half (unwrap, stage, manifest) is host-independent: it touches
 // bytes, never a driver, a compiler or a GPU. The one Windows dependency is the
@@ -26,6 +29,7 @@
 // variable, nothing that needs a device.
 
 #include "shader_bridge.h"
+#include "shader_record.h"
 
 #include "shader_cache.h"
 #include "shader_dxc.h"
@@ -476,6 +480,25 @@ extern "C" int scarab_shader_binding_manifest(const void* fssm, std::size_t fssm
                   scarab_shader_stage_name(scarab_shader_stage_of(fssm, fssm_size)),
                   (std::size_t)((code_end - (code_off + kCodeSubHeaderBytes)) / 4),
                   t.marker, name);
+
+    // The per-stage record decodes to real binding counts now (shader_record.h),
+    // and the tail boundaries above stay the manifest's other half. Appended, not
+    // substituted: on a payload without a readable record (like the seam fixture)
+    // the line is exactly what it was before.
+    {
+        ScarabStageRecord recs[SCARAB_MAX_STAGE_RECORDS];
+        std::size_t n = 0;
+        char why[160];
+        if (scarab_shader_records(fssm, fssm_size, recs, SCARAB_MAX_STAGE_RECORDS,
+                                  &n, why, sizeof(why)) == SCARAB_RECORD_OK && n > 0) {
+            std::size_t used = std::strlen(out);
+            if (used + 80 < out_capacity)
+                std::snprintf(out + used, out_capacity - used,
+                              " record=%s root_entries=%u used_entries=%u",
+                              recs[0].stage, recs[0].root_param_count,
+                              recs[0].used_resource_count);
+        }
+    }
     return 0;
 }
 

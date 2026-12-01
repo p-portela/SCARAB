@@ -60,6 +60,11 @@ already in the artifact stack.
 loads `dxcompiler.dll`, compiles HLSL to a 2,908-byte blob, parses the container, and
 finds the nested `DXIL` tag with the bitcode magic at payload+24. Gate G6.
 
+The open question this leaves — whether HLSL+DXC stays the backend, given the sibling
+translator that already renders this title writes bitcode directly — is decision **D1**
+in [`plans/2026-12-01-shader-translation-layer.md`](plans/2026-12-01-shader-translation-layer.md),
+which also carries the measured comparison and the phase order for the layer.
+
 ### Version policy (to be enforced in the emitter, not assumed)
 
 | shader class | minimum target | reason |

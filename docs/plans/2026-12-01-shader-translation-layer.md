@@ -1,0 +1,371 @@
+# SCARAB shader translation layer — investigation and plan
+
+> **Supersedes** `2026-11-30-translator-in-layer.md` (deleted 2026-12-01; its
+> "what landed" table is folded into §1 and §2 below). Companion to
+> `2026-11-30-path-to-a-frame.md`, which orders *frames*, not the shader layer.
+
+> **For Hermes:** this is a PLAN with one phase already landed (§2). Nothing else
+> here has been implemented. Use subagent-driven-development only after the
+> decision points in §6 are answered.
+
+**Goal:** decide what SCARAB's shader translation layer is, and lay out the work
+that gets a console RDNA2 program translated to a PC shader the host D3D12
+runtime accepts — in the C++ layer, not in Python tooling — with the output
+choice (HLSL→DXC vs hand-written DXIL bitcode) justified rather than inherited.
+
+**Architecture today:** FSSM → RDNA2 stream → IR → **HLSL** → DXC → DXIL.
+**Architecture in the leading layer (VIctory):** FSSM → RDNA2 → SSA IR →
+EXEC structurisation → resource tracing → **hand-written DXIL bitcode** (no DXC
+at runtime; DXC only as a test-time validator).
+
+**Tech stack:** C++17 (LLVM-mingw cross-build), Python 3 tooling, CMake/CTest,
+Wine for the Windows gates.
+
+**Method:** read-only inspection of this tree at commit `26e48a4` and of
+`~/Documents/gta6/VIctory` (GPL-3.0) at its `main`. Every number below is
+measured from a named file or a run, not recalled.
+
+---
+
+## 1. Where SCARAB is today (measured)
+
+| stage | where | state |
+|---|---|---|
+| FSSM → RDNA2 span | `components/shader-bridge/src/shader_bridge.cpp`, `fssm_to_rdna2.py` | done, 25,321/25,321 |
+| RDNA2 → IR (decode) | Python `rdna2_classify.py` (580 L) + `gfx10_vop3.py` (235 L); C++ port in `src/shader_emit.cpp` (897 L) | done; 100% corpus decode (`docs/isa/decoder-gap.md`) |
+| IR → HLSL | `tools/hlsl_emit.py` (645 L), `emit_ops.py` (185 L), `generated/isa_names.inc` | **4 opcode families**; everything else refuses by name |
+| HLSL → DXIL | `src/shader_dxc.cpp` (225 L) via `dxcompiler.dll` in-process | works; gate G6 |
+| bindings | `scarab_shader_synthesise_bindings` (`include/shader_bridge.h:79`) | **refused** — "the biggest single unknown" |
+| interface oracle | ISG1/OSG1/PSV0/SFI0 parse (25,889 rows, 0 failures) | done, GPU-free |
+| boot pass + cache | `src/shader_warmup.cpp`, `src/shader_cache.cpp`; `docs/shader-warmup.md` | works; caches 25,321 entries |
+| seam | `scarab_shader_translate` (`shader_bridge.h:72`) | container in, DXIL out; returns refusal for all but 306 |
+
+**Coverage today: 306 of 25,321 programs translate.** The warm-up's class split
+is `vs 1652 / ps 10619 / gs 195 / cs 2541 / ms 8244` — so the dominant class is
+**mesh**, and the emitter currently covers none of it.
+
+**What the refusals say** (from a real title run, build `e39d35b`):
+`code 12 ×25,311` — "the IR → HLSL emitter does not model an instruction in this
+shader yet"; `code 13 ×10` — "the compiler produced no container from the emitted
+HLSL". So the layer currently dies at the emitter, not at DXC.
+
+**The pipeline is missing a middle, not a back end.** The decode produces
+per-instruction records; there is no SSA IR, no CFG structurisation, no EXEC
+handling, and no resource/descriptor tracing. That is why the emitter refuses:
+it is being asked to translate masked, control-flow-bearing, descriptor-reading
+machine code straight to HLSL text.
+
+## 2. Landed (2026-12-01) — Phase A1, A2, B1, B2
+
+- `tools/fssm_record.py` — the FSSM per-stage record decoder, the reference.
+  Corpus: **25,889 payloads, 0 failures**; stage split
+  `cs 2682 / es 195 / gs 195 / ms 8765 / ps 12056 / vs 1996`.
+- The record layout is now **measured, not inferred**. The root-layout table holds
+  one entry per *immediate sampler* as well as one per root parameter, so counts
+  run into the hundreds (corpus maxima: **310 root entries, 109 used**). A fixed
+  in-record array truncated them — it did, at 64, for 22,055 records — and the
+  parity gate caught it on its first run.
+- `components/shader-bridge/include/shader_record.h` +
+  `src/shader_record.cpp` — the C++ decoder in the layer: `scarab_shader_records`
+  (metadata and counts) plus `scarab_shader_root_params` /
+  `scarab_shader_used_resources` accessors. No fixed arrays, nothing on the
+  caller's stack, a count past the caller's buffer refused by name.
+- `tests/shader_record_test.cpp` — **gate G21**: builds its own payloads, asserts
+  every field, a 300-entry table (the case that would have caught the truncation),
+  and nine malformed payloads, each refused by name.
+- `tests/fssm_record_parity.py` — **gate G22**: diffs the C++ decoder against the
+  Python reference over a 64-payload corpus sample, in the same bytes. Verified to
+  fail on a one-field offset drift before being trusted.
+- `scarab_shader_binding_manifest` reports the decoded record counts now (appended;
+  the tail boundaries it already reported are unchanged).
+
+Still open in Phase B: turning that data into a host contract
+(`scarab_shader_synthesise_bindings`), which is Phase B3 below.
+
+## 3. What VIctory does (the leading layer), measured
+
+VIctory runs this same title (GTA VI, Xbox Series X|S) natively on Windows today.
+Its shader crate is `~/Documents/gta6/VIctory/crates/victory-shader` — ~48,000
+lines of Rust:
+
+| file | lines | role |
+|---|---|---|
+| `src/gfx10/{mod,fields,opcodes,sp3}.rs` | 3,616 | GFX10 decode: instructions found by **following control flow from offset 0**, not a linear sweep (compilers put constant tables in the code region) |
+| `src/ir.rs` | 1,481 | one-to-one **SSA** IR: every machine instruction is one `Inst`; SCC/M0/**EXEC** made explicit implicit operands; a VGPR write also reads its old value (lanes masked off keep it) |
+| `src/structure.rs` | 1,941 | **removes EXEC**: lane masks → per-lane booleans, wave-wide mask tests → per-lane branches; a path-sensitive pass proves where EXEC holds, what it cannot prove stays as a per-lane guard |
+| `src/range.rs` | 475 | bounds `v_movrel*` register-relative moves on the per-lane form |
+| `src/resource.rs` | 3,899 | traces **every descriptor and scalar memory address back to the root parameter** it comes from (table, heap, root descriptor, constant) |
+| `src/native.rs` | 1,321 | the **FSSM record layout**, including the root-layout and used-resource tables that give `resource.rs` its input |
+| `src/emit/lower.rs` | 12,211 | IR → DXIL lowering (the bulk) |
+| `src/emit/bitcode.rs` | 1,667 | **writes LLVM bitcode by hand** |
+| `src/emit/container.rs` | 443 | assembles the PC container (SFI0/ISG1/OSG1/PSV0/DXIL + container hash), "as validator version 1.6 lays them out" |
+| `src/emit/validator.rs` | — | `IDxcValidator` from `dxil.dll`, **tests only**, skipped when absent |
+| `src/emit/{wave,sampler,rect,bvh,host,shader}.rs` | — | wave intrinsics, samplers, rectangle-GS, RT/BVH, and the host binding contract |
+
+Key measured facts:
+
+- **No HLSL, no DXC at runtime.** The emitter writes bitcode itself;
+  `dxil.dll` is loaded only by tests to validate (`src/emit/validator.rs:1-6`).
+- **Bindings are recovered from the FSSM record, not the PSO.** `native.rs` gives
+  the record header (`RECORD_LAYOUT = 0x28`, `RECORD_USED = 0x30`, counts at
+  `0x38`, 20-byte entries) — root type, table offset, user SGPRs, base register,
+  first user-data dword, root slot; used-resource entries add resource type,
+  lower bound, stride, descriptor dwords. The host contract (`emit/mod.rs:7-121`)
+  is: user data at `b0 space 0`, descriptors through **SM 6.6
+  `ResourceDescriptorHeap[]`/`SamplerDescriptorHeap[]` at the console's own
+  descriptor index**, root CBVs/SRVs/UAVs as root descriptors, and title memory
+  through a page table.
+- **Cache identity is a source hash.** `build.rs` hashes the translator's
+  sources + manifest + `Cargo.lock` + the compiler version into
+  `VICTORY_SHADER_SOURCE_HASH`; translations key on it, so a changed translator
+  never serves an old translation.
+- **Coverage: all menus; the world is "all but under 300 of 24,387 programs".**
+  Named remaining gaps: merged geometry stages (195), some 64-lane-wave compute.
+  Ray-traced shadows/indirect light are *not built* (structures never built), so
+  the RT class is unproven there too.
+
+## 4. The comparison
+
+| axis | SCARAB | VIctory | matters because |
+|---|---|---|---|
+| output | HLSL → DXC → DXIL | hand-written DXIL bitcode | runtime dependency + packaging/licence vs ~1.7k lines of bitcode writer |
+| runtime compiler | `dxcompiler.dll` **in-process** | none | VIctory ships no compiler |
+| decode | linear walk from span start; 100% corpus | control-flow walk from offset 0 | compilers put data in the code region — SCARAB's walk is fitted, not exact |
+| IR | none (per-instruction records → HLSL) | SSA, one inst per machine inst | every later stage needs it |
+| EXEC / lane masks | **not modelled** | `structure.rs`: masks → per-lane bools | without it, any masked/control-flow shader cannot translate |
+| bindings | **refused** | traced from the FSSM root-layout/used-resource tables | the stated biggest unknown is already solved next door, on the same format |
+| interface oracle | ISG1/OSG1 comparison vs DXC (**free, GPU-less**) | container written to validator-1.6 layout + `IDxcValidator` at test time | SCARAB's oracle is why HLSL was chosen; VIctory's is a test-time validator |
+| validation | "no validation layer on this host" | `dxil.dll` + execute on GPU/WARP | a real gate beats a refusal |
+| cache key | payload hash + integer version | payload hash + translator **source hash** | a translator change must not serve stale output |
+| coverage (this title) | 306 / 25,321 | ~24,100 / 24,387 | the whole point |
+| language/size | C++17, ~5.5k lines in shader-bridge | Rust, ~48k lines in the shader crate | porting cost is real; the *shape* is still portable |
+
+### The three divergences that actually matter
+
+1. **The middle of the pipeline, not the back end.** ~90% of VIctory's shader
+   lines are IR + structure + range + resource + lower — output-agnostic stages
+   SCARAB does not have. The HLSL-vs-bitcode question is real but it is *not*
+   the long pole; adding the middle is.
+2. **Bindings are a solved, portable problem.** SCARAB calls
+   `scarab_shader_synthesise_bindings` "the biggest single unknown"; `native.rs`
+   documents the exact FSSM tables that answer it, and `resource.rs` shows the
+   tracing. Both repos are GPL-3.0, so this is a port with attribution, not a
+   reverse-engineering project.
+3. **SCARAB's HLSL rationale is still true, and narrower than it looks.** The
+   free GPU-less interface oracle (ROADMAP §0) is a genuine advantage HLSL buys.
+   But it validates the *signature*, not the body — and the body is where the
+   306/25,321 lives. So the rationale justifies HLSL as the *near-term* emitter;
+   it does not by itself justify HLSL as the *final* backend.
+
+## 5. What this changes
+
+- Stop treating bindings as an open research question; it is a bounded port of a
+  documented layout (§7 Phase B).
+- Add the missing IR/structure stages **before** growing the HLSL emitter. The
+  emitter's coverage treadmill is a symptom of translating the wrong
+  representation.
+- Keep HLSL+DXC as the emitter for the near term (it preserves the interface
+  oracle, G6 and G16), and make the *backend* an explicit decision gated on a
+  measurement, not on taste (§5).
+- Adopt a translator source hash for the cache, mirroring `build.rs`.
+- Adopt a test-time DXIL validator (`dxil.dll`) so emitted output is checked, not
+  assumed.
+
+## 6. Decision points (answer these first)
+
+**D1 — backend.** HLSL+DXC vs hand-written bitcode vs keep both.
+*Recommendation:* keep HLSL+DXC through the milestones that need *a* frame
+(docs/plans/2026-11-30-path-to-a-frame.md F3b), and **defer** the bitcode
+decision until the middle stages exist, because the middle is backend-agnostic.
+Decide with a measurement: translate the same N programs both ways and compare
+host acceptance + ISG1/OSG1 agreement + bytes. The one thing that would force the
+decision *early* is the licence/packaging of shipping `dxcompiler.dll`, which is
+already flagged in decision D1 below.
+
+**D2 — bindings model.** Adopt VIctory's: user data at `b0 space 0`, descriptors
+via SM 6.6 `ResourceDescriptorHeap[]`/`SamplerDescriptorHeap[]` at the console's
+descriptor index.
+*Recommendation:* yes. It keeps the console's descriptor order, needs no per-draw
+copy, and is already proven on this title.
+
+**D3 — port vs clean-room.** Both repos are GPL-3.0(-only); VIctory is already
+cited as a sibling for recovered ABI (`docs/plans/2026-11-21-...md` §3, AGENTS §3).
+*Recommendation:* port the *layouts and algorithms* (native record, resource
+tracing, EXEC structurisation) with explicit attribution, and keep SCARAB's own
+gate discipline (byte-parity to Python where a reference exists; construct-level
+tests where it does not). Do **not** adopt VIctory's Rust tree wholesale.
+
+**D4 — IR shape.** Adopt the SSA IR with explicit EXEC/M0/SCC and a
+structurisation pass, rather than emitting HLSL from raw decode.
+*Recommendation:* yes — this is the load-bearing change.
+
+## 7. Plan (ordered; each phase ends in a gate and a commit)
+
+Estimates assume one implementer at the depth the rest of this tree is built to.
+
+### Phase A — pin the target model (days)
+
+**Task A1: write `docs/shader-translation-layer.md` recording §4–§6's decisions.**
+- Files: create `scarab/docs/shader-translation-layer.md`; link it from
+  `docs/ROADMAP.md` §0 and `components/shader-bridge/README.md`.
+- Gate: none (doc); verify links resolve.
+
+**Task A2: make the refusal distribution a first-class, queryable artefact.**
+- Files: `tools/emit_depth.py` (exists) — extend to emit a per-opcode histogram of
+  the *first* refusal, so "what to implement next" is a number, not a guess.
+- Gate: a command that prints the top-20 blocking opcodes over the corpus.
+- Verify: `python3 tools/emit_depth.py --corpus $SCARAB_ARTIFACTS/shaders --top 20`.
+
+### Phase B — bindings (`scarab_shader_synthesise_bindings`) (1–2 weeks)
+
+**Task B1: port the FSSM record header** (`native.rs:74-136`, `:163-195`) to C++.
+- Files: new `components/shader-bridge/src/shader_record.cpp` +
+  `include/shader_record.h`; test `tests/shader_record_test.cpp`.
+- Gate (new, G21): parse the record header for all 25,321 payloads; assert the
+  root-layout and used-resource counts are consistent with the record size, and
+  that stages/`wave64`/`vgprs` are recovered for every payload.
+- Verify: `ctest --test-dir build -R G21 --output-on-failure`.
+
+**Task B2: emit the binding manifest** from the root-layout + used-resource tables.
+- Files: extend `SrtManifest` in `include/shader_bridge.h`;
+  `scarab_shader_binding_manifest` returns the decoded entries, not just lengths.
+- Gate: extend G21 to assert a sampled program's root parameters match the
+  console's `ISG1`/`OSG1` cross-check where both describe the same resource.
+
+**Task B3: synthesise the host contract** (D2) for a shader that reads a buffer.
+- Files: `scarab_shader_synthesise_bindings` in `src/shader_bridge.cpp`.
+- Gate: a program that reads a root CBV and a heap descriptor translates and the
+  host device creates its pipeline (extend G6's host path / a new G22).
+
+### Phase C — the middle: IR, structurisation, resources (4–6 weeks)
+
+**Task C1: C++ SSA IR.** One `Inst` per machine instruction; explicit SCC/M0/EXEC;
+VGPR write reads old value.
+- Files: new `components/shader-bridge/src/shader_ir.cpp` + `include/shader_ir.h`.
+- Reference: `VIctory/.../ir.rs`.
+- Gate (G23): for 250 corpus streams, the IR has exactly one instruction per
+  decoded machine instruction (no fusion, no drop) — a structural invariant, not
+  a byte-parity.
+- Verify: `ctest -R G23`.
+
+**Task C2: structurisation (remove EXEC).** Masks → per-lane booleans; wave-wide
+mask tests → per-lane branches; keep a guard where EXEC cannot be proven.
+- Files: new `components/shader-bridge/src/shader_structure.cpp`.
+- Reference: `VIctory/.../structure.rs`.
+- Gate (G24): each structured program is reducible and every vector instruction's
+  guard is either proven-true or an explicit per-lane `if`.
+- **This is the gate that unlocks the majority of the refusals.**
+
+**Task C3: resource tracing.** Descriptor/scalar-address → root parameter.
+- Files: new `components/shader-bridge/src/shader_resource.cpp`.
+- Reference: `VIctory/.../resource.rs`.
+- Gate (G25): every descriptor a sampled program reads resolves to a root
+  parameter or is refused by name.
+
+**Task C4: re-point the HLSL emitter at the IR**, not the raw decode.
+- Files: `src/shader_emit.cpp`; keep G16 (byte-parity to `tools/hlsl_emit.py`)
+  **only for the construct subset the Python covers**; add construct-level tests
+  (`tests/shader_emit_tests.cpp`) for everything past it.
+- Gate: G16 still green for the subset; new G26 construct tests green.
+- Report the new coverage number in `docs/shader-warmup.md`.
+
+### Phase D — validation (parallel, days)
+
+**Task D1: validate emitted DXIL at test time with `dxil.dll`** (as VIctory does).
+- Files: extend `src/dxc_emit_test.cpp` / a new `tests/dxil_validate.cpp`.
+- Gate: G6 additionally asserts `IDxcValidator` accepts the blob; **skip 77** when
+  `dxil.dll` is absent (do not report a pass that did not run).
+
+### Phase E — cache identity (days)
+
+**Task E1: hash the translator sources at build time**, mirroring `build.rs`.
+- Files: `tools/gen_build_info.py` (extend, or a sibling
+  `tools/gen_translator_hash.py`) + the CMake wiring already added at `26e48a4`;
+  feed the hash into the cache header (`src/shader_cache.cpp`).
+- Gate: a translator source change changes the cache key and invalidates old
+  entries (assert two builds differ / an old cache is refused by name).
+
+### Phase F — the dominant class and the tail (open-ended)
+
+Ordered by corpus weight, not by interest:
+1. **Mesh / amplification (8,244)** — VIctory has 195 merged-geometry programs
+   still open; mesh is where the volume is.
+2. Merged geometry stages (HS/DS/GS as one program).
+3. **RT / ray queries (1,017)** — ROADMAP §3 flags these as the high risk
+   (console-only XDXR intrinsics); classify before investing either way.
+4. 64-lane-wave compute (host must support it, else refuse by name).
+
+## 8. Files likely to change
+
+- Create: `components/shader-bridge/src/{shader_record,shader_ir,shader_structure,shader_resource}.cpp`,
+  matching `include/` headers; `docs/shader-translation-layer.md`;
+  `tests/{shader_record_test,shader_emit_tests,dxil_validate}.cpp`.
+- Modify: `components/shader-bridge/src/{shader_emit,shader_bridge,shader_cache,shader_dxc}.cpp`,
+  `include/shader_bridge.h`, `components/shader-bridge/CMakeLists.txt`,
+  `tests/CMakeLists.txt`, `docs/{ROADMAP,MILESTONES,shader-warmup,shader-abi-notes}.md`,
+  `tools/{emit_depth,hlsl_emit}.py`.
+- Reference only (do not copy wholesale): `~/Documents/gta6/VIctory/crates/victory-shader/**`.
+
+## 9. Tests / validation
+
+- Existing to keep green: **G6** (HLSL→DXIL contract), **G15** (warm-up/cache),
+  **G16** (C++↔Python emitter parity), **G17** (decode vs reference).
+- New: **G21** record/bindings, **G22** bound-shader pipeline, **G23** IR shape,
+  **G24** structurisation, **G25** resource tracing, **G26** emitter constructs,
+  plus a test-time **DXIL validator** gate.
+- Every gate asserts *what* resolved, never just *that* something did
+  (AGENTS §5); anything that cannot run exits **77**, never 0.
+- Host execution: extend the `d3d12_xs` triangle path (`path-to-a-frame.md` F1) to
+  run translated shaders on the host device + WARP, as VIctory does.
+
+## 10. Risks, tradeoffs, open questions
+
+| risk | impact | mitigation |
+|---|---|---|
+| Porting 12k-line `lower.rs` by hand in C++ | months, drift | port the *shape*; gate each stage structurally; do not chase byte-parity past the Python reference |
+| `dxcompiler.dll` at runtime | packaging + licence on a player's machine | keep as near-term only; the bitcode decision (D1) is the exit |
+| Bindings layout differs for merged/mesh stages | the dominant class stays blocked | `native.rs` notes merged stages use another layout ("not read"); measure it early with the vendor disassembler oracle |
+| ray tracing (1,017) | may be untranslatable as-is | classify ISA against standard DXR intrinsics **before** building (§Phase F3, ROADMAP §4) |
+| Host wave size (needs 64-lane waves for some compute) | draws silently wrong | declare `WaveSize` and refuse on an unsupporting device (VIctory's rule) |
+| SCARAB's walk is a fitted linear walk, not control-flow | decodes data as instructions | the control-flow walk in `gfx10/mod.rs` is a candidate port for Phase C |
+
+**Open questions**
+
+1. **Which runtime call carries the FSSM bytes?** SCARAB's ABI notes say
+   `D3D12UploadCustomMicrocodeX` is "scheduler microcode, not obviously the shader
+   path". VIctory translates at **pipeline creation** from the bytes the title
+   passes. Re-plan the runtime hook around that measurement; until then the seam
+   is warm-up/cache only.
+2. **Do we ship a cache or a compiler?** Path-to-a-frame F3b says ship a populated
+   cache for the title's frame; Phase B–C make a compiler possible. Decide when
+   Phase C lands.
+3. **Licence text.** Confirm both LICENSE files are GPL-3.0 (VIctory's is the
+   GPL-3.0 text; SCARAB's headers say `GPL-3.0-only`) and record the attribution
+   requirement in `NOTICE.md` before any ported code lands.
+4. **Is `native.rs`'s record layout complete?** It marks the merged-stage layout
+   and XDAT kinds `0x0e`/`0x10`/`0x12` as "not decoded yet" — treat those as
+   first-class work items, not trivia.
+
+## 11. Attribution
+
+Anything ported from VIctory (GPL-3.0) must be attributed in `NOTICE.md` and the
+file header, per AGENTS §6 (public repo: state what is not ours). Layouts and
+algorithms recovered independently do not require it, but citing the sibling is
+honest and cheap.
+
+## Reproduce this investigation
+
+```
+cd ~/Documents/gta6/scarab
+sed -n '1,75p' docs/ROADMAP.md                     # the HLSL-vs-bitcode rationale
+sed -n '1,110p' docs/plans/2026-11-30-path-to-a-frame.md
+wc -l components/shader-bridge/src/*.cpp tools/hlsl_emit.py
+
+cd ~/Documents/gta6/VIctory/crates/victory-shader
+find src -name '*.rs' -exec wc -l {} + | sort -n | tail -20
+sed -n '1,120p' src/emit/mod.rs                    # the host binding contract
+sed -n '70,200p' src/native.rs                     # the FSSM record layout
+sed -n '1,60p'  src/ir.rs src/structure.rs src/gfx10/mod.rs
+sed -n '1,20p'  src/emit/validator.rs              # DXC is tests-only
+sed -n '1,40p'  build.rs                           # source-hash cache key
+```

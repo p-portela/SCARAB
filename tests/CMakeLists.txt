@@ -354,3 +354,27 @@ set_tests_properties(G20_build_identity PROPERTIES
   SKIP_RETURN_CODE 77
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:scarab_launch>")
 
+# ---------------------------------------------------------------------------
+# G21 / G22: the FSSM per-stage record -- the code span, and the root parameters
+# and used resources that say where a console shader's bindings arrive. G21 builds
+# its own payloads and asserts every malformed one is refused by name; G22 diffs
+# the C++ decoder against the Python reference (tools/fssm_record.py) over the
+# corpus, so a port that drifts a field offset fails instead of passing quietly.
+# ---------------------------------------------------------------------------
+add_executable(shader_record_test "${_t}/shader_record_test.cpp")
+target_link_libraries(shader_record_test PRIVATE scarab_shader_chain kernel32)
+scarab_configure_exe(shader_record_test)
+
+add_test(NAME G21_shader_record
+  COMMAND ${_launch} "$<TARGET_FILE:shader_record_test>")
+set_tests_properties(G21_shader_record PROPERTIES
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_record_test>")
+
+add_test(NAME G22_record_parity
+  COMMAND "${SCARAB_PYTHON}" "${_t}/fssm_record_parity.py" "${_launch}"
+          "$<TARGET_FILE:shader_record_test>" "${SCARAB_ARTIFACTS}/shaders")
+set_tests_properties(G22_record_parity PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 600
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_record_test>")
+

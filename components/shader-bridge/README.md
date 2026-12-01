@@ -61,6 +61,12 @@ so any shader that reads buffers or images needs an SRT/BDA equivalent synthesis
 a PC runtime will accept it. See `../../docs/shader-abi-notes.md`. This is why
 `shader_bridge.h` exposes `scarab_shader_synthesise_bindings` separately from translation.
 
+The console side of that is decoded now: the FSSM per-stage record carries the
+root-layout and used-resource tables (`include/shader_record.h`, gates G21/G22,
+25,889/25,889 payloads). What `scarab_shader_synthesise_bindings` still owes is the
+**host** contract on top of that data — see
+`../../docs/plans/2026-12-01-shader-translation-layer.md` §7 Phase B3.
+
 ## A free oracle
 
 `xbsc_xs.dll` — the console shader compiler in the vendor stack — also exports

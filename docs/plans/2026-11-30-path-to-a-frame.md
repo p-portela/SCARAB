@@ -174,7 +174,7 @@ should be a small shim, not an architecture.
    for exactly those payloads.
 
 Only after F3b does the coverage treadmill in
-`docs/plans/2026-11-30-translator-in-layer.md` (4–6 weeks) become the thing
+`docs/plans/2026-12-01-shader-translation-layer.md` (4–6 weeks) become the thing
 that stands between "a frame" and "a game".
 
 ## What not to do

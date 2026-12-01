@@ -1,5 +1,15 @@
 # Scarlett (Scarlett) D3D12 shader ABI vs PS5 — notes for reusing the upstream shader recompiler
 
+> **Resolved (2026-12-01):** the FSSM payload carries the binding contract itself —
+> one 0x54-byte record per stage, with a **root-layout table** and a
+> **used-resource table**. It is decoded now: `tools/fssm_record.py`,
+> `components/shader-bridge/include/shader_record.h`, gates G21/G22, and
+> 25,889/25,889 corpus payloads parse. So the user-SGPR/user-data question below
+> (Q1's "hardest item") is **measured**, not open. Details in
+> `docs/plans/2026-12-01-shader-translation-layer.md` §2. What remains is the
+> D3D12 **host** contract (which heap index / user-data dword the host fills), not
+> the console layout.
+
 **Question.** We hold the target title (Scarlett) shader microcode in the publisher's `FSSM` container:
 raw AMD RDNA2 / gfx10 GPU machine code (verified: `s_endpgm` in 25,782/25,782 blobs, see
 `docs/fssm-analysis.md`). We want to reuse the upstream shader recompiler — a PS5 (gfx1013, RDNA2) **RDNA2 → SPIR-V**
