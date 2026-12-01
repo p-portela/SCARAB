@@ -51,12 +51,20 @@ The gap is **not** the ISA; it is the binding/argument plumbing (ABI notes item 
   push-constant layout to the D3D12 root-signature + payload model. The ISA
   traversal itself needs no new work.
 
-**Everything mesh is blocked on the same two open items as the rest of the
-pipeline**: a stream must decode before any of it can run — the gfx1013 decoder
-rejects RDNA2 VOP3 source modifiers in ~every shader
-(`docs/isa/decoder-gap.md`), and the boundary model is not fitted
-(`docs/isa/shader-isa-notes.md` sections 4–5). Nothing mesh-specific can be
-verified until a decode exists.
+**One of the two blockers this note was written against is now closed; the other
+is not.** The boundary model is fitted and gated: the IR agrees with the
+independent Python model instruction for instruction over the corpus, lengths
+included (gate G24), and the walk agrees boundary-for-boundary with VIctory's
+reference decoder (gate G17). SCARAB's own decode of a stream no longer stops on
+RDNA2 VOP3 source modifiers — that class is measured by
+`tools/decode_coverage.py` and decoded unconditionally, as the working reference
+does.
+
+What still blocks mesh is the **vendor recompiler**: the upstream gfx1013 path
+rejects RDNA2 VOP3 source modifiers in ~every shader (`docs/isa/decoder-gap.md`),
+so nothing downstream of it runs on a real shader yet. That is a different
+decoder from this repo's own. Mesh argument plumbing (above) is the second,
+independent blocker, and it is Phase B3's host contract.
 
 **Unverified and to be treated as such:** the console D3D12 user-SGPR slot layout
 for mesh/amplification stages (ABI notes Q5) — the console SDK pages are

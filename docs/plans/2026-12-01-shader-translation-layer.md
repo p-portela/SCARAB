@@ -340,15 +340,37 @@ second field.
   cache on disk carries that value, and the stale-version refusal already proves a
   mismatched cache is refused by name. Green (2026-12-01).
 
-### Phase F — the dominant class and the tail (open-ended)
+### Phase F — the dominant class and the tail — CLASSIFIED (2026-12-01)
 
-Ordered by corpus weight, not by interest:
-1. **Mesh / amplification (8,244)** — VIctory has 195 merged-geometry programs
-   still open; mesh is where the volume is.
-2. Merged geometry stages (HS/DS/GS as one program).
-3. **RT / ray queries (1,017)** — ROADMAP §3 flags these as the high risk
-   (console-only XDXR intrinsics); classify before investing either way.
-4. 64-lane-wave compute (host must support it, else refuse by name).
+The classification this phase asked for is done, measured and documented; the
+implementation is not, and its blockers are named rather than assumed.
+
+| class | measured | where |
+|---|---|---|
+| mesh / amplification | **8,420 streams (33.3%)** | `docs/isa/mesh-coverage.md` |
+| RT / ray queries | **64 streams (0.25%)**, not 1,017 | `docs/isa/rt-classification.md` |
+| merged geometry stages | 195 streams | mesh-coverage.md |
+| 64-lane-wave compute | not yet counted | open |
+
+Two corrections this measurement forces on the ordering below:
+
+1. **RT is not the high risk.** ROADMAP §3's "1,017 untranslatable RT shaders"
+   does not survive measuring: 64 streams contain ray ISA, the ray surface is two
+   standard RDNA2 image ops (`image_bvh_intersect_ray`, `image_bvh64_intersect_ray`)
+   that the recompiler already classifies as a ray query, and the ~1,000 shaders
+   named for RT are ordinary compute. What remains is semantic (matching the DXR
+   ray-query model), and it is not a reason to fund RT ahead of mesh.
+2. **Mesh is blocked on the ABI, not the ISA.** Mesh uses ordinary RDNA2 (LDS
+   payload, `s_barrier`, `s_sendmsg`). What it needs is the mesh *argument*
+   plumbing moved off the PS5 push-constant layout onto the D3D12 root signature +
+   `DispatchMesh`/`GetMeshPayload()` — i.e. the B3 host contract. The decode
+   blocker this note was written against the IS closed (gates G17/G24); the vendor
+   recompiler's own gfx1013 gap is not.
+
+So the volume is still mesh, and mesh now depends on B3 + C rather than on the
+corpus being classified. The 195 merged-geometry programs are one program per
+stage group (VIctory's `MeshConfiguration`), and 64-lane-wave compute must be
+counted before the host is asked to support it.
 
 ## 8. Files likely to change
 
