@@ -406,3 +406,27 @@ set_tests_properties(G24_ir_corpus PROPERTIES
   TIMEOUT 600
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_ir_test>")
 
+# ---------------------------------------------------------------------------
+# G26: resource tracing -- each descriptor a shader reads, joined to the root
+# parameter that carries it (Phase C3). The join key (root_slot plus root_type,
+# because several entries share a slot) is measured, not assumed; the C++ half
+# builds its own payloads and asserts the rule, and the corpus half asserts that
+# every used resource in a corpus sample resolves.
+# ---------------------------------------------------------------------------
+add_executable(shader_resource_test "${_t}/shader_resource_test.cpp")
+target_link_libraries(shader_resource_test PRIVATE scarab_shader_chain kernel32)
+scarab_configure_exe(shader_resource_test)
+
+add_test(NAME G26_resource_trace
+  COMMAND ${_launch} "$<TARGET_FILE:shader_resource_test>")
+set_tests_properties(G26_resource_trace PROPERTIES
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_resource_test>")
+
+add_test(NAME G26_resource_corpus
+  COMMAND "${SCARAB_PYTHON}" "${_t}/shader_resource_check.py" "${_launch}"
+          "$<TARGET_FILE:shader_resource_test>" "${SCARAB_ARTIFACTS}/shaders")
+set_tests_properties(G26_resource_corpus PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 600
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_resource_test>")
+

@@ -299,12 +299,23 @@ mask tests → per-lane branches; keep a guard where EXEC cannot be proven.
   guard is either proven-true or an explicit per-lane `if`.
 - **This is the gate that unlocks the majority of the refusals.**
 
-**C3: resource tracing.** Descriptor/scalar-address → root parameter.
-- Files: new `components/shader-bridge/src/shader_resource.cpp`.
-- Reference: `VIctory/.../resource.rs`; the record tables it needs are decoded
-  (`shader_record.h`, Phase B).
-- Gate (G26): every descriptor a sampled program reads resolves to a root
-  parameter or is refused by name.
+**C3 (landed 2026-12-01): resource tracing.** `shader_resource.{h,cpp}` joins the
+record's used-resource table to its root-layout table, so each descriptor a shader
+reads becomes a binding that carries both sides: the root parameter's shader
+register and the resource's lower bound / stride.
+- The join key is **measured, not ported**: a used resource resolves to the root
+  parameters whose `root_slot` equals its own *where one of them agrees on
+  `root_type`* — several layout entries share a slot by design (a descriptor table
+  plus its immediate samplers), so the rule is "some entry at that slot carries
+  this type", never "the entry at that index". Measured over 3,000 payloads:
+  106,328 of 106,328 used resources resolve this way. VIctory's `resource.rs` was
+  **not** consulted for this — the corpus decided it.
+- Gate: **G26** in two halves. `shader_resource_test.cpp` builds its own payloads
+  and pins the rule (including the shared-slot case and the unmatched-descriptor
+  refusal, which names the slot); `shader_resource_check.py` asserts over a corpus
+  sample that every used resource resolves and refuses to pass if the sample read
+  no descriptors at all. Green (2026-12-01): 300 payloads, all 4,846 used
+  resources resolved.
 
 **C4: re-point the HLSL emitter at the IR**, not the raw decode.
 - Files: `src/shader_emit.cpp`; the emitter's own operand decoding and its
