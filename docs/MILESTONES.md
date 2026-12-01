@@ -92,11 +92,23 @@ Exit criteria
 1. The vendor disassembler is callable and used as an **oracle**: its output is ground
    truth for instruction boundaries.
 2. Decode sweep over the full supplied corpus: 100% of streams decode with no alignment
-   failure (today: 0 clean / 80 dirty on the sample).
+   failure. Measured 2026-12-01: boundary-identical to the reference decoder on
+   25,321 of 25,321 streams (gate G17); 24,928 of them (98.4%) also walk clean by
+   our own rules. The "0 clean / 80 dirty" once here was an obsolete metric
+   (`count_match`, retired in `docs/isa/shader-isa-notes.md` §7), not alignment.
 3. FSSM → RDNA2 → **DXIL** end to end: a real blob in, a valid `DXBC`/`DXIL` container
    out, verified part-by-part (extend G6 from "emitter works" to "our IR round-trips").
 4. `D3D12UploadCustomMicrocodeX` wired to that chain, with the console microcode path
    exercised by a test.
+
+Status (2026-12-01): **partial, 1.5 of 4** — measured, not estimated.
+
+| # | criterion | status |
+|---|---|---|
+| 1 | Vendor disassembler callable + used as the boundary oracle | **half.** Callable is proven by execution: `tools/xbsc_probe.c` → `xbsc_corpus.sh` disassembles all 25,321 streams with no fault, and its names are what our tables use. But its output **cannot decide boundaries**: the text carries no offsets, and probe 6 shows the result object holds no per-instruction records either (`tools/xbsc_probe_notes.md`). Boundaries are decided by `tools/decode_reference.py` instead — a second implementation for the same silicon — and that *is* gated (G17). The untested route is `XBSC_DisassembleHwPipelineWithCallback`. |
+| 2 | 100% of the corpus decodes with no alignment failure | **met for alignment.** G17: boundary-identical to the reference on 25,321 of 25,321. 24,928 (98.4%) also walk clean by our own rules; that residue is an unmapped opcode, not a bad boundary. |
+| 3 | FSSM → RDNA2 → DXIL, verified part by part | **half.** The C++ seam recompiles a raw RDNA2 span to SPIR-V (`rdna2_recompile.cpp --spv`, the upstream recompiler) and the DXIL emitter runs against the vendor `dxcompiler.dll` (`G6_dxil_emitter` → `test.dxil`). Missing: a *round trip on a real console blob*, asserted part by part, which is what extends G6. |
+| 4 | `D3D12UploadCustomMicrocodeX` wired + tested | **not met.** It is a loud `E_NOTIMPL` (`docs/d3d12-xs-bridge.md`). Its home is `components/shader-bridge/src/shader_bridge.cpp` — the file the parallel agent has in flight, so untouchable from here. |
 
 ## v0.5.0 — Presentation and memory
 
@@ -248,13 +260,13 @@ bring-up directory, not a recollection.
 | v0.1.0 Structural | 7 | 6.5 | 93% | one criterion: `ctest` green on Windows natively. Linux is 19/19 now; the two Windows reds found on 2026-11-29 are both fixed in the tree (the `SEC_RESERVE` view is committed before the first write; the console-mount gate no longer picks its probe letter with a weaker test than the shim uses) — what is missing is the re-run on that host |
 | v0.2.0 A title's bring-up runs | 5 | 5 | 100% | **criteria met, tag withheld**: the ladder releases v0.1.0 first, and its #2 is the Windows re-run |
 | v0.3.0 Extension surface pinned | 4 | 3.5 | 88% | #2 is partial: the methods the console header does not declare (`FillRawBuffer`, `FillMemoryWithPattern`, the "-" rows of `docs/console-extension-slots.md`) still carry inferred signatures. #1/#3/#4 are met and gated (order from the header record + measured call sites; IIDs served/refused/logged; the bring-up path covered by the committed TSVs) |
-| v0.4.0 Shader path end to end | 4 | 0.5 | 13% | the vendor disassembler is not wired as an oracle; the decode sweep is still 0 clean / 80 dirty; the chain closes for one shader in Python tooling only (`tools/phase1_close.py`), not in the C++ seam; `D3D12UploadCustomMicrocodeX` is unwired |
+| v0.4.0 Shader path end to end | 4 | 1.5 | 38% | #2 met for alignment (G17: 25,321/25,321 boundary-identical to the reference); #1 and #3 are half — the vendor DLL names instructions but cannot decide boundaries (probe 6), so a second implementation does and *is* gated; the seam and the DXIL emitter both run, the real-blob round trip is not asserted; #4 is a loud `E_NOTIMPL` in the parallel agent's in-flight file |
 | v0.5.0 Presentation and memory | 4 | 3 | 75% | no real `IDXGISwapChain` has ever been called by this layer (Wine will not give a vkd3d device one), so the present equivalences are real-but-unexercised; no documented non-60 Hz variant on the primary host |
 | v0.5.1 Texture layout oracle-verified | 3 | 3 | 100% | **met — tagged** |
 | v0.6.0 XGCreateTextureComputer | 3 | 0 | 0% | blocked on the descriptor/table semantics; not faked, by policy |
 | v0.7.0 Entry point runs through the layer | 6 | 5 | 83% | the native gate has been run but is not green (the two reds above); the known-unimplemented surface is enumerated but still changing week to week |
 | v1.0.0 A retail title boots and renders | 5 | 1.5 | 30% | no gameplay frames on either host; the title reaches its content pipeline and then a NULL write inside its own world-object growth (see the bring-up notes); gates not green on two hosts |
-| **ladder** | **41** | **28** | **68%** | measured 2026-11-30 |
+| **ladder** | **41** | **29** | **71%** | measured 2026-12-01 |
 
 What the row counts rest on, in one line each: `ctest --test-dir build` (19 gates,
 **19 green** at the time of measurement, 2026-11-30); the bring-up logs (16,379 presents and

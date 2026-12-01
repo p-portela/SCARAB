@@ -66,6 +66,27 @@ output against our own walker, and `tools/xbsc_boundaries.py` recovers the vendo
 length-model fit gets done. The measured result is written up in
 `docs/isa/shader-isa-notes.md` section 4.
 
+## Reading the result object (probe 6): no per-instruction offsets
+
+The captured text carries **no offsets** — one mnemonic line per instruction and
+nothing else — so a boundary oracle cannot come from parsing it. The next
+candidate was the result object it returns. Probe 6 reads it (see `xbsc_probe.c`,
+mode 6): it dumps the head and follows every pointer-shaped field with
+`IsBadReadPtr` probing first, so a wild pointer prints instead of faulting.
+
+Measured on `CS_BuildProjDecalTrailVertexBufferFromNodesResetVBOffset…` (176 B
+blob, 843 B of text): the object holds the text buffer (head[4] → the
+`shader main` bytes), the result kind (`0xe` in head[3]), the input size
+(head[31] = 176), pointers into the DLL's own image, and inline ASCII/UTF-16
+string fragments. **No array of per-instruction records and no offset field.**
+
+So for the raw-shader path the vendor hands back text and nothing else: it can
+name instructions, it cannot decide boundaries. That is why `tools/decode_reference.py`
+(a second implementation for the same silicon, gate **G17**) is the boundary
+oracle, not this DLL. The one route not yet probed is
+`XBSC_DisassembleHwPipelineWithCallback`, whose callback may receive per-chunk
+offsets; it is untested and would need the Ghidra treatment above.
+
 ## Ghidra addresses used (RVA + image base 0x180000000)
 
 | export / helper | VA |

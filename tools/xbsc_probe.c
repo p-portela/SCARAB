@@ -59,6 +59,22 @@ static void report(const char* tag, void* h,
     if (h) destroy(h);
 }
 
+// Probe 6: read the result object the vendor hands back. The text has no
+// offsets, so if the object holds per-instruction records (offset + length, or
+// offset + text pointer) the vendor becomes a boundary oracle for free. Read
+// only, and every dereference is probed first so a wild pointer prints instead
+// of faulting.
+static BOOL (WINAPI *g_bad)(const void*, UINT_PTR);
+static void dump_q(const char* tag, const void* p, int n) {
+    if (!p || !g_bad || g_bad(p, (UINT_PTR)n * 8)) {
+        printf("%s unreadable %p\n", tag, p);
+        return;
+    }
+    const u64* q = (const u64*)p;
+    for (int i = 0; i < n; i++)
+        printf("%s[%02d] %016llx\n", tag, i, (unsigned long long)q[i]);
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc < 4) { fputs("usage: xbsc_probe.exe <xbsc_xs.dll> <blob|manifest> <probe-id|batch>\n", stderr); return 2; }
     int probe = _wtoi(argv[3]);
@@ -101,6 +117,8 @@ int wmain(int argc, wchar_t** argv) {
         return 3;
     }
     printf("blob_size=%llu probe=%d\n", (unsigned long long)g_size, probe);
+    g_bad = (BOOL (WINAPI*)(const void*, UINT_PTR))
+            GetProcAddress(GetModuleHandleA("kernel32.dll"), "IsBadReadPtr");
 
     // Batch mode: one DLL load, one record per manifest line. Records are
     // delimited so a consumer can parse them and so a crash names the file that
@@ -151,6 +169,26 @@ int wmain(int argc, wchar_t** argv) {
     case 3: report("p3 arg3=NULL",    disasm(g_code, g_size, NULL, NULL), code, msg, getd, destroy); break;
     case 4: report("p4 size=0",       disasm(g_code, 0, out, NULL), code, msg, getd, destroy); break;
     case 5: report("p5 size-4",       disasm(g_code, g_size > 4 ? g_size - 4 : 0, out, NULL), code, msg, getd, destroy); break;
+    case 6: {
+        // read the object the vendor hands back (probe 6, see notes)
+        void* h = disasm(g_code, g_size, out, NULL);
+        u32 rc = h ? code(h) : 1;
+        printf("p6 handle=%p code=%u\n", h, rc);
+        if (h && rc == 0) {
+            dump_q("p6 head", h, 32);
+            const u64* q = (const u64*)h;
+            for (int i = 0; i < 32; i++) {
+                u64 v = q[i];
+                if (v > 0x10000 && v < 0x00007fffffffffffULL) {
+                    char t[40];
+                    snprintf(t, sizeof t, "p6 [%02d]->", i);
+                    dump_q(t, (const void*)(uintptr_t)v, 8);
+                }
+            }
+        }
+        if (h) destroy(h);
+        break;
+    }
     // arg4 must be NULL. A zeroed 0x40-byte object and a {0,0,6} triple both
     // fault (the implementation calls a field of it as a pointer), so no probe
     // passes a non-NULL arg4. See tools/xbsc_probe_notes.md.
