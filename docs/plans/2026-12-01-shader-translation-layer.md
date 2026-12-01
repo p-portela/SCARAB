@@ -428,6 +428,18 @@ containers still compare byte-identical to `tools/hlsl_emit.py`.
   reports whatever its linear pass hits first. G16's byte-parity contract holds on
   the corpus, where the IR builds; it is not claimed for spans the IR refuses.
 
+**C4, step 2 (delete the emitter's operand decode) — SIZED 2026-12-01.** Step 2
+cannot be the same kind of deletion as step 1b, because the IR does not yet decode
+the operands the emitter needs. Over the corpus the IR decodes operands for
+**33,669,108 of 43,504,712 reached instructions (77.4%)**; the remaining **22.6%**
+are the families it does not decode: SOPP 4,474,456 (control — needs no operands),
+**SMEM 2,620,398**, VOPC 1,103,027, **MUBUF 645,283**, **MIMG 436,211**,
+VINTRP 243,087, DS 127,563, EXP 126,538, MTBUF 48,549, FLAT 10,492. The gap is
+concentrated in the resource families (SMEM/MUBUF/MIMG/MTBUF — 3.75M), which is
+the same descriptor model C3 traces. So step 2 is coupled to C3, and is a
+*completion* of the IR's operand decode before it is a deletion from the emitter —
+in the opposite order from step 1.
+
 ### Phase D — validation (parallel, days) — LANDED 2026-12-01
 
 **Task D1: validate emitted DXIL at test time with `dxil.dll`** (done). The
