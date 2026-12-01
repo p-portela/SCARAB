@@ -355,6 +355,30 @@ Nothing consumes it yet, so it cannot change what the pipeline emits today.
 - Reproduce: `guard_analysis_check.py <launcher> shader_structure_test.exe
   ${SCARAB_ARTIFACTS}/rdna2/rdna2` (or `shader_structure_test.exe --scan <files>`).
 
+**C2b (the emission half) — DESIGNED 2026-12-01, not yet landed.** Two findings
+this phase has to be built on, both measured rather than assumed.
+- *A per-lane guard is expressible.* The emitted HLSL can test the carried mask
+  against the hardware lane: `WaveGetLaneIndex()` / `WaveGetLaneCount()` are
+  available to the compiler SCARAB already drives, and a probe source using them
+  with a data-dependent branch compiled to a **3,496-byte DXIL blob that
+  `dxil.dll` accepted** (via `dxc_emit_test --src`, the same path G6 uses). So the
+  guard has a target form: `if (((exec_lo >> lane) & 1u) != 0u) { ... }`, or the
+  hi half above lane 31.
+- *But the emitter cannot express one yet, and this is the real work.* The emitter
+  emits each instruction as a fresh temporary -- `uint v3 = expr;` -- and a guarded
+  write cannot be a fresh temporary: on lanes the mask clears, the register must
+  keep the value it had, and every later read must see the merged result. So C2b
+  opens with an SSA-to-mutable-register change (declare the register once, assign
+  under the guard), not with an `if` wrapper. The next measurement is how many of
+  the 232,083 guard-needing instructions write a register that is read later --
+  that is the number of registers that have to become mutable and merged.
+- *It is therefore a paired change, like C4 step 1.* The emitted text changes for
+  every masked instruction, so it cannot land in C++ alone while G16 demands
+  byte-parity with `tools/hlsl_emit.py`. Either both emitters move in one commit,
+  or G16 narrows to the construct subset Python covers and new construct-level
+  gates (compiled and validated by `dxil.dll`, as G6 does) cover what is past it --
+  which §7's C2 already anticipates.
+
 **C3 (landed 2026-12-01): resource tracing.** `shader_resource.{h,cpp}` joins the
 record's used-resource table to its root-layout table, so each descriptor a shader
 reads becomes a binding that carries both sides: the root parameter's shader
