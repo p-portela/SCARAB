@@ -11,10 +11,12 @@
 
 #include "shader_ir.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "shader_isa.h"
 
@@ -167,76 +169,85 @@ extern "C" int scarab_shader_ir_build(const std::uint32_t* words, std::size_t wo
     out->words_covered = 0;
     out->trailing_pad = 0;
 
-    // ---- pass 1: decode the entry program ----
-    // From dword 0 to the first terminator. The rest of the span is the tail: the
-    // container's code region continues past the program (padding, and -- measured
-    // -- constant tables or a further program), and a linear sweep that keeps
-    // going decodes that data as instructions. See the header for the limit this
-    // leaves and why the next step is a control-flow walk.
-    std::size_t i = 0;
-    std::size_t n = 0;
+    // ---- pass 1: decode the entry program, following control flow ----
+    // A worklist seeded at dword 0. An instruction is decoded the first time it is
+    // *reached*: NEXT and a conditional branch push the fall-through, BRANCH and a
+    // conditional branch push the target, an unresolved indirect jump pushes the
+    // fall-through (see below), and STOP ends it. Words the entry never reaches --
+    // a constant table, a further program, or dead words between instructions --
+    // are therefore never decoded, which is what makes this exact where a linear
+    // sweep is not. VIctory follows control flow for exactly this reason
+    // (gfx10/mod.rs::decode).
+    std::vector<std::uint8_t> reached(word_count, 0);
+    std::vector<std::uint32_t> work(1, 0);
+    std::vector<ScarabIrInst> decoded;
     bool stopped = false;
-    while (i < word_count) {
-        // s_code_end doubles as the padding word. Padding before a terminator means
-        // the walk never found the program's end: refused, not guessed at.
-        if (words[i] == kPad) {
-            if (n > 0) {
-                write_why(why, why_capacity,
-                          "the program reaches padding at dword %zu without s_endpgm", i);
-                return SCARAB_IR_NO_TERMINATOR;
-            }
-            break;   // the span is padding only; refused by the n == 0 check below
+    std::uint32_t cover_end = 0;
+
+    while (!work.empty()) {
+        const std::size_t at = work.back();
+        work.pop_back();
+        if (at >= word_count) {
+            write_why(why, why_capacity,
+                      "the program falls off the span at dword %zu without s_endpgm", at);
+            return SCARAB_IR_NO_TERMINATOR;
+        }
+        if (reached[at]) continue;
+        reached[at] = 1;
+        // s_code_end doubles as the padding word. Reaching it means the flow ran
+        // into the tail: the program's end was never found, so it is refused
+        // rather than decoded as instructions.
+        if (words[at] == kPad) {
+            write_why(why, why_capacity,
+                      "the program reaches padding at dword %zu without s_endpgm", at);
+            return SCARAB_IR_NO_TERMINATOR;
         }
         const char* fam = nullptr;
-        const std::size_t len = instr_length(words, word_count, i, fam);
+        const std::size_t len = instr_length(words, word_count, at, fam);
         const int fid = id_of(fam);
         if (fid == SCARAB_IR_FAMILY_UNKNOWN) {
             write_why(why, why_capacity, "dword %zu (0x%08x) starts no known family",
-                      i, words[i]);
+                      at, words[at]);
             return SCARAB_IR_UNKNOWN_FAMILY;
         }
-        if (i + len > word_count) {
+        if (at + len > word_count) {
             write_why(why, why_capacity, "instruction at %zu needs %zu dwords, %zu remain",
-                      i, len, word_count - i);
+                      at, len, word_count - at);
             return SCARAB_IR_TRUNCATED;
         }
-        if (n >= out->inst_capacity) {
-            write_why(why, why_capacity, "more than %zu instructions", out->inst_capacity);
-            return SCARAB_IR_NO_SPACE;
-        }
-        ScarabIrInst& in = out->insts[n];
+        ScarabIrInst in;
         std::memset(&in, 0, sizeof(in));
-        in.offset = (std::uint32_t)i;
+        in.offset = (std::uint32_t)at;
         in.length = (std::uint8_t)len;
         in.family_id = (std::uint8_t)fid;
-        in.opcode = opcode_of(fam, words[i]);
+        in.opcode = opcode_of(fam, words[at]);
 
         // flow
         if (fid == SCARAB_IR_FAMILY_SOPP) {
-            const std::uint32_t op = sopp_opcode(words[i]);
+            const std::uint32_t op = sopp_opcode(words[at]);
             if (sopp_stops(op)) {
                 in.flow = SCARAB_IR_FLOW_STOP;
             } else if (sopp_branches(op) || sopp_cbranches(op)) {
                 in.flow = sopp_branches(op) ? SCARAB_IR_FLOW_BRANCH : SCARAB_IR_FLOW_CBRANCH;
                 // The offset is the low 16 bits, signed, counted from the next
                 // instruction (VIctory gfx10/mod.rs::flow).
-                const int delta = (int)(std::int16_t)(words[i] & 0xFFFFu);
-                const long t = (long)i + (long)len + delta;
+                const int delta = (int)(std::int16_t)(words[at] & 0xFFFFu);
+                const long t = (long)at + (long)len + delta;
                 if (t < 0 || t >= (long)word_count) {
                     write_why(why, why_capacity,
                               "branch at %zu targets %ld, outside the span (%zu dwords)",
-                              i, t, word_count);
+                              at, t, word_count);
                     return SCARAB_IR_TARGET_RANGE;
                 }
                 in.target = (std::uint32_t)t;
             }
         } else if (fid == SCARAB_IR_FAMILY_SOPK && in.opcode == 22u) {   // s_call_b64
             in.flow = SCARAB_IR_FLOW_CBRANCH;
-            const int delta = (int)(std::int16_t)(words[i] & 0xFFFFu);
-            const long t = (long)i + (long)len + delta;
+            const int delta = (int)(std::int16_t)(words[at] & 0xFFFFu);
+            const long t = (long)at + (long)len + delta;
             if (t < 0 || t >= (long)word_count) {
                 write_why(why, why_capacity,
-                          "s_call_b64 at %zu targets %ld, outside the span", i, t);
+                          "s_call_b64 at %zu targets %ld, outside the span", at, t);
                 return SCARAB_IR_TARGET_RANGE;
             }
             in.target = (std::uint32_t)t;
@@ -252,9 +263,9 @@ extern "C" int scarab_shader_ir_build(const std::uint32_t* words, std::size_t wo
             in.writes_scc = 1;
 
         // operands, for the families whose field layouts are measured
-        const std::uint32_t w = words[i];
+        const std::uint32_t w = words[at];
         if (fid == SCARAB_IR_FAMILY_VOP3 || fid == SCARAB_IR_FAMILY_VOP3P) {
-            const std::uint32_t w1 = words[i + 1];
+            const std::uint32_t w1 = words[at + 1];
             in.dst_present = 1;
             in.dst = classify(w & 0xFFu);
             in.src_count = 3;
@@ -268,7 +279,7 @@ extern "C" int scarab_shader_ir_build(const std::uint32_t* words, std::size_t wo
             for (unsigned k = 0; k < 3; ++k) {
                 if (((w1 >> (9 * k)) & 0x1FFu) == 0xFFu) {
                     in.literal_present = 1;
-                    in.literal = words[i + 2];
+                    in.literal = words[at + 2];
                     break;
                 }
             }
@@ -290,7 +301,7 @@ extern "C" int scarab_shader_ir_build(const std::uint32_t* words, std::size_t wo
             }
             if (in.src[0].kind == SCARAB_IR_OP_LITERAL) {
                 in.literal_present = 1;
-                in.literal = words[i + 1];
+                in.literal = words[at + 1];
             }
             in.operands_decoded = 1;
         } else if (fid == SCARAB_IR_FAMILY_SOP1) {
@@ -319,23 +330,50 @@ extern "C" int scarab_shader_ir_build(const std::uint32_t* words, std::size_t wo
         if (in.dst_present && (in.dst.index == 126u || in.dst.index == 127u) &&
             in.dst.kind == SCARAB_IR_OP_SPECIAL)
             in.writes_exec = 1;
+        if (in.flow == SCARAB_IR_FLOW_STOP) stopped = true;
 
-        ++n;
-        i += len;
-        if (in.flow == SCARAB_IR_FLOW_STOP) { stopped = true; break; }
+        if (at + len > cover_end) cover_end = (std::uint32_t)(at + len);
+        decoded.push_back(in);
+
+        // the successors control flow hands on
+        if (in.flow == SCARAB_IR_FLOW_NEXT) {
+            work.push_back((std::uint32_t)(at + len));
+        } else if (in.flow == SCARAB_IR_FLOW_BRANCH) {
+            work.push_back(in.target);
+        } else if (in.flow == SCARAB_IR_FLOW_CBRANCH) {
+            work.push_back((std::uint32_t)(at + len));
+            work.push_back(in.target);
+        } else if (in.flow == SCARAB_IR_FLOW_INDIRECT) {
+            // The target is unknown, so it cannot be followed -- but the words
+            // after the jump are still the program's remainder, and refusing the
+            // whole stream because one jump is computed would throw them away. The
+            // flow stays INDIRECT and gets no successor; the fall-through is
+            // decoded so the program keeps its full extent.
+            work.push_back((std::uint32_t)(at + len));
+        }   // STOP pushes nothing
     }
 
-    if (n == 0) {
+    if (decoded.empty()) {
         write_why(why, why_capacity, "the span holds no instruction");
         return SCARAB_IR_NO_TERMINATOR;
     }
     if (!stopped) {
-        write_why(why, why_capacity, "the span ends at dword %zu without s_endpgm", i);
+        write_why(why, why_capacity, "the span ends without s_endpgm");
         return SCARAB_IR_NO_TERMINATOR;
     }
+    // Reached in whatever order the worklist happened to take; the IR is a stream,
+    // so it comes back sorted by offset.
+    std::sort(decoded.begin(), decoded.end(),
+              [](const ScarabIrInst& a, const ScarabIrInst& b) { return a.offset < b.offset; });
+    if (decoded.size() > out->inst_capacity) {
+        write_why(why, why_capacity, "more than %zu instructions", out->inst_capacity);
+        return SCARAB_IR_NO_SPACE;
+    }
+    std::memcpy(out->insts, decoded.data(), decoded.size() * sizeof(ScarabIrInst));
+    const std::size_t n = decoded.size();
     out->inst_count = n;
-    out->words_covered = (std::uint32_t)i;
-    for (std::size_t rest = i; rest < word_count; ++rest) {
+    out->words_covered = cover_end;
+    for (std::size_t rest = cover_end; rest < word_count; ++rest) {
         if (words[rest] == kPad) ++out->trailing_pad;
         else ++out->words_after_program;
     }
@@ -355,19 +393,36 @@ extern "C" int scarab_shader_ir_build(const std::uint32_t* words, std::size_t wo
         ++nb;
         return 1;
     };
+    // A branch target is a dword offset; blocks are indexed by instruction, so the
+    // two have to be mapped. They coincided in the linear form only because the
+    // instructions in the test streams happened to be one dword wide.
+    auto index_of = [&](std::uint32_t off) -> long {
+        long lo = 0, hi = (long)n - 1, found = -1;
+        while (lo <= hi) {
+            const long mid = (lo + hi) / 2;
+            if (out->insts[mid].offset <= off) { found = mid; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        return (found >= 0 && out->insts[found].offset == off) ? found : -1;
+    };
     if (!add_leader(0)) {
         write_why(why, why_capacity, "no block capacity");
         return SCARAB_IR_NO_BLOCK_SPACE;
     }
     for (std::size_t k = 0; k < n; ++k) {
         const ScarabIrInst& in = out->insts[k];
-        if (in.flow == SCARAB_IR_FLOW_BRANCH) {
-            if (!add_leader(in.target)) {
+        if (in.flow == SCARAB_IR_FLOW_BRANCH || in.flow == SCARAB_IR_FLOW_CBRANCH) {
+            const long t = index_of(in.target);
+            if (t < 0) {
+                write_why(why, why_capacity, "branch target %u is not an instruction start",
+                          in.target);
+                return SCARAB_IR_BAD_TARGET;
+            }
+            if (in.flow == SCARAB_IR_FLOW_CBRANCH && !add_leader(k + 1)) {
                 write_why(why, why_capacity, "more than %zu blocks", out->block_capacity);
                 return SCARAB_IR_NO_BLOCK_SPACE;
             }
-        } else if (in.flow == SCARAB_IR_FLOW_CBRANCH) {
-            if (!add_leader(k + 1) || !add_leader(in.target)) {
+            if (!add_leader((std::size_t)t)) {
                 write_why(why, why_capacity, "more than %zu blocks", out->block_capacity);
                 return SCARAB_IR_NO_BLOCK_SPACE;
             }
@@ -404,7 +459,7 @@ extern "C" int scarab_shader_ir_build(const std::uint32_t* words, std::size_t wo
         const ScarabIrInst& in = out->insts[last];
         blk.ends_flow = (in.flow != SCARAB_IR_FLOW_NEXT) ? 1 : 0;
         if (in.flow == SCARAB_IR_FLOW_BRANCH || in.flow == SCARAB_IR_FLOW_CBRANCH) {
-            const int target_block = block_of(in.target);
+            const int target_block = block_of((std::uint32_t)index_of(in.target));
             if (target_block < 0) {
                 write_why(why, why_capacity, "branch target %u is not a block start",
                           in.target);

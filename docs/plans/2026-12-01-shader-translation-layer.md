@@ -273,12 +273,22 @@ Estimates assume one implementer at the depth the rest of this tree is built to.
 **C1 (landed 2026-12-01):** the IR + CFG, gates G23/G24, and the shared
 `shader_isa` boundary model. See the landed section above.
 
-**C1b (next): make the walk control-flow-driven.** Follow entered offsets from
-dword 0 (fall-through, branch targets) instead of sweeping linearly, so a program
-that ends before its span's data is decoded exactly. Reference:
-`VIctory/gfx10/mod.rs::decode`. Gate: G24's mode becomes "the reached set equals
-the Python model's", plus a stream whose post-program region is a constant table
-(a corpus case exists: `CS_PrefilterEnvMap6_Low`, `CS_BakeCESLUT_LogShaper`).
+**C1b (landed 2026-12-01): the walk is control-flow-driven.** `shader_ir.cpp`
+decodes the entry program with a worklist seeded at dword 0: NEXT and a
+conditional branch push the fall-through, BRANCH and a conditional branch push
+the target, a terminator ends its path, and an unresolved indirect jump keeps the
+fall-through so the program's extent survives. Words the entry never reaches are
+never decoded. This exposed a latent bug the linear form hid: branch targets are
+dword offsets, and the CFG indexed blocks by instruction, so the two only
+coincided while every test instruction was one dword wide — now mapped explicitly.
+Reference: `VIctory/gfx10/mod.rs::decode`.
+- Gate: `rdna2_classify.reach()` is the control-flow twin of `walk()`, and G24
+  compares against it. Its contiguity assertion became a non-overlap one (gaps are
+  the point), the terminator assertion became "some reached path reaches an
+  s_endpgm", and the gate now *refuses to pass* unless the sample contains streams
+  with an unreached hole -- otherwise a linear sweep would satisfy it too. Green
+  (2026-12-01): 224 streams agree, 12 with branches, 94 with unreached holes
+  (dead code after an unconditional branch — measured, not assumed).
 
 **C2: structurisation (remove EXEC).** Masks → per-lane booleans; wave-wide
 mask tests → per-lane branches; keep a guard where EXEC cannot be proven.

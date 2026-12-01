@@ -134,17 +134,19 @@ enum {
 //
 // A span is the container's whole code region, which holds more than the entry
 // program: after its terminator comes padding, and (measured) other words --
-// constant tables, or a further program. This decodes the ENTRY PROGRAM: a linear
-// sweep from dword 0 up to its first terminator, which is what the corpus walker
-// and the Python model both describe. The tail is reported, not decoded:
-// `trailing_pad` counts the padding, `words_after_program` everything else.
+// constant tables, or a further program. This decodes the ENTRY PROGRAM by
+// following control flow from dword 0: fall-through, branch targets, conditional
+// branches both ways, until every reached path stops. Words the entry never
+// reaches are never decoded -- which is what keeps a constant table after the
+// program, or dead words between instructions, out of the IR. The tail is
+// reported, not decoded: `trailing_pad` counts the padding, `words_after_program`
+// everything else.
 //
-// Not following control flow is a known limit, and it is why VIctory's decoder
-// follows it instead (`gfx10/mod.rs`: "compilers place data (constant tables) in
-// the code region after the end of the program"). Two corpus streams show it: a
-// sweep can walk off the end of the program into a constant table and decode
-// floats as instructions. Bounding the sweep to the first terminator keeps those
-// words out of the IR; making the walk control-flow-driven is the next step.
+// Following control flow rather than sweeping linearly is what VIctory's decoder
+// does, and why (`gfx10/mod.rs`: "compilers place data (constant tables) in the
+// code region after the end of the program"). An unresolved indirect jump
+// (`s_setpc_b64`) has no known target, so its fall-through is decoded to keep the
+// program's extent; the flow is still reported as INDIRECT and given no successor.
 int scarab_shader_ir_build(const uint32_t* words, size_t word_count, ScarabIr* out,
                            char* why, size_t why_capacity);
 

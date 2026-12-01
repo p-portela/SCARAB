@@ -221,6 +221,69 @@ def walk(words, start=0, end=None):
         i += n
 
 
+# The SOPP opcodes that end a path (shader_ir.cpp sopp_stops): s_endpgm,
+# s_endpgm_saved, s_endpgm_ordered_ps_done, s_code_end.
+SOPP_STOPS = (1, 27, 30, 31)
+SOPP_BRANCH = 2                                             # s_branch
+SOPP_CBRANCH = tuple(range(4, 10)) + tuple(range(23, 27))   # s_cbranch_*
+PAD_WORD = 0xBF9F0000
+
+
+def reach(words, start=0):
+    """[(index, length, family)] reached by following control flow from `start`.
+
+    The control-flow twin of walk() and the model the C++ IR is gated against
+    (components/shader-bridge/src/shader_ir.cpp). An instruction is decoded the
+    first time it is reached; fall-through and conditional branches are followed,
+    an unconditional branch only to its target, and a terminator ends its path.
+    Words never reached -- dead code after an unconditional branch, a constant
+    table after the program -- are not decoded, which is the whole point: a linear
+    walk decodes them, and the corpus has streams that do.
+
+    An unresolved indirect jump (s_setpc_b64) cannot be followed, so its
+    fall-through is decoded to keep the program's extent.
+    """
+    n = len(words)
+    seen = set()
+    work = [start]
+    out = []
+    while work:
+        at = work.pop()
+        if at < 0 or at >= n or at in seen:
+            continue
+        seen.add(at)
+        if words[at] == PAD_WORD:
+            continue
+        fam = family(words[at])
+        ln = instr_length(words, at)
+        ln = ln[0] if isinstance(ln, tuple) else ln
+        out.append((at, ln, fam))
+        off = words[at] & 0xFFFF
+        if off >= 0x8000:
+            off -= 0x10000
+        if fam == "SOPP":
+            op = sopp_opcode(words[at])
+            if op in SOPP_STOPS:
+                continue                          # a terminator: no successor
+            if op == SOPP_BRANCH:
+                work.append(at + ln + off)        # the target only
+                continue
+            if op in SOPP_CBRANCH:
+                work.append(at + ln)              # both ways
+                work.append(at + ln + off)
+                continue
+        elif fam == "SOPK" and sopk_opcode(words[at]) == 22:
+            work.append(at + ln)                  # s_call_b64: both ways
+            work.append(at + ln + off)
+            continue
+        elif fam == "SOP1" and sop1_opcode(words[at]) == 32:
+            work.append(at + ln)                  # s_setpc_b64: keep the extent
+            continue
+        work.append(at + ln)                      # the ordinary fall-through
+    out.sort()
+    return out
+
+
 # SOPP_NAMES (scalar program control): 37 opcodes, parsed from the reference decoder.
 SOPP_NAMES = {
     0: "S_NOP", 1: "S_ENDPGM", 2: "S_BRANCH", 3: "S_WAKEUP",

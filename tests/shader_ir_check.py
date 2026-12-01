@@ -11,10 +11,12 @@ spans (no container, no record header).
 
 What is checked, per stream:
   * the instruction sequence -- count, offset, length and family -- matches the
-    Python walk instruction for instruction, and the opcode field matches too;
-  * the coverage invariant: every dword is in exactly one instruction, and the
-    instructions after the terminator are padding;
-  * the last instruction is s_endpgm;
+    Python control-flow walk instruction for instruction, and the opcode field
+    matches too;
+  * the reached instructions never overlap and stop at the covered extent; gaps
+    (dead code after a branch, a table the entry never reached) are expected and
+    are not decoded;
+  * the program reaches an s_endpgm;
   * the CFG is well formed: block 0 starts at instruction 0, the blocks tile the
     instruction range in order, every successor is a real block, and every branch
     target is the first instruction of the block it points at.
@@ -39,8 +41,15 @@ if str(BRIDGE) not in sys.path:
     sys.path.insert(0, str(BRIDGE))
 
 
-def python_walk(path):
-    """[(offset, length, family, opcode)] from the independent Python model."""
+def python_reach(path):
+    """[(offset, length, family, opcode)] from the independent Python model.
+
+    The model is a control-flow walk (rdna2_classify.reach): the entry program is
+    what is *reached* from dword 0, not everything up to the first terminator. The
+    corpus has streams with dead code after an unconditional branch and streams
+    with a constant table after the program; a linear walk decodes both, control
+    flow decodes neither.
+    """
     import rdna2_classify as rc
 
     def opcode_of(fam, w):
@@ -65,19 +74,8 @@ def python_walk(path):
 
     b = path.read_bytes()
     words = list(struct.unpack("<%dI" % (len(b) // 4), b))
-    out = []
-    i = 0
-    # The IR decodes the entry program: dword 0 up to its first terminator. What
-    # follows (a further program, a constant table, padding) is the span's tail and
-    # is reported rather than decoded, so the walk stops here too.
-    while i < len(words) and words[i] != 0xBF9F0000:
-        fam = rc.family(words[i])
-        ln = rc.instr_length(words, i)
-        ln = ln[0] if isinstance(ln, tuple) else ln
-        out.append((i, ln, fam, opcode_of(fam, words[i])))
-        i += ln
-        if fam == "SOPP" and rc.sopp_opcode(words[i - ln]) == 1:
-            break
+    out = [(at, ln, fam, opcode_of(fam, words[at]))
+           for at, ln, fam in rc.reach(words)]
     return words, out
 
 
@@ -134,7 +132,7 @@ def main():
     branching = []
     for s in streams[:1500]:
         try:
-            _, walk = python_walk(s)
+            _, walk = python_reach(s)
         except Exception:  # noqa: BLE001
             continue
         if any(f == "SOPP" and o in (2, 4, 5, 6, 7, 8, 9, 23, 24, 25, 26)
@@ -155,6 +153,11 @@ def main():
 
     fails = 0
     checked = 0
+    # Streams whose reached set has a hole: dead code after a branch, or a table
+    # the entry never reaches. Without at least one, this gate would pass whether
+    # the walk followed control flow or swept linearly -- so its presence is
+    # asserted, not assumed.
+    gapped = set()
     for path in sample:
         got = files.get(str(path))
         if got is None:
@@ -165,7 +168,7 @@ def main():
             print(f"  FAIL {path.name}: {got['refused']}")
             fails += 1
             continue
-        words, want = python_walk(path)
+        words, want = python_reach(path)
         head = got["head"] or [0, 0, 0, 0]     # words covered pad ninst nblocks
         insts = got["insts"]                    # offset len family opcode flow target decoded
         blocks = got["blocks"]                  # first count succ_count succ0 succ1
@@ -182,18 +185,23 @@ def main():
             if g[0] != o or g[1] != ln or g[2] != fam or g[3] != op:
                 errs.append(f"inst {k}: c++ {g[:4]} python [{o}, {ln}, {fam}, {op}]")
                 break
-        # coverage: contiguous, and summing to the covered count
-        off = 0
+        # coverage: the reached instructions never overlap and lie inside the span,
+        # and the last of them sets the covered extent. Gaps are expected now --
+        # dead code after a branch, or a table the entry never reached -- so this no
+        # longer asserts the contiguous tiling a linear walk produced.
+        prev_end = 0
         for g in insts:
-            if g[0] != off:
-                errs.append(f"instruction at {g[0]}, expected {off} (a dword is missing)")
+            if g[0] < prev_end:
+                errs.append(f"instruction at {g[0]} overlaps the one ending at {prev_end}")
                 break
-            off += g[1]
-        if not errs and off != head[1]:
-            errs.append(f"instructions cover {off} dwords, header says {head[1]}")
-        # the terminator
-        if not errs and (insts[-1][2] != "SOPP" or insts[-1][3] != 1):
-            errs.append(f"last instruction is {insts[-1][2]} {insts[-1][3]}, not s_endpgm")
+            if g[0] > prev_end:
+                gapped.add(path.name)
+            prev_end = g[0] + g[1]
+        if not errs and prev_end != head[1]:
+            errs.append(f"reached instructions end at {prev_end}, header says {head[1]}")
+        # the program terminates: some reached path reaches an s_endpgm
+        if not errs and not any(g[2] == "SOPP" and g[3] in (1, 27, 30, 31) for g in insts):
+            errs.append("no s_endpgm anywhere in the reached program")
         # the CFG
         if not errs:
             if not blocks or blocks[0][0] != 0:
@@ -226,8 +234,13 @@ def main():
     if fails:
         print(f"G24 IR corpus: {fails} of {len(sample)} streams disagree")
         return 1
+    if not gapped:
+        print("G24 IR corpus: no sampled stream has an unreached hole, so a linear "
+              "sweep would pass this too -- the reached-set semantics is not exercised")
+        return 1
     print(f"G24 IR corpus: {checked} streams, instruction-for-instruction agreement "
-          f"with the Python model ({len(branching)} of them with branches)")
+          f"with the Python model ({len(branching)} of them with branches, "
+          f"{len(gapped)} with unreached holes)")
     return 0
 
 
