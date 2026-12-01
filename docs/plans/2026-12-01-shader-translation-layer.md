@@ -324,18 +324,28 @@ the IR's CFG. The rule is deliberately conservative — any EXEC write puts the 
 of its block into MASKED, and a block two paths reach where they disagree is
 UNKNOWN — so it can never call an instruction unmasked that the console masks.
 Nothing consumes it yet, so it cannot change what the pipeline emits today.
-- Gate: **G25** builds real gfx10 streams (including a merge where one path masks
-  and the other does not) and checks the classification, the block attribution, and
-  the strict-mode refusal, which names the instruction and the dword.
-- **The measurement, and it is the size of this phase:** over a 200-stream sample,
-  79,512 instructions classified FULL 5,504 (6.9%), MASKED 73,803 (92.8%),
-  UNKNOWN 205 (0.26%); of 51,641 lane-masked instructions, 48,360 (93.7%) are not
-  proven unmasked and so need a per-lane guard. Read it with the caveat above: the
-  conservative rule over-counts MASKED, so the real guard count is lower once EXEC
-  restore (`s_mov_b64 exec, -1`, a saveexec's restored value) is refined. The
-  headline is that UNKNOWN is 0.26% — the analysis almost always decides, which is
-  what makes removing EXEC tractable at all.
-- Reproduce: `shader_structure_test.exe --scan <200 .rdna2 files>`.
+- Gate: **G25** in two halves. `shader_structure_test.cpp` builds real gfx10
+  streams (including a merge where one path masks and the other does not) and
+  checks the classification, the block attribution, and the strict-mode refusal,
+  which names the instruction and the dword. `guard_analysis_check.py` runs the
+  same analysis over a spread corpus sample and fails if any program is refused or
+  left unclassified, or if the sample never exercises both FULL and MASKED.
+- **The measurement, and it is the size of this phase.** Over a 200-stream sample
+  spread across the corpus: 343,539 instructions classified FULL 3,557 (1.0%),
+  MASKED 294,063 (85.6%), **UNKNOWN 45,919 (13.4%)**; of 240,225 lane-masked
+  instructions, 238,521 (99.3%) are not proven unmasked and so need a per-lane
+  guard.
+- **Read that with two caveats, both of which matter.** (1) The conservative rule
+  (any EXEC write ⇒ MASKED, no EXEC-restore refinement) over-counts MASKED and
+  under-counts FULL, so the guard count is an upper bound. (2) A first, clumped
+  sample — the first 60 files alphabetically — gave UNKNOWN 0.26%, and that number
+  is *wrong for the corpus*: control-flow complexity tracks the shader class, and
+  the spread sample includes the mesh/amplification programs. **UNKNOWN at 13.4%
+  is the real difficulty of C2**: one instruction in seven cannot be decided by a
+  rule that only tracks "has EXEC been written", so EXEC-restore refinement is the
+  next thing this pass needs, before any guard count is trusted.
+- Reproduce: `guard_analysis_check.py <launcher> shader_structure_test.exe
+  ${SCARAB_ARTIFACTS}/rdna2/rdna2` (or `shader_structure_test.exe --scan <files>`).
 
 **C3 (landed 2026-12-01): resource tracing.** `shader_resource.{h,cpp}` joins the
 record's used-resource table to its root-layout table, so each descriptor a shader

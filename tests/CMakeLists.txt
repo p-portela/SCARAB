@@ -446,3 +446,11 @@ add_test(NAME G25_guard_analysis
 set_tests_properties(G25_guard_analysis PROPERTIES
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_structure_test>")
 
+add_test(NAME G25_guard_corpus
+  COMMAND "${SCARAB_PYTHON}" "${_t}/guard_analysis_check.py" "${_launch}"
+          "$<TARGET_FILE:shader_structure_test>" "${SCARAB_ARTIFACTS}/rdna2/rdna2")
+set_tests_properties(G25_guard_corpus PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 600
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_structure_test>")
+
