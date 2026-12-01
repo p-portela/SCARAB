@@ -36,11 +36,46 @@ the caller is expected to treat that honestly rather than print a fake one.
 """
 
 import argparse
+import hashlib
 import os
 import subprocess
 import sys
 
 UNKNOWN = "unknown"
+
+# The sources whose text decides what the translator emits. Listed by directory
+# rather than one by one so a new file in either is covered without an edit here
+# -- forgetting to add one would silently leave a cache keyed to a translator
+# that has since changed, which is the failure this whole field exists to stop.
+TRANSLATOR_DIRS = ("components/shader-bridge/src", "components/shader-bridge/include")
+TRANSLATOR_FILES = ("tools/fssm_record.py", "tools/hlsl_emit.py")
+
+
+def translator_hash(root):
+    """A stable digest of the translator's sources.
+
+    Equal bytes in, equal number out, on every host and every checkout --- the
+    hash is over paths (relative, sorted) and file contents, nothing about the
+    machine. This is what the shader cache keys its invalidation on, so a change
+    to the translator retires every entry a previous translator wrote.
+    """
+    rels = []
+    for sub in TRANSLATOR_DIRS:
+        d = os.path.join(root, sub)
+        if os.path.isdir(d):
+            rels += [f"{sub}/{n}" for n in os.listdir(d) if n.endswith((".cpp", ".h"))]
+    rels += [p for p in TRANSLATOR_FILES if os.path.exists(os.path.join(root, p))]
+    h = hashlib.sha256()
+    for rel in sorted(rels):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        try:
+            with open(os.path.join(root, rel), "rb") as fh:
+                h.update(fh.read())
+        except OSError:
+            h.update(b"<unreadable>")
+        h.update(b"\0")
+    return int.from_bytes(h.digest()[:8], "big")
 
 
 def _git(root, *args):
@@ -59,6 +94,7 @@ def _git(root, *args):
 
 def collect(root):
     """The build identity as a dict of strings. Never raises."""
+    thash = translator_hash(root)
     full = _git(root, "rev-parse", "HEAD")
     if not full:
         return {
@@ -68,6 +104,7 @@ def collect(root):
             "describe": UNKNOWN,
             "dirty": False,
             "id": UNKNOWN,
+            "translator_hash": thash,
         }
     short = _git(root, "rev-parse", "--short", "HEAD") or full[:12]
     # --untracked-files=no: same dirty notion as `git describe --dirty`.
@@ -81,6 +118,7 @@ def collect(root):
         "describe": describe,
         "dirty": dirty,
         "id": short + ("-dirty" if dirty else ""),
+        "translator_hash": thash,
     }
 
 
@@ -107,12 +145,20 @@ def render(info):
         "\n"
         "/* The one-line identity to print in a log: the short sha, plus\n"
         " * \"-dirty\" when tracked files were modified at build time. */\n"
-        '#define SCARAB_BUILD_ID           "%s"\n'
+        '#define SCARAB_BUILD_ID           \"%s\"\n'
+        "\n"
+        "/* The translator's identity, digested from its sources at build time.\n"
+        " * The shader cache carries this value and refuses a cache written by a\n"
+        " * different one by name, so a translator change never serves the stale\n"
+        " * output of the translator that has since learned something. */\n"
+        "#define SCARAB_TRANSLATOR_HASH     0x%016xULL\n"
+        '#define SCARAB_TRANSLATOR_HASH_STR "%016x"\n'
         "\n"
         "#endif /* SCARAB_BUILD_INFO_H */\n"
     ) % (
         s("source"), s("commit"), s("commit_short"), s("describe"),
         1 if info["dirty"] else 0, s("id"),
+        info["translator_hash"], info["translator_hash"],
     )
 
 

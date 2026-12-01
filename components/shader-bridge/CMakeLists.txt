@@ -76,6 +76,9 @@ if(NOT SCARAB_MSVC_LIKE)
   target_compile_options(scarab_shader_chain PRIVATE -Wno-unknown-attributes)
 endif()
 target_link_libraries(scarab_shader_chain PUBLIC scarab_zlib)
+# The cache keys its invalidation on the translator's identity, which the build
+# bakes from these very sources into the generated header.
+scarab_use_build_info(scarab_shader_chain)
 
 # --- the warm-up pass, for the launcher --------------------------------------
 add_library(scarab_shader_warmup STATIC src/shader_warmup.cpp)

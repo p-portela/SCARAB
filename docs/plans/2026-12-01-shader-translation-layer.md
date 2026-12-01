@@ -310,14 +310,18 @@ mask tests → per-lane branches; keep a guard where EXEC cannot be proven.
 - Gate: G6 additionally asserts `IDxcValidator` accepts the blob; **skip 77** when
   `dxil.dll` is absent (do not report a pass that did not run).
 
-### Phase E — cache identity (days)
+### Phase E — cache identity (days) — LANDED 2026-12-01
 
-**Task E1: hash the translator sources at build time**, mirroring `build.rs`.
-- Files: `tools/gen_build_info.py` (extend, or a sibling
-  `tools/gen_translator_hash.py`) + the CMake wiring already added at `26e48a4`;
-  feed the hash into the cache header (`src/shader_cache.cpp`).
-- Gate: a translator source change changes the cache key and invalidates old
-  entries (assert two builds differ / an old cache is refused by name).
+**Task E1: hash the translator sources at build time** (done). `tools/gen_build_info.py`
+now digests `components/shader-bridge/{src,include}` plus `tools/{fssm_record,hlsl_emit}.py`
+and bakes `SCARAB_TRANSLATOR_HASH` into the generated header; `src/shader_cache.cpp`
+uses it as the cache's version constant, so this *removes* the hand-bumped number
+(and its documented "forgetting to bump is silent" shortcut) rather than adding a
+second field.
+- Gate: G20 now also asserts the header equals a fresh digest of those sources and
+  that the digest moves when one changes (on a throwaway tree); G15 asserts the
+  cache on disk carries that value, and the stale-version refusal already proves a
+  mismatched cache is refused by name. Green (2026-12-01).
 
 ### Phase F — the dominant class and the tail (open-ended)
 
@@ -344,9 +348,10 @@ Ordered by corpus weight, not by interest:
 
 - Existing to keep green: **G6** (HLSL→DXIL contract), **G15** (warm-up/cache),
   **G16** (C++↔Python emitter parity), **G17** (decode vs reference).
-- New: **G21** record/bindings, **G22** bound-shader pipeline, **G23** IR shape,
-  **G24** structurisation, **G25** resource tracing, **G26** emitter constructs,
-  plus a test-time **DXIL validator** gate.
+- New: **G21** record/bindings, **G22** record parity (C++↔Python),
+  **G23** IR shape, **G24** IR corpus (vs the Python boundary model),
+  **G25** structurisation, **G26** resource tracing, plus a test-time
+  **DXIL validator** gate and the **B3** bound-shader pipeline gate.
 - Every gate asserts *what* resolved, never just *that* something did
   (AGENTS §5); anything that cannot run exits **77**, never 0.
 - Host execution: extend the `d3d12_xs` triangle path (`path-to-a-frame.md` F1) to

@@ -132,13 +132,15 @@ set_tests_properties(G8_memory_adapter PROPERTIES
 # G15: the shader warm-up pass and its cache. The archive is built in-process
 # from the documented framing (deflate is vendored for exactly this), so the gate
 # needs no game data. It asserts the walk counts, the cache round-trip, that the
-# seam really answers from the cache rather than re-deriving a refusal, and that
-# a truncated / wrong-magic / stale cache is refused by name instead of being
-# served as empty.
+# seam really answers from the cache rather than re-deriving a refusal, that a
+# truncated / wrong-magic / stale cache is refused by name instead of being
+# served as empty, and that the version the cache carries is the translator's
+# build-time identity -- so a translator change retires an old cache by itself.
 # ---------------------------------------------------------------------------
 add_executable(shader_cache_test "${_t}/shader_cache_test.cpp")
 target_include_directories(shader_cache_test PRIVATE
   "${CMAKE_SOURCE_DIR}/components/shader-bridge/include")
+scarab_use_build_info(shader_cache_test)
 target_link_libraries(shader_cache_test PRIVATE scarab_shader_warmup kernel32)
 scarab_configure_exe(shader_cache_test)
 

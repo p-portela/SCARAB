@@ -15,6 +15,10 @@ silently rot:
     generator wrote. A header that never reached the compile is the failure mode
     this half exists to catch.
 
+It also checks the *translator* hash the shader cache keys its invalidation on
+(Phase E): the header must equal a fresh digest of the translator's sources, and
+that digest must move when a source it covers moves.
+
 Skips (77) with no git checkout: a source tarball has no commit to name, and a
 fake one would be worse than none.
 
@@ -88,6 +92,37 @@ check(hdr_commit == full,
 check(hdr_id == expected_id,
       "the header's id matches the tree (sha, and dirty when dirty)",
       f"header={hdr_id} expected={expected_id}")
+
+# --- the translator identity the cache keys its invalidation on -------------
+# The shader cache refuses a cache written by a different translator, and that
+# only works if the value is a *true* digest of the translator's sources. So:
+# the header must agree with a fresh computation, and the digest must actually
+# move when a source it covers moves -- on a throwaway tree, never the checkout.
+sys.path.insert(0, str(repo / "tools"))
+import gen_build_info as gbi  # noqa: E402
+
+m = re.search(r"^#define\s+SCARAB_TRANSLATOR_HASH\s+0x([0-9a-fA-F]+)", text, re.M)
+hdr_thash = int(m.group(1), 16) if m else None
+fresh = gbi.translator_hash(str(repo))
+check(hdr_thash is not None, "the header defines SCARAB_TRANSLATOR_HASH")
+check(hdr_thash == fresh,
+      "the header's translator hash is a fresh digest of the translator sources",
+      f"header={hdr_thash} fresh={fresh}")
+
+import tempfile  # noqa: E402
+import pathlib as _pathlib  # noqa: E402
+
+with tempfile.TemporaryDirectory() as td:
+    src = _pathlib.Path(td) / "components" / "shader-bridge" / "src"
+    src.mkdir(parents=True)
+    srcf = src / "translator.cpp"
+    srcf.write_text("int v = 1;\n", encoding="utf-8")
+    before = gbi.translator_hash(td)
+    srcf.write_text("int v = 2;\n", encoding="utf-8")
+    after = gbi.translator_hash(td)
+    again = gbi.translator_hash(td)
+check(before != after, "editing a translator source moves the translator hash")
+check(after == again, "the translator hash is a pure function of the sources")
 
 # --- what the built binary says -------------------------------------------
 if not exe.exists():

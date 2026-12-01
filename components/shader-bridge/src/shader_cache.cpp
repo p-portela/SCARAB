@@ -14,6 +14,7 @@
 // end. The header is patched last for the same reason.
 
 #include "shader_cache.h"
+#include "scarab_build_info.h"
 
 #include <windows.h>
 
@@ -27,12 +28,14 @@
 
 namespace {
 
-// Bump when the entry layout changes, and also when scarab_shader_translate's
-// output changes -- an old cache would otherwise keep serving the refusals of a
-// translator that has since learned something.
-// shortcut: one number for both jobs, so forgetting to bump is silent; the
-// upgrade is a writer-generation field once sessions start shipping caches.
-constexpr uint32_t kCacheVersion = 1u;
+// The translator's identity, baked from the translator's sources at build time
+// (tools/gen_build_info.py). This replaces the hand-bumped number it used to be,
+// and with it the "forgetting to bump is silent" shortcut that came with it: a
+// change to any source that decides what the translator emits moves this value,
+// so an old cache is refused by name instead of serving the refusals of a
+// translator that has since learned something. The entry layout is covered for
+// the same reason -- it lives in these sources.
+constexpr uint32_t kCacheVersion = (uint32_t)SCARAB_TRANSLATOR_HASH;
 constexpr uint32_t kMagic = 0x48534353u;  // 'SCSH'
 constexpr size_t kHeaderBytes = 16;
 constexpr size_t kEntryBytes = 32;

@@ -17,7 +17,9 @@
 //   3. scarab_shader_translate answers *from the cache* -- proved by seeding a
 //      refusal code the fresh path never returns;
 //   4. a truncated, mis-magicked or stale cache is refused with a named reason,
-//      never treated as empty;
+//      never treated as empty -- and the version it carries is the translator's
+//      build-time identity, so a cache from a different translator goes stale
+//      by construction rather than by someone remembering to bump a number;
 //   5. the content key is stable and changes with the payload;
 //   6. progress counts only ever move forward and end at the total.
 
@@ -29,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "scarab_build_info.h"
 #include "shader_bridge.h"
 #include "shader_cache.h"
 #include "shader_library.h"
@@ -63,6 +66,22 @@ static void append32(std::vector<uint8_t>& b, uint32_t v) {
 
 static void append(std::vector<uint8_t>& b, const char* s, size_t n) {
     b.insert(b.end(), s, s + n);
+}
+
+static uint32_t get32(const std::vector<uint8_t>& b, size_t at) {
+    return (uint32_t)b[at] | ((uint32_t)b[at + 1] << 8) | ((uint32_t)b[at + 2] << 16) |
+           ((uint32_t)b[at + 3] << 24);
+}
+
+static std::vector<uint8_t> read_all(const std::wstring& path) {
+    std::vector<uint8_t> b;
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return b;
+    uint8_t buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) b.insert(b.end(), buf, buf + n);
+    fclose(f);
+    return b;
 }
 
 static std::vector<uint8_t> zlib_compress(const std::vector<uint8_t>& in) {
@@ -296,6 +315,17 @@ int main() {
         while (names && fgets(line, sizeof(line), names)) ++lines;
         if (names) fclose(names);
         check(lines == 2, "the sidecar names the 2 distinct payloads");
+    }
+
+    {
+        // What the header carries is the translator's build-time identity, and
+        // that is exactly what the stale check below compares -- so a cache from
+        // a translator that has changed cannot load, without anyone remembering
+        // to bump a number for it to hold.
+        const std::vector<uint8_t> cache_bytes = read_all(cache_path);
+        check(cache_bytes.size() >= 16 && std::memcmp(cache_bytes.data(), "SCSH", 4) == 0 &&
+                  get32(cache_bytes, 4) == (uint32_t)SCARAB_TRANSLATOR_HASH,
+              "the cache names the translator that wrote it (its build-time hash)");
     }
 
     ScarabWarmupResult r2{};
