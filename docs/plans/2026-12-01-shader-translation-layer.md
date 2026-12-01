@@ -380,6 +380,26 @@ register and the resource's lower bound / stride.
   the Python covers**; add construct-level tests for everything past it.
 - Report the new coverage number in `docs/shader-warmup.md`.
 
+**C4, step 1 (the split) — the prerequisite, found by starting it.** Doing this in
+two commits (adopt the IR for iteration, keep the operand decode; then delete it)
+is the right shape, but the first commit is **not** output-neutral and cannot be
+made so on one side. The emitter walks the words *linearly* to the first `s_endpgm`
+(`emit_body`'s counting loop and its main loop both call `instr_length`); the IR
+now walks *control flow* (C1b), so for the 94-in-224 streams with unreached words
+the two see different instruction sets. Adopting the IR therefore changes what the
+emitter iterates over, and G16 (byte parity with `tools/hlsl_emit.py`) fails —
+correctly, because the Python reference still walks linearly too.
+- So step 1 is a **pair**: `tools/hlsl_emit.py` moves to `rdna2_classify.reach()`
+  in the same commit as `shader_emit.cpp` moves to `scarab_shader_ir_build`. The
+  parity gate is what proves they moved together, and it must stay green across the
+  change rather than being relaxed.
+- The second commit then deletes the emitter's operand decode, using the IR's
+  `operands_decoded` fields, and G16's coverage narrows to the construct subset the
+  Python covers.
+- Naming this now is the point: a "safe, output-neutral first commit" does not
+  exist here, so the change has to be done as one reviewed step with the parity gate
+  as the tripwire.
+
 ### Phase D — validation (parallel, days) — LANDED 2026-12-01
 
 **Task D1: validate emitted DXIL at test time with `dxil.dll`** (done). The
