@@ -318,6 +318,25 @@ mask tests → per-lane branches; keep a guard where EXEC cannot be proven.
   guard is either proven-true or an explicit per-lane `if`.
 - **This is the gate that unlocks the majority of the refusals.**
 
+**C2a (landed 2026-12-01): the guard analysis.** `shader_structure.{h,cpp}`
+classifies every instruction FULL / MASKED / UNKNOWN by a forward fixpoint over
+the IR's CFG. The rule is deliberately conservative — any EXEC write puts the rest
+of its block into MASKED, and a block two paths reach where they disagree is
+UNKNOWN — so it can never call an instruction unmasked that the console masks.
+Nothing consumes it yet, so it cannot change what the pipeline emits today.
+- Gate: **G25** builds real gfx10 streams (including a merge where one path masks
+  and the other does not) and checks the classification, the block attribution, and
+  the strict-mode refusal, which names the instruction and the dword.
+- **The measurement, and it is the size of this phase:** over a 200-stream sample,
+  79,512 instructions classified FULL 5,504 (6.9%), MASKED 73,803 (92.8%),
+  UNKNOWN 205 (0.26%); of 51,641 lane-masked instructions, 48,360 (93.7%) are not
+  proven unmasked and so need a per-lane guard. Read it with the caveat above: the
+  conservative rule over-counts MASKED, so the real guard count is lower once EXEC
+  restore (`s_mov_b64 exec, -1`, a saveexec's restored value) is refined. The
+  headline is that UNKNOWN is 0.26% — the analysis almost always decides, which is
+  what makes removing EXEC tractable at all.
+- Reproduce: `shader_structure_test.exe --scan <200 .rdna2 files>`.
+
 **C3 (landed 2026-12-01): resource tracing.** `shader_resource.{h,cpp}` joins the
 record's used-resource table to its root-layout table, so each descriptor a shader
 reads becomes a binding that carries both sides: the root parameter's shader

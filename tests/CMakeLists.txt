@@ -430,3 +430,19 @@ set_tests_properties(G26_resource_corpus PROPERTIES
   TIMEOUT 600
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_resource_test>")
 
+# ---------------------------------------------------------------------------
+# G25: the EXEC guard on every instruction -- Phase C2's first half. Until the
+# guard is known, EXEC cannot be removed: a lane-masked instruction under a mask
+# needs a per-lane guard, and one whose guard cannot be decided must be refused
+# rather than emitted unguarded. The gate builds real gfx10 streams, checks the
+# classification (FULL / MASKED / UNKNOWN) and every refusal by name.
+# ---------------------------------------------------------------------------
+add_executable(shader_structure_test "${_t}/shader_structure_test.cpp")
+target_link_libraries(shader_structure_test PRIVATE scarab_shader_chain kernel32)
+scarab_configure_exe(shader_structure_test)
+
+add_test(NAME G25_guard_analysis
+  COMMAND ${_launch} "$<TARGET_FILE:shader_structure_test>")
+set_tests_properties(G25_guard_analysis PROPERTIES
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_structure_test>")
+
