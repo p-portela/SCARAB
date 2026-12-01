@@ -41,19 +41,30 @@ static std::vector<unsigned char> read_file(const char* path, bool& ok) {
 }
 
 // 0 = emitted (text in `out`), 1 = refused (reason in `why`), 2 = unreadable.
+// `g_payload` overrides the FSSM payload: the container still supplies the
+// interface, but the span the emitter walks comes from a file. That is how
+// tests/emit_ir_refusal_check.py feeds it a stream the corpus does not contain.
+static std::string g_payload;
+
 static int emit_one(const char* path, std::string& out, std::string& why) {
     bool ok = false;
     const std::vector<unsigned char> container = read_file(path, ok);
     if (!ok) { why = "cannot read the file"; return 2; }
 
-    size_t fssm_size = 0;
-    scarab_shader_fssm_from_container(container.data(), container.size(), nullptr, 0, &fssm_size);
-    if (!fssm_size) { why = "no FSSM payload"; return 1; }
-    std::vector<unsigned char> fssm(fssm_size);
-    if (scarab_shader_fssm_from_container(container.data(), container.size(), fssm.data(),
-                                          fssm.size(), &fssm_size) != 0) {
-        why = "the FSSM payload does not extract";
-        return 1;
+    std::vector<unsigned char> fssm;
+    if (!g_payload.empty()) {
+        fssm = read_file(g_payload.c_str(), ok);
+        if (!ok) { why = "cannot read the payload override"; return 2; }
+    } else {
+        size_t fssm_size = 0;
+        scarab_shader_fssm_from_container(container.data(), container.size(), nullptr, 0, &fssm_size);
+        if (!fssm_size) { why = "no FSSM payload"; return 1; }
+        fssm.resize(fssm_size);
+        if (scarab_shader_fssm_from_container(container.data(), container.size(), fssm.data(),
+                                              fssm.size(), &fssm_size) != 0) {
+            why = "the FSSM payload does not extract";
+            return 1;
+        }
     }
 
     char diag[512] = {0};
@@ -123,9 +134,22 @@ static int translate_one(const char* path) {
 int main(int argc, char** argv) {
     if (argc >= 3 && !std::strcmp(argv[1], "--translate")) return translate_one(argv[2]);
     if (argc >= 4 && !std::strcmp(argv[1], "--batch")) return batch(argv[2], argv[3]);
+    // A hostile-input probe: emit the container's interface against a span the
+    // corpus does not contain. tests/emit_ir_refusal_check.py drives this.
+    if (argc >= 4 && !std::strcmp(argv[1], "--probe-payload")) {
+        g_payload = argv[2];
+        std::string text, why;
+        if (emit_one(argv[3], text, why) != 0) {
+            std::fprintf(stderr, "refused: %s\n", why.c_str());
+            return 1;
+        }
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        return 0;
+    }
     if (argc < 2) {
         std::fprintf(stderr, "usage: hlsl_emit_test <container.dxbc> | "
-                             "--batch <list> <out>\n");
+                             "--batch <list> <out> | "
+                             "--probe-payload <fssm> <container>\n");
         return 2;
     }
     std::string text, why;

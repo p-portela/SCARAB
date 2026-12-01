@@ -356,9 +356,10 @@ Body emit_body(const std::vector<uint32_t>& in,
     // *control flow*; this emitter used to walk the words linearly to the first
     // s_endpgm, which carried dead code after an unconditional branch -- 10,183 of
     // 25,321 streams differ (see docs/plans/2026-12-01-shader-translation-layer.md,
-    // C4). Every stream the IR cannot build keeps the old linear walk, so the
-    // refusal wording below is unchanged; re-sourcing those refusals from the IR is
-    // the second half of this step.
+    // C4). The IR builds on every stream in the corpus (25,321/25,321, measured
+    // 2026-12-01), so there is no second walk behind it: a stream the IR will not
+    // build is refused by the IR's own name, rather than decoded by a walk that
+    // disagrees with it.
     struct Step {
         size_t at;
         size_t len;
@@ -372,23 +373,14 @@ Body emit_body(const std::vector<uint32_t>& in,
     ir.blocks = ir_blocks.data();
     ir.block_capacity = ir_blocks.size();
     char ir_why[256] = {0};
-    const bool have_ir =
-        scarab_shader_ir_build(words.data(), words.size(), &ir, ir_why, sizeof(ir_why)) ==
-        SCARAB_IR_OK;
+    if (scarab_shader_ir_build(words.data(), words.size(), &ir, ir_why,
+                               sizeof(ir_why)) != SCARAB_IR_OK)
+        refuse("%s", ir_why);
 
     std::vector<Step> steps;
-    if (have_ir) {
-        for (size_t k = 0; k < ir.inst_count; ++k)
-            steps.push_back({ir.insts[k].offset, ir.insts[k].length,
-                             scarab_shader_ir_family_name(ir.insts[k].family_id)});
-    } else {
-        for (size_t k = 0; k < words.size();) {
-            const char* f = nullptr;
-            const size_t ln = instr_length(words.data(), words.size(), k, f);
-            steps.push_back({k, ln, f});
-            k += ln;
-        }
-    }
+    for (size_t k = 0; k < ir.inst_count; ++k)
+        steps.push_back({ir.insts[k].offset, ir.insts[k].length,
+                         scarab_shader_ir_family_name(ir.insts[k].family_id)});
 
     // The instruction's ordinal, for the refusal. "instruction 412/620" is the
     // only progress signal that moves before a shader completes.

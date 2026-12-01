@@ -403,6 +403,31 @@ tripwire. Dead code after an unconditional branch is no longer emitted from.
   no IR to refuse with. Step 2 (deleting the emitter's operand decode) comes after
   that.
 
+**C4, step 1b (the fallback goes) — LANDED 2026-12-01.** `shader_emit.cpp` no
+longer keeps a linear walk behind the IR: when `scarab_shader_ir_build` refuses,
+the emitter refuses with the IR's own reason (`ir_why`), and the linear-walk
+iteration is deleted. The measurement that made this safe: over the whole corpus
+the IR builds on **25,321 of 25,321** streams (0 refusals, `shader_ir_test --ir`
+over `artifacts/rdna2`), so the fallback was never taken and its removal is
+behaviour-neutral on every stream the title ships. G16 confirms it: 1,000 corpus
+containers still compare byte-identical to `tools/hlsl_emit.py`.
+- The one thing this changes is the divergence the fallback *caused*. On a span
+  the IR refuses, the old C++ walked linearly and refused with the *emitter's*
+  wording and a different instruction total — `6/178` against Python's `6/147` on
+  the gate's fixture — which is a G16 mismatch waiting for a stream that reached
+  it. That path is gone.
+- Gate **G27_emit_ir_refusal** (`tests/emit_ir_refusal_check.py`): the corpus
+  cannot reach this path, so it is probed with hostile input — a real container
+  whose entry program's terminator is replaced, leaving the walk with no end. It
+  requires the C++ to *withhold* (no body emitted from a span it cannot build) and
+  the reason to be the IR's (`the program reaches padding at dword N without
+  s_endpgm`), not the emitter's. Verified non-vacuous: with the fallback restored
+  the gate fails (the C++ emits the emitter's own refusal instead).
+- Honest limit, kept: the two emitters do not word this identically and cannot —
+  the C++ consults the IR and names the structural cause, Python has no IR and
+  reports whatever its linear pass hits first. G16's byte-parity contract holds on
+  the corpus, where the IR builds; it is not claimed for spans the IR refuses.
+
 ### Phase D — validation (parallel, days) — LANDED 2026-12-01
 
 **Task D1: validate emitted DXIL at test time with `dxil.dll`** (done). The
@@ -479,7 +504,8 @@ counted before the host is asked to support it.
   **G16** (C++↔Python emitter parity), **G17** (decode vs reference).
 - New: **G21** record/bindings, **G22** record parity (C++↔Python),
   **G23** IR shape, **G24** IR corpus (vs the Python boundary model),
-  **G25** structurisation, **G26** resource tracing, plus a test-time
+  **G25** structurisation, **G26** resource tracing, **G27** the emitter's
+  refusal on a span the IR will not build (hostile input), plus a test-time
   **DXIL validator** gate and the **B3** bound-shader pipeline gate.
 - Every gate asserts *what* resolved, never just *that* something did
   (AGENTS §5); anything that cannot run exits **77**, never 0.

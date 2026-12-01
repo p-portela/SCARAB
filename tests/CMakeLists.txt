@@ -184,6 +184,22 @@ set_tests_properties(G16_hlsl_parity PROPERTIES
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:hlsl_emit_test>")
 
 # ---------------------------------------------------------------------------
+# G27: the emitter refuses by name when the IR will not build. C4 re-sourced that
+# refusal from the IR (the linear-walk fallback is gone), a path the corpus never
+# reaches -- the IR builds on 25,321 of 25,321 streams -- so it is probed with
+# hostile input: a real container whose entry program has had its terminator
+# removed. Both emitters must refuse; the wording is pinned.
+# ---------------------------------------------------------------------------
+add_test(NAME G27_emit_ir_refusal
+  COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tests/emit_ir_refusal_check.py"
+          "${SCARAB_ARTIFACTS}/shaders"
+          --exe "$<TARGET_FILE:hlsl_emit_test>" --launcher "${_launch}")
+set_tests_properties(G27_emit_ir_refusal PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 300
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:hlsl_emit_test>")
+
+# ---------------------------------------------------------------------------
 # xg oracle: compare the shim against the vendor xg_xs.dll. The vendor library
 # is the only answer this project has -- reading its decompiled C is not
 # proof, calling it is. Exits 77 (skip) when the vendor DLL is absent.
