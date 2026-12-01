@@ -68,6 +68,16 @@ bool in_payload(std::uint64_t off, std::uint64_t len, std::uint64_t payload_size
     return off <= payload_size && len <= payload_size - off;
 }
 
+// A zero-entry table reads nothing, so its offset is not a span and is not
+// checked. The format writes its absent marker (0xDEADBEEFDEADBEEF) there, and
+// refusing a shader over the placeholder in an *empty* binding table would refuse
+// a shader that is fine -- 634 corpus payloads, measured. A non-empty table is
+// checked as any other span.
+bool table_fits(std::uint64_t off, std::uint32_t count, std::uint64_t payload_size) {
+    if (count == 0) return true;
+    return in_payload(off, (std::uint64_t)count * kEntrySize, payload_size);
+}
+
 // The `index`-th present stage record, with its two table positions. `index` uses
 // the scarab_shader_records numbering (present slots in order, absent skipped).
 struct Found {
@@ -249,8 +259,8 @@ extern "C" int scarab_shader_records(const void* fssm, std::size_t fssm_size,
         }
         const std::uint64_t layout_off = rd_u64(rec + kRecLayout);
         const std::uint64_t used_off = rd_u64(rec + kRecUsed);
-        if (!in_payload(layout_off, (std::uint64_t)layout_n * kEntrySize, payload_size) ||
-            !in_payload(used_off, (std::uint64_t)used_n * kEntrySize, payload_size)) {
+        if (!table_fits(layout_off, layout_n, payload_size) ||
+            !table_fits(used_off, used_n, payload_size)) {
             write_why(why, why_capacity, "stage %s: root-layout table at payload+0x%llx "
                       "(%u entries) or used-resource table at payload+0x%llx (%u entries) "
                       "runs past the payload (%llu bytes)", slot.name,
@@ -292,7 +302,7 @@ extern "C" int scarab_shader_root_params(const void* fssm, std::size_t fssm_size
     Found f{};
     int r = find_record(fssm, fssm_size, record_index, f, why, why_capacity);
     if (r != SCARAB_RECORD_OK) return r;
-    if (!in_payload(f.layout_off, (std::uint64_t)f.layout_n * kEntrySize, f.payload_size)) {
+    if (!table_fits(f.layout_off, f.layout_n, f.payload_size)) {
         write_why(why, why_capacity, "root-layout table runs past the payload");
         return SCARAB_RECORD_BAD_TABLE;
     }
@@ -320,7 +330,7 @@ extern "C" int scarab_shader_used_resources(const void* fssm, std::size_t fssm_s
     Found f{};
     int r = find_record(fssm, fssm_size, record_index, f, why, why_capacity);
     if (r != SCARAB_RECORD_OK) return r;
-    if (!in_payload(f.used_off, (std::uint64_t)f.used_n * kEntrySize, f.payload_size)) {
+    if (!table_fits(f.used_off, f.used_n, f.payload_size)) {
         write_why(why, why_capacity, "used-resource table runs past the payload");
         return SCARAB_RECORD_BAD_TABLE;
     }

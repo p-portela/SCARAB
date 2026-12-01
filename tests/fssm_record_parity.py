@@ -94,15 +94,43 @@ def main():
     sample = dxbc[::step][:args.limit]
 
     import fssm_lib
+
+    # A spread sample alone can pass while a class is broken: the first cut of
+    # this decoder refused 634 payloads (a zero-entry binding table carrying the
+    # absent marker as its offset) and the 64-payload spread missed every one of
+    # them. So the edge cases are always included, whatever the sample draws.
+    def edges(want):
+        import fssm_record
+        out = []
+        for src in dxbc:
+            try:
+                fssm = fssm_lib.fssm_from_dxbc(open(src, "rb").read())
+                recs = fssm_record.records(fssm)
+            except Exception:  # noqa: BLE001 - a bad container is data
+                continue
+            if not recs:
+                continue
+            if any(len(r.layout) == 0 or len(r.used) == 0 for r in recs) or \
+               any(len(r.layout) > 64 or len(r.used) > 64 for r in recs):
+                out.append((src, fssm))
+                if len(out) >= want:
+                    break
+        return out
+
     tmpdir = tempfile.mkdtemp(prefix="scarab-record-parity-")
-    wanted = {}
-    for i, src in enumerate(sample):
-        try:
-            fssm = fssm_lib.fssm_from_dxbc(open(src, "rb").read())
-        except Exception as exc:  # noqa: BLE001 - a bad container is data
-            print(f"SKIP cannot unwrap {src}: {exc}")
+    wanted = {}   # temp path -> source path
+    n = 0
+    for src, fssm in edges(16) + [(s, None) for s in sample]:
+        if src in {v for v in wanted.values()}:
             continue
-        path = os.path.join(tmpdir, "s%04d.fssm" % i)
+        if fssm is None:
+            try:
+                fssm = fssm_lib.fssm_from_dxbc(open(src, "rb").read())
+            except Exception as exc:  # noqa: BLE001 - a bad container is data
+                print(f"SKIP cannot unwrap {src}: {exc}")
+                continue
+        path = os.path.join(tmpdir, "s%04d.fssm" % n)
+        n += 1
         with open(path, "wb") as fh:
             fh.write(fssm)
         wanted[path] = src

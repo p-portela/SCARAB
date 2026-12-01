@@ -194,6 +194,24 @@ int main(int argc, char** argv) {
               "the used resource decodes field for field");
     }
 
+    // 1b. an empty binding table carries the absent marker as its offset and must
+    //     still decode: refusing a shader over a placeholder in an *empty* table
+    //     would refuse a shader that is fine (634 corpus payloads, measured).
+    {
+        std::vector<unsigned char> b = make_payload();
+        put_u64(b, kHeader + 0x80 + 0x30, kAbsent);   // used table offset: absent
+        put_u32(b, kHeader + 0x80 + 0x3C, 0);         // ...with zero entries
+        int r = records(b, recs, SCARAB_MAX_STAGE_RECORDS, &n, why);
+        check(r == SCARAB_RECORD_OK && recs[0].root_param_count == 1 &&
+              recs[0].used_resource_count == 0,
+              "an empty binding table with the absent marker decodes, not refused");
+        std::size_t un = 1;
+        ScarabUsedResource dummy{};
+        check(scarab_shader_used_resources(b.data(), b.size(), 0, &dummy, 0, &un,
+                                           nullptr, 0) == SCARAB_RECORD_OK && un == 0,
+              "the empty table's accessor reports zero entries");
+    }
+
     // 2. hundreds of entries decode (the immediate-sampler case), and a caller
     //    with too small a buffer is refused with the count, not truncated
     {
