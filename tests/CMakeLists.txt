@@ -339,3 +339,18 @@ add_test(NAME G14_console_mount
 set_tests_properties(G14_console_mount PROPERTIES
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:console_mount_selftest>")
 
+# ---------------------------------------------------------------------------
+# G20: build identity. The launcher bakes the commit it was built from into
+# itself (tools/gen_build_info.py), so a report from a title run names its
+# build. This gate proves the baked value is true: the generated header agrees
+# with the checkout (sha and dirty flag), and `scarab_launch --version` reads
+# the same sha back out of the running binary. SKIPs (77) with no git checkout,
+# which has no commit to name.
+# ---------------------------------------------------------------------------
+add_test(NAME G20_build_identity
+  COMMAND "${SCARAB_PYTHON}" "${_t}/test_build_info.py" "${_launch}"
+          "${SCARAB_BUILD_INFO_HEADER}" "$<TARGET_FILE:scarab_launch>")
+set_tests_properties(G20_build_identity PROPERTIES
+  SKIP_RETURN_CODE 77
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:scarab_launch>")
+

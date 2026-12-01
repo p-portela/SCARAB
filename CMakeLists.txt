@@ -48,6 +48,29 @@ if(NOT EXISTS "${SCARAB_VENDOR}/x64_dx12/d3d12_xs.dll" AND NOT SCARAB_ALLOW_MISS
     "  -DSCARAB_ALLOW_MISSING_ARTIFACTS=ON to build only what does not need it.")
 endif()
 
+# --- build identity --------------------------------------------------------
+# A report from a title run has to name the build that produced it, so the
+# commit is baked into a generated header (tools/gen_build_info.py) that any
+# target may include. Generated here, once, before the components: they depend
+# on the target and get a fresh header before they compile.
+set(SCARAB_BUILD_INFO_DIR "${CMAKE_BINARY_DIR}/generated")
+set(SCARAB_BUILD_INFO_HEADER "${SCARAB_BUILD_INFO_DIR}/scarab_build_info.h")
+file(MAKE_DIRECTORY "${SCARAB_BUILD_INFO_DIR}")
+# Once at configure time, so a clean tree compiles with no build step ordering
+# to rely on (an IDE, a plain `cmake --build`).
+execute_process(
+  COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/gen_build_info.py"
+          --output "${SCARAB_BUILD_INFO_HEADER}")
+# And every build, because the identity must reflect the tree at build time --
+# including whether it was dirty, which no commit can tell you. The generator
+# rewrites the header only when its bytes change, so a no-op build stays a
+# no-op (the header's mtime does not move and nothing relinks).
+add_custom_target(scarab_build_info ALL
+  COMMAND "${SCARAB_PYTHON}" "${CMAKE_SOURCE_DIR}/tools/gen_build_info.py"
+          --output "${SCARAB_BUILD_INFO_HEADER}"
+  COMMENT "Baking the build's commit into scarab_build_info.h"
+  VERBATIM)
+
 # ---------------------------------------------------------------------------
 # Targets
 # ---------------------------------------------------------------------------

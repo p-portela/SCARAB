@@ -140,6 +140,26 @@ Nothing here has been run against a real GPU. The pieces to verify on the Window
    does) and see whether the wrapper's log matches.
 4. `SCARAB_BACKEND=vkd3d` on a Linux+Proton box as the cross-check.
 
+## The build names its own commit
+
+A report from a title run is only actionable if it says which build produced it,
+so the commit is baked in rather than tracked by hand. `tools/gen_build_info.py`
+writes `build/generated/scarab_build_info.h` at configure time and again on every
+build (rewriting only when the bytes change, so a no-op build stays a no-op), and
+`scarab_launch` prints it as the first line of every run:
+
+```
+scarab_launch: build e39d35b
+```
+
+`scarab_launch --version` prints the same identity and exits, for a quick
+"which build is this". The value is the short sha plus `-dirty` when tracked
+files were modified at build time (untracked files do not count). Outside a git
+checkout it reads `unknown` — honestly, rather than a guessed version. Gate G20
+checks the header against the checkout and reads the sha back out of the running
+binary, so a stale or unfed header fails instead of passing quietly. Any target
+can carry the identity with one line: `scarab_use_build_info(<target>)`.
+
 ## Troubleshooting
 
 | symptom | cause |

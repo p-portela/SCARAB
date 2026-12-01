@@ -16,4 +16,7 @@ target_link_libraries(scarab_launch PRIVATE kernel32 user32 shell32 scarab_conso
 target_include_directories(scarab_launch PRIVATE
   "${CMAKE_SOURCE_DIR}/components/common/include"
   "${CMAKE_SOURCE_DIR}/components/shader-bridge/include")
+# The launcher prints the commit it was built from at startup, so a report from
+# a title run names its own build (tools/gen_build_info.py).
+scarab_use_build_info(scarab_launch)
 scarab_configure_exe(scarab_launch)

@@ -104,3 +104,15 @@ function(scarab_strict_warnings target)
       -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type)
   endif()
 endfunction()
+
+# --- build identity ------------------------------------------------------
+# Include the generated build-identity header (the commit this build came from;
+# see tools/gen_build_info.py and the top-level CMakeLists). The generator runs
+# before the target compiles, so SCARAB_BUILD_ID in the source names the tree as
+# it is now, not as it was when CMake last configured.
+function(scarab_use_build_info target)
+  target_include_directories(${target} PRIVATE "${SCARAB_BUILD_INFO_DIR}")
+  if(TARGET scarab_build_info)
+    add_dependencies(${target} scarab_build_info)
+  endif()
+endfunction()
