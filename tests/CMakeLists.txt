@@ -378,3 +378,29 @@ set_tests_properties(G22_record_parity PROPERTIES
   TIMEOUT 600
   WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_record_test>")
 
+# ---------------------------------------------------------------------------
+# G23 / G24: the instruction stream as an IR with a control-flow graph -- the
+# representation Phase C needs before the emitter can grow past a handful of
+# opcodes (docs/plans/2026-12-01-shader-translation-layer.md). G23 builds its own
+# streams from real gfx10 encodings and asserts the decoded operands, the implicit
+# registers, the block structure and every refusal by name. G24 diffs the C++ IR
+# against the independent Python boundary model over the corpus, instruction for
+# instruction, so the two cannot silently disagree about where an instruction ends.
+# ---------------------------------------------------------------------------
+add_executable(shader_ir_test "${_t}/shader_ir_test.cpp")
+target_link_libraries(shader_ir_test PRIVATE scarab_shader_chain kernel32)
+scarab_configure_exe(shader_ir_test)
+
+add_test(NAME G23_shader_ir
+  COMMAND ${_launch} "$<TARGET_FILE:shader_ir_test>")
+set_tests_properties(G23_shader_ir PROPERTIES
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_ir_test>")
+
+add_test(NAME G24_ir_corpus
+  COMMAND "${SCARAB_PYTHON}" "${_t}/shader_ir_check.py" "${_launch}"
+          "$<TARGET_FILE:shader_ir_test>" "${SCARAB_ARTIFACTS}/rdna2/rdna2")
+set_tests_properties(G24_ir_corpus PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 600
+  WORKING_DIRECTORY "$<TARGET_FILE_DIR:shader_ir_test>")
+

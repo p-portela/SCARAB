@@ -82,6 +82,37 @@ machine code straight to HLSL text.
 Still open in Phase B: turning that data into a host contract
 (`scarab_shader_synthesise_bindings`), which is Phase B3 below.
 
+### Phase C, step 1 — the IR and its CFG (landed 2026-12-01)
+
+- `components/shader-bridge/{include/shader_ir.h,src/shader_ir.cpp}` — the
+  instruction stream as an IR: one instruction per machine instruction, operands
+  decoded for the families whose fields are measured, implicit **EXEC read / EXEC
+  write / SCC write** made explicit, and the branches as basic blocks with
+  successors.
+- **The boundary model is shared, not re-derived**: `shader_isa.{h,cpp}` was split
+  out of the emitter (`src/shader_emit.cpp` lost 218 lines) so the IR and the
+  emitter use one `instr_length`. Two length models over one byte stream was the
+  failure this step existed to prevent. G16/G15/G6/G17 prove the move changed
+  nothing.
+- `tests/shader_ir_test.cpp` — **gate G23**: builds its own streams from real gfx10
+  encodings and asserts operands, implicit registers, the CFG (a conditional
+  branch, a backward branch that self-loops, an indirect jump), padding, and nine
+  malformed streams each refused by name.
+- `tests/shader_ir_check.py` — **gate G24**: 212 corpus streams agree with the
+  independent Python boundary model instruction for instruction (offset, length,
+  family and opcode), with the coverage and CFG invariants checked on the way.
+- Two measured facts the corpus forced, both of which changed the design:
+  * a span's code region holds **more than the entry program** — after its
+    terminator come constant tables and sometimes a further program (16 of 60
+    sampled). The IR decodes the entry program (dword 0 → first terminator) and
+    **reports** the tail (`trailing_pad`, `words_after_program`) instead of
+    walking into it;
+  * walking it linearly is therefore **not exactly right**: two of 212 streams show
+    a sweep walking off the end of the program into a constant table and decoding
+    floats as instructions. VIctory follows control flow from offset 0 for exactly
+    this reason (`gfx10/mod.rs`). That is Phase C's next step, and it comes before
+    structurisation.
+
 ## 3. What VIctory does (the leading layer), measured
 
 VIctory runs this same title (GTA VI, Xbox Series X|S) natively on Windows today.
@@ -237,36 +268,39 @@ Estimates assume one implementer at the depth the rest of this tree is built to.
 - Gate: a program that reads a root CBV and a heap descriptor translates and the
   host device creates its pipeline (extend G6's host path / a new G22).
 
-### Phase C — the middle: IR, structurisation, resources (4–6 weeks)
+### Phase C — the middle: IR, structurisation, resources
 
-**Task C1: C++ SSA IR.** One `Inst` per machine instruction; explicit SCC/M0/EXEC;
-VGPR write reads old value.
-- Files: new `components/shader-bridge/src/shader_ir.cpp` + `include/shader_ir.h`.
-- Reference: `VIctory/.../ir.rs`.
-- Gate (G23): for 250 corpus streams, the IR has exactly one instruction per
-  decoded machine instruction (no fusion, no drop) — a structural invariant, not
-  a byte-parity.
-- Verify: `ctest -R G23`.
+**C1 (landed 2026-12-01):** the IR + CFG, gates G23/G24, and the shared
+`shader_isa` boundary model. See the landed section above.
 
-**Task C2: structurisation (remove EXEC).** Masks → per-lane booleans; wave-wide
+**C1b (next): make the walk control-flow-driven.** Follow entered offsets from
+dword 0 (fall-through, branch targets) instead of sweeping linearly, so a program
+that ends before its span's data is decoded exactly. Reference:
+`VIctory/gfx10/mod.rs::decode`. Gate: G24's mode becomes "the reached set equals
+the Python model's", plus a stream whose post-program region is a constant table
+(a corpus case exists: `CS_PrefilterEnvMap6_Low`, `CS_BakeCESLUT_LogShaper`).
+
+**C2: structurisation (remove EXEC).** Masks → per-lane booleans; wave-wide
 mask tests → per-lane branches; keep a guard where EXEC cannot be proven.
 - Files: new `components/shader-bridge/src/shader_structure.cpp`.
 - Reference: `VIctory/.../structure.rs`.
-- Gate (G24): each structured program is reducible and every vector instruction's
+- Consumes `reads_exec` / `writes_exec` / `writes_scc`, which the IR now records.
+- Gate (G25): each structured program is reducible and every vector instruction's
   guard is either proven-true or an explicit per-lane `if`.
 - **This is the gate that unlocks the majority of the refusals.**
 
-**Task C3: resource tracing.** Descriptor/scalar-address → root parameter.
+**C3: resource tracing.** Descriptor/scalar-address → root parameter.
 - Files: new `components/shader-bridge/src/shader_resource.cpp`.
-- Reference: `VIctory/.../resource.rs`.
-- Gate (G25): every descriptor a sampled program reads resolves to a root
+- Reference: `VIctory/.../resource.rs`; the record tables it needs are decoded
+  (`shader_record.h`, Phase B).
+- Gate (G26): every descriptor a sampled program reads resolves to a root
   parameter or is refused by name.
 
-**Task C4: re-point the HLSL emitter at the IR**, not the raw decode.
-- Files: `src/shader_emit.cpp`; keep G16 (byte-parity to `tools/hlsl_emit.py`)
-  **only for the construct subset the Python covers**; add construct-level tests
-  (`tests/shader_emit_tests.cpp`) for everything past it.
-- Gate: G16 still green for the subset; new G26 construct tests green.
+**C4: re-point the HLSL emitter at the IR**, not the raw decode.
+- Files: `src/shader_emit.cpp`; the emitter's own operand decoding and its
+  `strip_record` go, since the IR owns both now.
+- Keep G16 (byte-parity to `tools/hlsl_emit.py`) **only for the construct subset
+  the Python covers**; add construct-level tests for everything past it.
 - Report the new coverage number in `docs/shader-warmup.md`.
 
 ### Phase D — validation (parallel, days)
