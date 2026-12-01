@@ -900,7 +900,7 @@ static void** console_queue_vtable(void** own) {
     return t;
 }
 
-struct QueueWrapper : public ID3D12CommandQueue {
+struct QueueWrapper : public ID3D12CommandQueue, public IScarabPcObject {
     ID3D12CommandQueue* m_pc;
     LONG m_ref;
 
@@ -918,6 +918,10 @@ struct QueueWrapper : public ID3D12CommandQueue {
     virtual ~QueueWrapper() {}
 
     ID3D12CommandQueue* pc() const { return m_pc; }   // for the present blit
+    // The queue's table is the console's, so a PC-order caller cannot reach the
+    // queue's own methods through it (PC Signal is slot 14; the console keeps
+    // InsertGpuMarker there). This is the door for the PC side.
+    void* STDMETHODCALLTYPE ScarabPcObject() override { return m_pc; }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
@@ -933,6 +937,11 @@ struct QueueWrapper : public ID3D12CommandQueue {
                 audit_qi("queue", riid, S_OK);
                 return S_OK;
             }
+        if (eq(riid, IID_IScarabPcObject)) {
+            *ppv = static_cast<IScarabPcObject*>(this);
+            AddRef();
+            return S_OK;
+        }
         if (m_pc) {
             HRESULT hr = m_pc->QueryInterface(riid, ppv);
             audit_qi("queue", riid, hr);
@@ -1734,6 +1743,22 @@ extern "C" HRESULT scarab_wrap_device(void* pcDevice, REFIID riid, void** ppv) {
 // A null PC object is passed on purpose: QI routing, refcounting, validation and
 // unknown-slot logging must all behave without one.
 // --------------------------------------------------------------------------
+// A PC-compiled caller cannot reach the queue's own methods through the wrapper:
+// the queue's table is the console's order, where the PC slot 14 (Signal) is the
+// console's InsertGpuMarker. The layer's own PC-side work goes through the PC
+// object (QueueWrapper::pc(), via IScarabPcObject); this exports that same door so
+// a PC-compiled gate can submit-and-signal the way the layer does. Returns null if
+// the object is not one of ours.
+extern "C" void* scarab_wrap_pc_object(void* wrapper) {
+    if (!wrapper) return nullptr;
+    IScarabPcObject* u = nullptr;
+    if (FAILED(static_cast<IUnknown*>(wrapper)->QueryInterface(IID_IScarabPcObject, (void**)&u)) || !u)
+        return nullptr;
+    void* pc = u->ScarabPcObject();
+    u->Release();
+    return pc;
+}
+
 extern "C" int scarab_wrapper_selftest(void) {
     int checks = 0, fails = 0;
     wlog("=== wrapper self-test ===");

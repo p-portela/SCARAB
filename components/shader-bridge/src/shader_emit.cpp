@@ -695,7 +695,8 @@ Body emit_body(const std::vector<uint32_t>& in,
             if (sdst == 106u || sdst == 107u || sdst == 126u || sdst == 127u) mask_data = true;
             else if (special_scalar(sdst))
                 refuse("writing %s is not modelled: it is a lane mask or a non-data "
-                       "register, not scalar data", special_scalar(sdst));
+                       "register, not scalar data (%s opcode 0x%x at instruction %u/%u)",
+                       special_scalar(sdst), fam, opcode_of(fam, w), idx, total);
             if (!std::strcmp(fam, "SOPC")) { ++scalar_ops; i += len; continue; }
             // 64-bit scalar ops are two 32-bit halves: bitwise work is per-bit, so
             // the pair carries it exactly. EXEC and VCC are the pairs at 126/127

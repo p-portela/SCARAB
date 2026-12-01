@@ -5,3 +5,4 @@ EXPORTS
     scarab_wrap_device             @1
     scarab_wrapper_selftest        @2
     scarab_wrapper_set_qi_audit    @3
+    scarab_wrap_pc_object          @4

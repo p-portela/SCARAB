@@ -311,7 +311,14 @@ def emit_body(words, seed=None):
                 raise EmitterError("%s at instruction %d/%d is control flow: a taken "
                                    "branch is not the stream that executes" % (nm, idx, total))
             sdst = (w >> 16) & 0x7F
-            if _scalar_dst(sdst, allow_mask=True) is None:   # writing null discards
+            try:
+                sdst_discards = _scalar_dst(sdst, allow_mask=True) is None
+            except EmitterError as ex:
+                # A refusal names the instruction, not only the operand. The C++
+                # emitter says this in the same words (gate G16 compares the two).
+                raise EmitterError("%s (%s opcode 0x%x at instruction %d/%d)"
+                                   % (ex, fam, _opcode_of(fam, w), idx, total)) from None
+            if sdst_discards:   # writing null discards
                 continue
             if sdst in (106, 107, 126, 127):   # a mask register: its value is data
                 mask_data = True

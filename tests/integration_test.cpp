@@ -182,12 +182,27 @@ int main(int argc, char** argv) {
                 ID3D12CommandList* exec = (ID3D12CommandList*)list;
                 queue->ExecuteCommandLists(1, &exec);
                 ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                queue->Signal(fence, 1);
+                // The queue object is the console's: its table is in the console's
+                // order, so a PC-header call to Signal (PC slot 14) lands where the
+                // console keeps InsertGpuMarker, and the fence would never advance.
+                // Signal through the PC queue behind the wrapper instead -- the same
+                // door the layer's own PC-side work uses.
+                HMODULE wrap = GetModuleHandleW(L"d3d12_xs_wrap.dll");
+                typedef void* (*UnwrapFn)(void*);
+                UnwrapFn unwrap =
+                    wrap ? (UnwrapFn)(void*)GetProcAddress(wrap, "scarab_wrap_pc_object") : nullptr;
+                ID3D12CommandQueue* pcq = unwrap ? (ID3D12CommandQueue*)unwrap(queue) : nullptr;
                 bool done = false;
-                if (ev && fence->SetEventOnCompletion(1, ev) == S_OK)
-                    done = WaitForSingleObject(ev, 30000) == WAIT_OBJECT_0;
-                else
-                    done = fence->GetCompletedValue() >= 1;
+                if (!pcq) {
+                    printf("FAIL fill test: no PC queue behind the wrapper\n");
+                    failures++;
+                } else {
+                    pcq->Signal(fence, 1);
+                    if (ev && fence->SetEventOnCompletion(1, ev) == S_OK)
+                        done = WaitForSingleObject(ev, 30000) == WAIT_OBJECT_0;
+                    else
+                        done = fence->GetCompletedValue() >= 1;
+                }
 
                 void* p = nullptr;
                 D3D12_RANGE rr = {0, (SIZE_T)kSize};
