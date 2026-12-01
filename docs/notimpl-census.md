@@ -222,15 +222,29 @@ is a milestone, and a partially populated one is exactly the half-implementation
    refused is what has no PC equivalent at all — a request needing the console's
    zlib/BCPACK decompression or a swizzle, or one naming physical pages.
 
-## The item that gates everything else
+## The block origin, and what is left of it
 
-The console slot block's **origin is unsettled past slot 54**: a retail title
-calls `SetFrameIntervalX`/`ScheduleFrameEventX`/`WaitFrameEventX` at slots
-78–80, which is not where an appended block after `ID3D12Device4` would put them
-(see `console_extensions.h`). Implementing more of the 82 refused slots before
-that is settled risks serving a method at the wrong index — the one failure mode
-worse than refusing. Settle the block origin first; then the slot list becomes a
-work queue instead of a hazard.
+The console slot block's **origin is settled**. It was the project's stated
+assumption #1 ("ordering not recovered"), and it is now measured evidence:
+`tools/dump_console_interfaces.py` reads the console header's own function table
+into `docs/console-vtable-layout.tsv` / `console-graphics-list.tsv` /
+`console-command-queue.tsv`, the tables in the wrapper are *generated* from those
+files, and G5's slot-layout test fails if the two ever disagree — including the
+absolute positions, which it cross-checks against a retail title's measured call
+sites (`SetFrameIntervalX`/`ScheduleFrameEventX`/`WaitFrameEventX` at 78-80;
+`Signal` at 16 and `PresentX` at 32 on the queue). The earlier note here said the
+origin was "unsettled past slot 54" and that implementing more slots was a hazard;
+that was true before the header was read, and it is not true now.
+
+What is still assumed is narrower and contained: the methods the header does **not**
+declare (`FillRawBuffer`, `FillMemoryWithPattern`, and the "-" rows in
+`docs/console-extension-slots.md`) have *inferred* signatures, attested only by the
+UMD's validation strings. Those are either implemented against the inference or
+refused by name — never served silently — so a wrong inference there shows up as a
+refusal, not as a method answering at the wrong index.
+
+The slot list beyond that can now be worked as a queue rather than a hazard: the
+positions are pinned, so implementing a slot is a local change plus its gate.
 
 ## When a refusal becomes real: the gate changes too
 

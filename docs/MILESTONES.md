@@ -73,7 +73,15 @@ Exit criteria
 4. Class-placement table (see `docs/d3d12-xs-wrapper.md`) complete for every method the
    bring-up path calls.
 
-Depends on a live title; deliberately last among the "runs" milestones.
+Status (2026-11-30): **partial** — three of the four criteria are met, and the
+fourth is narrowed to a named list.
+
+| # | criterion | status |
+|---|---|---|
+| 1 | Appended-method order confirmed from a live title's QI audit, not assumed | **met, by a stronger instrument.** The order comes from the console header's own function table (`tools/dump_console_interfaces.py` → `docs/*.tsv`), is *generated* into the wrapper tables, and G5's slot-layout test fails if they disagree — cross-checked against a retail title's measured call sites (78-80 on the device, 16/32 on the queue). The QI audit runs by default and is the runtime instrument for unknown IIDs; its measured result so far is that callers barely QI (only `IUnknown`, from the sample — the retail title does not reach D3D12 yet), which is why the header record, not the audit, is the source of the order. |
+| 2 | All recovered methods placed on the right class, signatures confirmed against the vendor's headers | **partial** — the device, queue and command-list signatures are the header's declarations, and the compiler checks every forwarded one (`override`). What is left inferred is the methods the header does *not* declare: `FillRawBuffer`, `FillMemoryWithPattern` and the "-" rows of `docs/console-extension-slots.md`, attested only by the UMD's validation strings. They either implement against that inference or refuse by name. |
+| 3 | QI for every console IID either served from a proven GUID or explicitly refused, with the unknown-slot log closing the gaps | **met** — the console IIDs in `iid_console.inc` come from the runtime's own exports; a QI that matches one is served, one that does not is refused with `E_NOINTERFACE`, and an IID we have not classified is forwarded to the PC object **and logged loudly** (`QI <who> { … }` in the wrapper log), which is the gap-closing queue. |
+| 4 | Class-placement table complete for every method the bring-up path calls | **met for the sample's bring-up path** — the three committed TSVs plus the measured-slots test in G5 cover the device, queue and list positions the path reaches. The retail title has not exercised this layer's objects yet (it fails before device creation), so its own path is untested for placement. |
 
 ## v0.4.0 — Shader path end to end
 
@@ -237,19 +245,19 @@ bring-up directory, not a recollection.
 
 | milestone | criteria | met | % | what is missing |
 |---|---:|---:|---:|---|
-| v0.1.0 Structural | 7 | 5.5 | 79% | `ctest` is not green on *either* host: Linux 15/18 (#1: G4, G7, one G5 test), Windows two reds (#2: `memory_adapter_selftest` crashes `0xC0000005`, `console_mount_selftest` fails a check). G7's identity checks pass but the gate fails with the rest (#5) |
-| v0.2.0 A title's bring-up runs | 5 | 4 | 80% | G4's fence (`the GPU never finished`) blocks the "DMA list executes a no-op workload" criterion, and G7 blocks "classified by G7 on Linux" |
-| v0.3.0 Extension surface pinned | 4 | 2.5 | 63% | the live QI audit's full list is not in evidence; signatures are confirmed from the header for the device/queue/list but not for every recovered method |
+| v0.1.0 Structural | 7 | 6.5 | 93% | one criterion: `ctest` green on Windows natively. Linux is 19/19 now; the two Windows reds found on 2026-11-29 are both fixed in the tree (the `SEC_RESERVE` view is committed before the first write; the console-mount gate no longer picks its probe letter with a weaker test than the shim uses) — what is missing is the re-run on that host |
+| v0.2.0 A title's bring-up runs | 5 | 5 | 100% | **criteria met, tag withheld**: the ladder releases v0.1.0 first, and its #2 is the Windows re-run |
+| v0.3.0 Extension surface pinned | 4 | 3.5 | 88% | #2 is partial: the methods the console header does not declare (`FillRawBuffer`, `FillMemoryWithPattern`, the "-" rows of `docs/console-extension-slots.md`) still carry inferred signatures. #1/#3/#4 are met and gated (order from the header record + measured call sites; IIDs served/refused/logged; the bring-up path covered by the committed TSVs) |
 | v0.4.0 Shader path end to end | 4 | 0.5 | 13% | the vendor disassembler is not wired as an oracle; the decode sweep is still 0 clean / 80 dirty; the chain closes for one shader in Python tooling only (`tools/phase1_close.py`), not in the C++ seam; `D3D12UploadCustomMicrocodeX` is unwired |
 | v0.5.0 Presentation and memory | 4 | 3 | 75% | no real `IDXGISwapChain` has ever been called by this layer (Wine will not give a vkd3d device one), so the present equivalences are real-but-unexercised; no documented non-60 Hz variant on the primary host |
 | v0.5.1 Texture layout oracle-verified | 3 | 3 | 100% | **met — tagged** |
 | v0.6.0 XGCreateTextureComputer | 3 | 0 | 0% | blocked on the descriptor/table semantics; not faked, by policy |
 | v0.7.0 Entry point runs through the layer | 6 | 5 | 83% | the native gate has been run but is not green (the two reds above); the known-unimplemented surface is enumerated but still changing week to week |
 | v1.0.0 A retail title boots and renders | 5 | 1.5 | 30% | no gameplay frames on either host; the title reaches its content pipeline and then a NULL write inside its own world-object growth (see the bring-up notes); gates not green on two hosts |
-| **ladder** | **41** | **25** | **61%** | measured 2026-11-30 |
+| **ladder** | **41** | **28** | **68%** | measured 2026-11-30 |
 
-What the row counts rest on, in one line each: `ctest --test-dir build` (18 gates,
-15 green at the time of measurement); the bring-up logs (16,379 presents and
+What the row counts rest on, in one line each: `ctest --test-dir build` (19 gates,
+**19 green** at the time of measurement, 2026-11-30); the bring-up logs (16,379 presents and
 **zero** `E_NOTIMPL` on the sample's called path); the title run (587 of 587 imports
 bound, RPF contents opened through this layer's DStorage, then the fault);
 `tools/notimpl_census.py` (170 refusals, 0 named).

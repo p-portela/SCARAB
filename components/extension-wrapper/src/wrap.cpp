@@ -23,7 +23,17 @@
 //
 // PROVENANCE: wrap/console_extensions.h, wrap/iid_provenance.json.
 //   names + D3D12CONS_* symbols: recovered from the console UMD's validation
-//   strings. Ordering: NOT recovered - assumption #1.
+//   strings. Ordering: settled from the console header's own function table,
+//   dumped by tools/dump_console_interfaces.py into docs/*.tsv and generated into
+//   the tables below -- and machine-checked by G5's slot-layout test against both
+//   that record and a retail title's measured call sites (78-80). The QI audit
+//   stays on as the *runtime* instrument: what it names is an IID nobody has
+//   classified yet, which is how the remaining gaps get closed.
+//   Residual assumption: the handful of methods the header does NOT declare
+//   (FillRawBuffer, FillMemoryWithPattern, the "-" rows in
+//   docs/console-extension-slots.md) have inferred signatures. Everything else in
+//   that position refuses by name, so a wrong guess there cannot silently serve a
+//   method at the wrong index.
 // ===========================================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
