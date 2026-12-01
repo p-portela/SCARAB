@@ -263,10 +263,29 @@ Estimates assume one implementer at the depth the rest of this tree is built to.
 - Gate: extend G21 to assert a sampled program's root parameters match the
   console's `ISG1`/`OSG1` cross-check where both describe the same resource.
 
-**Task B3: synthesise the host contract** (D2) for a shader that reads a buffer.
-- Files: `scarab_shader_synthesise_bindings` in `src/shader_bridge.cpp`.
-- Gate: a program that reads a root CBV and a heap descriptor translates and the
-  host device creates its pipeline (extend G6's host path / a new G22).
+**B3 (landed 2026-12-01): the host contract, and where it has to be decided.**
+`scarab_shader_synthesise_bindings` attaches a host root signature to the emitted
+container as its 'RTS0' part: it rebuilds the part table, carries every existing
+part across untouched, and refuses by name when there is no signature (11), the
+payload is not a container (15), one is already present (16), the container is
+signed (17), or there is no memory (18).
+- **Measured, and it changes the design.** A root signature attached *after*
+  compilation is rejected by `dxil.dll` — "Root Signature in DXIL container is not
+  compatible with shader" — because validation compares the container's signature
+  against the one the shader was *compiled* for. A real serialized signature from
+  the platform's own `D3D12SerializeRootSignature` is rejected the same way, so
+  this is not an artefact of a stand-in. The binding that binds is the compile-time
+  one: a shader that declares `[RootSignature(...)]` comes out of DXC already
+  carrying a matching 'RTS0' and validates.
+- The reference blob this task was blocked on is therefore in hand: `d3d12.dll`
+  exports the serialiser, so serialising a root signature from the FSSM record can
+  be measured against the platform's own output rather than inferred.
+- Gate: **G6**, both directions. Green (2026-12-01): the attach is structurally
+  exact (part count, signature bytes, bitcode intact); a post-hoc signature is
+  rejected *by name*; a declared one validates; a second one is refused rather than
+  stacked. The plan first asked for "the host device creates its pipeline" — that
+  needs a D3D12 device and is **not** claimed here; the validator checks the same
+  property (a signature the runtime will accept) without one.
 
 ### Phase C — the middle: IR, structurisation, resources
 

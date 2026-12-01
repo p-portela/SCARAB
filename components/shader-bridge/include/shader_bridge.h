@@ -74,8 +74,15 @@ int scarab_shader_translate(const void* fssm, size_t fssm_size,
                          void** out_pc_blob, size_t* out_pc_blob_size,
                          char* out_diagnostic, size_t diagnostic_capacity);
 
-// Bindings for shaders that read buffers/images. console supplies these through the
-// PSO root signature; a PC shader needs them baked in. Returns 0 on success.
+// Attach the host's root signature to a translated container. On the console the
+// bindings arrive through the PSO's root signature; a PC shader carries them as
+// its 'RTS0' part. `root_signature` is that blob -- this attaches one, it does not
+// serialise one from the FSSM record (see
+// docs/plans/2026-12-01-shader-translation-layer.md, Phase B3) -- and `pc_blob` is
+// the container the compiler produced. Returns 0 with `*out_bound_blob` a copy
+// that carries the signature, or a refusal code named by scarab_shader_refusal_text
+// (11 no signature supplied, 15 not a container, 16 already carries one, 17 signed,
+// 18 out of memory). The returned blob is the caller's to free.
 int scarab_shader_synthesise_bindings(const void* root_signature, size_t root_signature_size,
                                    const void* pc_blob, size_t pc_blob_size,
                                    void** out_bound_blob, size_t* out_bound_blob_size);

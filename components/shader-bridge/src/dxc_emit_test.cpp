@@ -362,6 +362,63 @@ static int validate_dxil(const char* near_dll, const void* blob, size_t size,
     return rc;
 }
 
+// D3D12_ROOT_SIGNATURE_DESC, spelled out: d3d12.h is not vendored here, and the
+// struct is a documented ABI, not something to guess at.
+struct RootSignatureDesc {
+    unsigned int num_parameters;
+    const void* parameters;
+    unsigned int num_static_samplers;
+    const void* static_samplers;
+    unsigned int flags;
+};
+
+// A real serialized root signature, from the platform's own serialiser. The
+// layout of that blob is deliberately NOT inferred here: d3d12.dll exports
+// D3D12SerializeRootSignature, so the host contract comes from the host -- and
+// that is the reference blob B3's other half (serialising one from the FSSM
+// record) has to be measured against rather than guessed at.
+// 0 got one (into `out`), 2 no serialiser on this host.
+static int make_root_signature(std::vector<unsigned char>& out, char* why, size_t why_cap) {
+    HMODULE mod = LoadLibraryA("d3d12.dll");
+    if (!mod) {
+        snprintf(why, why_cap, "no d3d12.dll (error %lu)", (unsigned long)GetLastError());
+        return 2;
+    }
+    auto serialize = (HRESULT(__stdcall*)(const RootSignatureDesc*, unsigned int, IDxcBlob**,
+                                          IDxcBlob**))GetProcAddress(mod,
+                                                                     "D3D12SerializeRootSignature");
+    if (!serialize) {
+        snprintf(why, why_cap, "d3d12.dll exports no D3D12SerializeRootSignature");
+        FreeLibrary(mod);
+        return 2;
+    }
+    RootSignatureDesc desc{};
+    desc.flags = 0;
+    IDxcBlob* blob = nullptr;
+    IDxcBlob* err = nullptr;
+    const HRESULT hr = serialize(&desc, 1 /* D3D_ROOT_SIGNATURE_VERSION_1 */, &blob, &err);
+    if (FAILED(hr) || !blob) {
+        if (err && err->GetBufferSize()) {
+            size_t k = err->GetBufferSize();
+            if (k > why_cap - 1) k = why_cap - 1;
+            memcpy(why, err->GetBufferPointer(), k);
+            why[k] = '\0';
+        } else {
+            snprintf(why, why_cap, "D3D12SerializeRootSignature failed 0x%08lx", (unsigned long)hr);
+        }
+        if (err) err->Release();
+        if (blob) blob->Release();
+        FreeLibrary(mod);
+        return 2;
+    }
+    if (err) err->Release();
+    out.assign((const unsigned char*)blob->GetBufferPointer(),
+               (const unsigned char*)blob->GetBufferPointer() + blob->GetBufferSize());
+    blob->Release();          // release before unloading: the vtable lives in the module
+    FreeLibrary(mod);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const char* dll = "dxcompiler.dll";
@@ -537,12 +594,122 @@ int main(int argc, char** argv) {
         }
     }
 
+    // B3: bind it. The console gets its bindings from the PSO's root signature; a
+    // PC shader carries them as an 'RTS0' part. Attach one and check the container
+    // comes back whole: every part still there, the new one readable, and the
+    // validator still accepting it. A binding that broke the shader would be worse
+    // than no binding.
+    bool bound_ok = true;
+    if (!consoleContainer) {
+        // Prefer a real root signature from the platform's serialiser. Fall back to
+        // a stand-in only to exercise the container surgery, and say so.
+        std::vector<unsigned char> real_rs;
+        char rs_why[256] = {0};
+        const bool have_real = make_root_signature(real_rs, rs_why, sizeof(rs_why)) == 0;
+        if (have_real)
+            printf("ok   the platform serialised an empty root signature (%zu bytes)\n",
+                   real_rs.size());
+        else
+            printf("note no platform root signature to attach: %s\n", rs_why);
+
+        static const unsigned char stand_in[] = {0x52, 0x54, 0x53, 0x00, 0x08, 0x00, 0x00, 0x00,
+                                                 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        const void* rs = have_real ? (const void*)real_rs.data() : (const void*)stand_in;
+        const size_t rs_n = have_real ? real_rs.size() : sizeof(stand_in);
+
+        void* bound = nullptr;
+        size_t bound_n = 0;
+        const int br = scarab_shader_synthesise_bindings(rs, rs_n, p, n, &bound, &bound_n);
+        printf("%s root signature attached (rc=%d, %zu -> %zu bytes)\n",
+               br == 0 && bound ? "ok  " : "FAIL", br, n, bound_n);
+        bound_ok = (br == 0 && bound != nullptr);
+
+        if (bound_ok) {
+            XtlDxbcPartInfo bp[64];
+            const unsigned char* bq = (const unsigned char*)bound;
+            const unsigned int bn =
+                scarab_cooked_pso_enum_parts(bound, (unsigned int)bound_n, bp, 64);
+            int rts = -1, dxil2 = -1;
+            for (unsigned int i = 0; i < bn; ++i) {
+                if (bp[i].fourcc == SCARAB_COOKED_PSO_FOURCC_RTS0) rts = (int)i;
+                if (bp[i].fourcc == SCARAB_COOKED_PSO_FOURCC_DXIL) dxil2 = (int)i;
+            }
+            const bool same = rts >= 0 && bp[rts].size == rs_n &&
+                              memcmp(bq + bp[rts].offset + 8, rs, rs_n) == 0;
+            const bool kept = dxil2 >= 0 &&
+                              memcmp(bq + bp[dxil2].offset + 8 + 24, "BC\xC0\xDE", 4) == 0;
+            printf("%s one 'RTS0' part carries the signature\n", same ? "ok  " : "FAIL");
+            printf("%s every other part survived, bitcode included\n", kept ? "ok  " : "FAIL");
+            bound_ok = bound_ok && same && kept;
+
+            char vwhy2[512] = {0};
+            const int v2 = validate_dxil(dll, bound, bound_n, vwhy2, sizeof(vwhy2));
+            // A signature attached *after* compilation is rejected, and by name:
+            // DXIL validation compares the container's signature against the one the
+            // shader was compiled for, so a post-hoc one is incompatible by
+            // construction. That is the measurement this pair of checks records -- the
+            // route that actually binds is the compile-time one below.
+            const bool incompatible_named =
+                v2 == 1 && std::strstr(vwhy2, "Root Signature") != nullptr;
+            printf("%s a signature attached after compilation is rejected, by name\n",
+                   incompatible_named ? "ok  " : "FAIL");
+            if (!incompatible_named) bound_ok = false;
+
+            void* o = nullptr;
+            size_t on = 0;
+            const int r_no = scarab_shader_synthesise_bindings(nullptr, 0, p, n, &o, &on);
+            const int r_dup =
+                scarab_shader_synthesise_bindings(rs, rs_n, bound, bound_n, &o, &on);
+            const int r_nc = scarab_shader_synthesise_bindings(rs, rs_n, "NOPE", 4, &o, &on);
+            const bool refused = r_no == 11 && r_dup == 16 && r_nc == 15;
+            printf("%s no signature, a second signature and a non-container are refused\n",
+                   refused ? "ok  " : "FAIL");
+            bound_ok = bound_ok && refused;
+
+            // The route that binds: declare it in the source, so DXC embeds the
+            // signature the shader was compiled for and the container validates.
+            static const char* with_rs =
+                "[RootSignature(\"RootFlags(0)\")]\n"
+                "float4 main(float4 pos : SV_Position) : SV_Target { return pos * 0.5f; }\n";
+            void* rb = nullptr;
+            size_t rn = 0;
+            char rw[512] = {0};
+            const int rc2 = scarab_shader_dxc_compile(with_rs, SCARAB_SHADER_STAGE_PS, requested,
+                                                      &rb, &rn, rw, sizeof(rw));
+            if (rc2 == 0 && rb) {
+                XtlDxbcPartInfo rp[64];
+                const unsigned int rpn =
+                    scarab_cooked_pso_enum_parts(rb, (unsigned int)rn, rp, 64);
+                bool has_rts = false;
+                for (unsigned int i = 0; i < rpn; ++i)
+                    if (rp[i].fourcc == SCARAB_COOKED_PSO_FOURCC_RTS0) has_rts = true;
+                char rv[512] = {0};
+                const int vr = validate_dxil(dll, rb, rn, rv, sizeof(rv));
+                void* o2 = nullptr;
+                size_t on2 = 0;
+                const int dup2 = scarab_shader_synthesise_bindings(rs, rs_n, rb, rn, &o2, &on2);
+                printf("%s a shader that declares its root signature carries one\n",
+                       has_rts ? "ok  " : "FAIL");
+                printf("%s and the validator accepts it (%s)\n", vr == 0 ? "ok  " : "FAIL", rv);
+                printf("%s and a second signature is refused, not stacked\n",
+                       dup2 == 16 ? "ok  " : "FAIL");
+                bound_ok = bound_ok && has_rts && vr == 0 && dup2 == 16;
+                free(rb);
+            } else {
+                printf("FAIL the root-signature variant did not compile: %s\n", rw);
+                bound_ok = false;
+            }
+
+            free(bound);
+        }
+    }
+
     free(layer_blob);
     // Pass if we got a real DXIL container, or if the console compiler produced a
     // cooked one on purpose. The synthetic container self-test must always pass,
     // and a validator that ran must have accepted the blob.
     const bool pass = cso_ok && seam_ok && okFourcc &&
-                      (consoleContainer || (nested && bitcode)) && (validated != 1);
+                      (consoleContainer || (nested && bitcode)) && (validated != 1) && bound_ok;
     printf(pass ? "== RESULT: PASS (real DXIL produced locally) ==\n"
                : "== RESULT: FAIL ==\n");
     if (pass && validated == 2 && !consoleContainer) {

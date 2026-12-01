@@ -17,11 +17,13 @@
 //                  needs lives in the container, not in the payload. Coverage is
 //                  the body emitter, which models four opcode families today and
 //                  names the instruction it would need for every other shader.
-//   bindings     : the FSSM per-stage record decodes to real binding data now
-//                  (shader_record.h: root parameters and used resources, corpus-
-//                  wide, with a parity gate). scarab_shader_synthesise_bindings
-//                  still refuses: turning that data into a host contract is the
-//                  next step (docs/plans/2026-12-01-shader-translation-layer.md).
+//   bindings     : the FSSM per-stage record decodes (shader_record.h), the used
+//                  resources join to their root parameters (shader_resource.h,
+//                  Phase C3), and scarab_shader_synthesise_bindings attaches a
+//                  host root signature to the emitted container as its 'RTS0'
+//                  part. What it does NOT do is serialise one from the record:
+//                  that layout has to be measured against a reference blob, not
+//                  inferred (docs/plans/2026-12-01-shader-translation-layer.md).
 //
 // The byte-level half (unwrap, stage, manifest) is host-independent: it touches
 // bytes, never a driver, a compiler or a GPU. The one Windows dependency is the
@@ -31,6 +33,7 @@
 #include "shader_bridge.h"
 #include "shader_record.h"
 
+#include "cooked_pso.h"
 #include "shader_cache.h"
 #include "shader_dxc.h"
 #include "shader_emit.h"
@@ -45,6 +48,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -363,22 +367,89 @@ extern "C" int scarab_shader_translate(const void* fssm, std::size_t fssm_size,
     return 0;
 }
 
+// Phase B3. On the console a shader's bindings arrive through the PSO's root
+// signature; a PC shader carries them in its container as an 'RTS0' part. This
+// attaches the host's root signature to the container DXC produced -- it does not
+// invent one. Serialising a root signature from the FSSM record is the step that
+// needs a reference blob to be measured against (see the plan); taking one in is
+// the half that can be built and gated today.
 extern "C" int scarab_shader_synthesise_bindings(const void* root_signature,
                                                  std::size_t root_signature_size,
                                                  const void* pc_blob, std::size_t pc_blob_size,
                                                  void** out_bound_blob,
                                                  std::size_t* out_bound_blob_size) {
-    (void)root_signature; (void)root_signature_size; (void)pc_blob; (void)pc_blob_size;
     if (out_bound_blob) *out_bound_blob = nullptr;
     if (out_bound_blob_size) *out_bound_blob_size = 0;
-    return 11;  // refused: the synthetic console ABI record is not built yet
+
+    if (!root_signature || root_signature_size == 0) return 11;   // nothing to attach
+    if (!pc_blob || pc_blob_size < SCARAB_COOKED_PSO_DXBC_HEADER_SIZE) return 15;
+
+    const std::uint8_t* p = (const std::uint8_t*)pc_blob;
+    if (rd_u32(p) != SCARAB_COOKED_PSO_FOURCC_DXBC) return 15;
+    const std::uint32_t total = rd_u32(p + 24);
+    const std::uint32_t part_count = rd_u32(p + 28);
+    if (total > pc_blob_size) return 15;                          // the header overstates itself
+    if ((std::uint64_t)SCARAB_COOKED_PSO_DXBC_HEADER_SIZE + (std::uint64_t)part_count * 4u >
+        (std::uint64_t)total)
+        return 15;
+    // 64 is far past any real container (DXC emits 7); a bigger claim is a corrupt
+    // header, not a shader to be resized for.
+    if (part_count == 0 || part_count > 64) return 15;
+
+    // A signed container carries a checksum over its parts; adding one would
+    // invalidate it and re-signing is not something this can honestly do.
+    for (std::size_t i = 4; i < 20; ++i)
+        if (p[i]) return 17;
+
+    XtlDxbcPartInfo parts[64];
+    const std::uint32_t n = scarab_cooked_pso_enum_parts(pc_blob, (std::uint32_t)pc_blob_size,
+                                                         parts, 64);
+    if (n != part_count) return 15;
+    for (std::uint32_t i = 0; i < n; ++i)
+        if (parts[i].fourcc == SCARAB_COOKED_PSO_FOURCC_RTS0) return 16;
+
+    const auto align4 = [](std::size_t v) { return (v + 3u) & ~(std::size_t)3u; };
+    const std::size_t header = SCARAB_COOKED_PSO_DXBC_HEADER_SIZE + (std::size_t)(n + 1) * 4u;
+    std::size_t need = header;
+    for (std::uint32_t i = 0; i < n; ++i) need += align4(8u + parts[i].size);
+    const std::size_t rts_at = need;
+    need += align4(8u + root_signature_size);
+
+    std::vector<std::uint8_t> out(need, 0);
+    std::memcpy(out.data(), p, SCARAB_COOKED_PSO_DXBC_HEADER_SIZE);
+    auto wr_u32 = [&](std::size_t o, std::uint32_t v) {
+        out[o] = (std::uint8_t)v; out[o + 1] = (std::uint8_t)(v >> 8);
+        out[o + 2] = (std::uint8_t)(v >> 16); out[o + 3] = (std::uint8_t)(v >> 24);
+    };
+    wr_u32(24, (std::uint32_t)need);
+    wr_u32(28, n + 1);
+
+    std::size_t at = header;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        wr_u32(SCARAB_COOKED_PSO_DXBC_HEADER_SIZE + (std::size_t)i * 4u, (std::uint32_t)at);
+        std::memcpy(out.data() + at, p + parts[i].offset, 8u + parts[i].size);
+        at += align4(8u + parts[i].size);
+    }
+    wr_u32(SCARAB_COOKED_PSO_DXBC_HEADER_SIZE + (std::size_t)n * 4u, (std::uint32_t)rts_at);
+    wr_u32(rts_at, SCARAB_COOKED_PSO_FOURCC_RTS0);
+    wr_u32(rts_at + 4, (std::uint32_t)root_signature_size);
+    std::memcpy(out.data() + rts_at + 8, root_signature, root_signature_size);
+
+    void* copy = std::malloc(need);
+    if (!copy) return 18;
+    std::memcpy(copy, out.data(), need);
+    if (out_bound_blob) *out_bound_blob = copy;
+    if (out_bound_blob_size) *out_bound_blob_size = need;
+    return 0;
 }
 
 extern "C" const char* scarab_shader_chain_status(void) {
     return "shader chain: FSSM unwrap=done; interface + IR->HLSL emit=done in the "
            "layer (body covers a measured opcode subset, docs/shader-phase1.md); "
            "HLSL->DXIL=done through dxcompiler; coverage=the body emitter, which is "
-           "what the per-shader refusals name; binding synthesis=not built";
+           "what the per-shader refusals name; binding attach=done (a host root "
+           "signature onto the container); root-signature synthesis=needs a "
+           "reference blob to be measured against";
 }
 
 extern "C" const char* scarab_shader_refusal_text(int code) {
@@ -392,8 +463,8 @@ extern "C" const char* scarab_shader_refusal_text(int code) {
                "the IR -> HLSL body emitter covers a measured opcode subset "
                "(docs/shader-phase1.md).";
     if (code == 11)
-        return "refused: the console binding record is not synthesised yet "
-               "(docs/shader-abi-notes.md)";
+        return "refused: no host root signature was supplied, so the shader cannot "
+               "be bound (scarab_shader_synthesise_bindings)";
     if (code == 12)
         return "refused: the IR -> HLSL emitter does not model an instruction in "
                "this shader yet (docs/shader-phase1.md, stage 3); the refusal names "
@@ -405,6 +476,17 @@ extern "C" const char* scarab_shader_refusal_text(int code) {
         return "refused: the microcode arrived without its interface. Translation "
                "needs the console container (ISG1/OSG1), not the bare FSSM payload; "
                "which of the two the title hands over is docs/ROADMAP.md Q3";
+    if (code == 15)
+        return "refused: the payload is not a DXBC container, so there is no part "
+               "table to attach a root signature to";
+    if (code == 16)
+        return "refused: the container already carries a root signature ('RTS0'); "
+               "replacing one silently would change the host contract";
+    if (code == 17)
+        return "refused: the container is signed, and attaching a part would "
+               "invalidate its checksum";
+    if (code == 18)
+        return "refused: no memory to build the bound container";
     return "refused: the shader chain produced no blob";
 }
 
