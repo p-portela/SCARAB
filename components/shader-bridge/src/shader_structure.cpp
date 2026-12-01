@@ -21,10 +21,28 @@ namespace {
 // The lattice, with UNDEF standing for "no path has reached this block yet".
 constexpr std::uint8_t kUndef = 3;
 
+// The operand code for the inline all-ones constant (shader_isa inline_bits: codes
+// 193..208 are the negative integers, -1 first).
+constexpr std::uint32_t kInlineAllOnes = 0xFFFFFFFFu;
+
 std::uint8_t meet(std::uint8_t a, std::uint8_t b) {
     if (a == kUndef) return b;
     if (b == kUndef) return a;
     return a == b ? a : (std::uint8_t)SCARAB_GUARD_UNKNOWN;
+}
+
+// What an EXEC write leaves behind. Only the direct form -- `s_mov_b64 exec, -1`
+// (SOP1 opcode 4, whose single source is the inline all-ones constant) -- puts every
+// lane back on. Every other EXEC write is a mask, because whether a saved register
+// holds all-ones is a dataflow question this pass does not answer yet, and calling a
+// masked region unmasked is the one mistake that would run code on lanes the console
+// masks off. So the rule is narrow on purpose: `s_not_b64 exec, -1` and
+// `s_mov_b64 exec, s0` both stay MASKED, the first because it clears every lane.
+std::uint8_t exec_write_state(const ScarabIrInst& in) {
+    if (in.family_id == SCARAB_IR_FAMILY_SOP1 && in.opcode == 4u && in.src_count == 1 &&
+        in.src[0].kind == SCARAB_IR_OP_INLINE && in.src[0].index == kInlineAllOnes)
+        return SCARAB_GUARD_FULL;
+    return SCARAB_GUARD_MASKED;
 }
 
 void write_why(char* why, std::size_t cap, const char* fmt, ...) {
@@ -89,7 +107,7 @@ extern "C" int scarab_shader_guard_analysis(const ScarabIr* ir, ScarabGuardInfo*
         const ScarabIrBlock& blk = ir->blocks[b];
         std::uint8_t state = in[b];
         for (std::uint32_t k = blk.first; k < blk.first + blk.count; ++k)
-            if (ir->insts[k].writes_exec) state = SCARAB_GUARD_MASKED;
+            if (ir->insts[k].writes_exec) state = exec_write_state(ir->insts[k]);
         for (std::uint32_t s = 0; s < blk.succ_count && s < 2; ++s) {
             const std::uint32_t succ = blk.succ[s];
             if (succ >= ir->block_count) continue;
@@ -110,7 +128,7 @@ extern "C" int scarab_shader_guard_analysis(const ScarabIr* ir, ScarabGuardInfo*
             g.guard = state;
             g.lane_masked = ir->insts[k].reads_exec ? 1 : 0;
             g.block = (std::uint16_t)b;
-            if (ir->insts[k].writes_exec) state = SCARAB_GUARD_MASKED;
+            if (ir->insts[k].writes_exec) state = exec_write_state(ir->insts[k]);
         }
     }
 

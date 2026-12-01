@@ -181,6 +181,29 @@ int main(int argc, char** argv) {
         check(!b.analyse(1), "and it is not a refusal: a known mask is emittable guarded");
     }
 
+    // 2b. one EXEC write puts every lane back on -- and only that one. The operand
+    //     code is the same all-ones constant in all three cases below, so this is
+    //     the opcode that decides, not the source.
+    {
+        Built b;
+        b.build({sop1(4, 126, 193), vop1(1, 1, 256), kEndpgm});   // s_mov_b64 exec, -1
+        b.analyse();
+        check(b.guards[1].guard == SCARAB_GUARD_FULL && b.stats.masked == 0,
+              "s_mov_b64 exec, -1 leaves every lane on");
+
+        Built n;
+        n.build({sop1(8, 126, 193), vop1(1, 1, 256), kEndpgm});   // s_not_b64 exec, -1
+        n.analyse();
+        check(n.guards[1].guard == SCARAB_GUARD_MASKED,
+              "s_not_b64 exec, -1 is not mistaken for a restore (it clears every lane)");
+
+        Built s;
+        s.build({sop1(4, 5, 193), vop1(1, 1, 256), kEndpgm});     // s_mov_b64 s5, -1
+        s.analyse();
+        check(s.guards[1].guard == SCARAB_GUARD_FULL && s.stats.masked == 0,
+              "a move to a plain scalar leaves the guard alone");
+    }
+
     // 3. a block two paths reach -- one masked, one not -- is UNKNOWN, and that is
     //    the state that cannot be emitted unguarded
     {
