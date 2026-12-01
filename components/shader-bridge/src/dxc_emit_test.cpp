@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <vector>
 
 #include "dxcapi.h"
 
@@ -236,6 +237,131 @@ static bool shader_seam_selftest() {
     return ok;
 }
 
+// ---------------------------------------------------------------------------
+// D1: validate what DXC produced, when a validator is present.
+//
+// The compiler is driven with -Vd (no validation) on purpose: producing output
+// must not require dxil.dll beside it. The cost of that choice is that "a
+// container appeared" stops meaning "DXIL the runtime will accept appeared" -- a
+// magic number is not a validation. So when dxil.dll is reachable this validates
+// the blob and the result is part of the gate; when it is not, the run says so
+// and SKIPs rather than report a pass it did not earn.
+// ---------------------------------------------------------------------------
+// The two IIDs this needs, spelled out: clang-mingw ignores __declspec(uuid),
+// so __uuidof is unusable (see third_party/dxc/dxc_iids.h for the values and the
+// reason). Defined here, file-local, because that header's `extern "C" const`
+// would collide when the layer's shader_dxc.cpp also includes it.
+static const GUID kIID_DxcBlob =
+    {0x8ba5fb08, 0x5195, 0x40e2, {0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02}};
+static const GUID kIID_DxcValidator =
+    {0xa6e82bd2, 0x1fd7, 0x4826, {0x98, 0x11, 0x28, 0x57, 0xe7, 0x97, 0xf4, 0x9a}};
+
+struct BlobView final : IDxcBlob {
+    const void* data;
+    SIZE_T size;
+    LONG refs;
+    BlobView(const void* d, SIZE_T s) : data(d), size(s), refs(1) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(iid, kIID_DxcBlob) || IsEqualIID(iid, IID_IUnknown)) {
+            *ppv = this;
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG r = InterlockedDecrement(&refs);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return const_cast<void*>(data); }
+    SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return size; }
+};
+
+// 0 validated, 1 rejected, 2 no validator reachable. `why` says which, always.
+static int validate_dxil(const char* near_dll, const void* blob, size_t size,
+                         char* why, size_t why_cap) {
+    char path[1024] = {0};
+    const char* found = nullptr;
+    if (const char* env = getenv("SCARAB_DXIL_VALIDATOR")) {
+        FILE* probe = fopen(env, "rb");
+        if (probe) { fclose(probe); found = env; }
+    }
+    // Default: dxil.dll sits beside the compiler it belongs to.
+    if (!found && near_dll && near_dll[0]) {
+        const char* slash = strrchr(near_dll, '/');
+        const char* bslash = strrchr(near_dll, '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+        if (slash) {
+            const size_t dir = (size_t)(slash - near_dll) + 1;
+            if (dir + 9 <= sizeof(path)) {
+                memcpy(path, near_dll, dir);
+                memcpy(path + dir, "dxil.dll", 9);
+                FILE* probe = fopen(path, "rb");
+                if (probe) { fclose(probe); found = path; }
+            }
+        }
+    }
+    if (!found) {
+        snprintf(why, why_cap, "no dxil.dll found (set SCARAB_DXIL_VALIDATOR to nominate one)");
+        return 2;
+    }
+
+    HMODULE mod = LoadLibraryA(found);
+    if (!mod) {
+        snprintf(why, why_cap, "LoadLibrary(%s) failed (error %lu)", found,
+                 (unsigned long)GetLastError());
+        return 2;
+    }
+    auto create = (HRESULT(__stdcall*)(REFCLSID, REFIID, LPVOID*))GetProcAddress(
+        mod, "DxcCreateInstance");
+    if (!create) {
+        snprintf(why, why_cap, "%s exports no DxcCreateInstance", found);
+        FreeLibrary(mod);
+        return 2;
+    }
+    IDxcValidator* val = nullptr;
+    HRESULT hr = create(CLSID_DxcValidator, kIID_DxcValidator, (LPVOID*)&val);
+    if (FAILED(hr) || !val) {
+        snprintf(why, why_cap, "%s offers no CLSID_DxcValidator (hr=0x%08lx)", found,
+                 (unsigned long)hr);
+        FreeLibrary(mod);
+        return 2;
+    }
+
+    BlobView view(blob, size);
+    IDxcOperationResult* res = nullptr;
+    hr = val->Validate(&view, DxcValidatorFlags_Default, &res);
+    int rc = 1;
+    if (FAILED(hr) || !res) {
+        snprintf(why, why_cap, "IDxcValidator::Validate returned 0x%08lx", (unsigned long)hr);
+    } else {
+        HRESULT status = E_FAIL;
+        res->GetStatus(&status);
+        if (SUCCEEDED(status)) {
+            snprintf(why, why_cap, "%s accepted the blob", found);
+            rc = 0;
+        } else {
+            IDxcBlobEncoding* msg = nullptr;
+            if (SUCCEEDED(res->GetErrorBuffer(&msg)) && msg && msg->GetBufferSize()) {
+                size_t nb = msg->GetBufferSize();
+                if (nb > why_cap - 1) nb = why_cap - 1;
+                memcpy(why, msg->GetBufferPointer(), nb);
+                why[nb] = 0;
+            } else {
+                snprintf(why, why_cap, "validated as invalid (hr=0x%08lx)", (unsigned long)status);
+            }
+        }
+        res->Release();
+    }
+    val->Release();
+    FreeLibrary(mod);
+    return rc;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const char* dll = "dxcompiler.dll";
@@ -387,12 +513,43 @@ int main(int argc, char** argv) {
     FILE* f = fopen(out, "wb");
     if (f) { fwrite(p, 1, n, f); fclose(f); printf("ok   wrote %s\n", out); }
 
+    // D1: the container only means something if DXIL a runtime will accept came
+    // out of it. A validator that rejects the blob is a failure, not a warning.
+    int validated = 2;
+    char vwhy[512] = {0};
+    if (!consoleContainer) {
+        validated = validate_dxil(dll, p, n, vwhy, sizeof(vwhy));
+        if (validated == 0)      printf("ok   %s\n", vwhy);
+        else if (validated == 1) printf("FAIL dxil.dll rejected the blob: %s\n", vwhy);
+        else                     printf("note %s\n", vwhy);
+
+        // Prove the validator inspects rather than rubber-stamps: the same call
+        // on a blob whose bitcode magic is broken must reject it. Without this,
+        // "validated" could be a checkmark on a call that always returns success.
+        if (validated == 0 && dxilPart >= 0) {
+            std::vector<unsigned char> broken(p, p + n);
+            broken[(size_t)dxilPart + 8 + 24] = 0x00;   // clobber 'BC' of the bitcode magic
+            char bwhy[512] = {0};
+            const int rejected = validate_dxil(dll, broken.data(), broken.size(), bwhy, sizeof(bwhy));
+            printf("%s a corrupted blob is rejected, not accepted\n",
+                   rejected == 1 ? "ok  " : "FAIL");
+            if (rejected != 1) validated = 1;   // do not pass on a validator that accepts garbage
+        }
+    }
+
     free(layer_blob);
     // Pass if we got a real DXIL container, or if the console compiler produced a
-    // cooked one on purpose. The synthetic container self-test must always pass.
+    // cooked one on purpose. The synthetic container self-test must always pass,
+    // and a validator that ran must have accepted the blob.
     const bool pass = cso_ok && seam_ok && okFourcc &&
-                      (consoleContainer || (nested && bitcode));
+                      (consoleContainer || (nested && bitcode)) && (validated != 1);
     printf(pass ? "== RESULT: PASS (real DXIL produced locally) ==\n"
                : "== RESULT: FAIL ==\n");
+    if (pass && validated == 2 && !consoleContainer) {
+        // The blob was not validated because no validator was reachable: SKIP so
+        // the gate never reports a pass for a check that did not run.
+        printf("SKIP no validator, so the blob was not validated\n");
+        return 77;
+    }
     return pass ? 0 : 1;
 }

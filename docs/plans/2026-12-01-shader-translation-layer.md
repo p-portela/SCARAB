@@ -303,12 +303,19 @@ mask tests → per-lane branches; keep a guard where EXEC cannot be proven.
   the Python covers**; add construct-level tests for everything past it.
 - Report the new coverage number in `docs/shader-warmup.md`.
 
-### Phase D — validation (parallel, days)
+### Phase D — validation (parallel, days) — LANDED 2026-12-01
 
-**Task D1: validate emitted DXIL at test time with `dxil.dll`** (as VIctory does).
-- Files: extend `src/dxc_emit_test.cpp` / a new `tests/dxil_validate.cpp`.
-- Gate: G6 additionally asserts `IDxcValidator` accepts the blob; **skip 77** when
-  `dxil.dll` is absent (do not report a pass that did not run).
+**Task D1: validate emitted DXIL at test time with `dxil.dll`** (done). The
+compiler runs with `-Vd` so that producing output does not require `dxil.dll`
+beside it — which left "a container appeared" standing in for "DXIL the runtime
+will accept appeared". `src/dxc_emit_test.cpp` now loads `dxil.dll` (beside the
+compiler by default, `SCARAB_DXIL_VALIDATOR` to nominate one), wraps the blob in
+a local `IDxcBlob`, and runs `IDxcValidator::Validate`.
+- Gate: G6 fails when the validator rejects the blob; **SKIPs (77)** when no
+  validator is reachable, never a pass the check did not earn. It also validates a
+  deliberately corrupted copy and requires rejection, so a validator that always
+  said yes could not carry the gate. Green (2026-12-01): `dxil.dll` accepted the
+  emitted blob and rejected the corrupted one.
 
 ### Phase E — cache identity (days) — LANDED 2026-12-01
 
